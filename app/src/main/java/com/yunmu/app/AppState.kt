@@ -208,7 +208,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.11"
+        const val CURRENT_VERSION = "0.5.12"
     }
 
     // ---- 自动切换线路状态 ----
@@ -429,6 +429,7 @@ class AppState(
     }
 
     init {
+        loadReminders()
         player.addListener(listener)
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
     }
@@ -447,6 +448,51 @@ class AppState(
         store.preferSoftwareDecoder = enabled
         // 切换后重播当前频道使新解码方式立即生效
         if (currentIndex >= 0 && !isCatchup) playLine(currentIndex, currentLine, auto = true, keepTried = true)
+    }
+
+    // ---- 节目预约提醒（借鉴超级直播节目预约）----
+    data class Reminder(val channelKey: String, val channelName: String,
+                        val title: String, val startMs: Long)
+    var reminders by mutableStateOf<List<Reminder>>(emptyList())
+        private set
+
+    fun isReminded(channel: Channel, programme: Programme): Boolean =
+        reminders.any { it.channelKey == channel.key && it.startMs == programme.startMs }
+
+    /** 未来节目确认键预约/取消；到点前 1 分钟弹提示 */
+    fun toggleReminder(channel: Channel, programme: Programme): Boolean {
+        val exists = isReminded(channel, programme)
+        reminders = if (exists) reminders.filterNot {
+            it.channelKey == channel.key && it.startMs == programme.startMs
+        } else reminders + Reminder(channel.key, channel.name, programme.title, programme.startMs)
+        store.saveReminders(reminders.map {
+            "${it.channelKey}\t${it.channelName}\t${it.title}\t${it.startMs}"
+        })
+        return !exists
+    }
+
+    private fun loadReminders() {
+        val now = System.currentTimeMillis()
+        reminders = store.loadReminders().mapNotNull { line ->
+            val parts = line.split("\t")
+            if (parts.size < 4) null else Reminder(
+                parts[0], parts[1], parts[2], parts[3].toLongOrNull() ?: return@mapNotNull null
+            )
+        }.filter { it.startMs > now - 60_000 }
+        scope.launch {
+            while (true) {
+                delay(20_000)
+                val t = System.currentTimeMillis()
+                val due = reminders.filter { it.startMs in t - 60_000..t + 60_000 }
+                if (due.isNotEmpty()) {
+                    due.forEach { notifySwitch("预约节目「${it.title}」即将开始（${it.channelName}）") }
+                    reminders = reminders - due.toSet()
+                    store.saveReminders(reminders.map {
+                        "${it.channelKey}\t${it.channelName}\t${it.title}\t${it.startMs}"
+                    })
+                }
+            }
+        }
     }
 
     fun updateAutoSwitchEnabled(enabled: Boolean) {
@@ -1012,8 +1058,23 @@ class AppState(
     }
 
     /** 分组列表：全部 / 收藏 / 最近 / 已隐藏 + 订阅分组 */
-    fun groups(): List<String> =
-        listOf("全部", "收藏", "最近", "已隐藏") + channels.map { it.group }.distinct()
+    /** 借鉴超级直播的地区分类：按频道名/分组识别省份，频道数够多才成组 */
+    private val regionNames = listOf(
+        "北京","天津","上海","重庆","河北","山西","辽宁","吉林","黑龙江","江苏","浙江",
+        "安徽","福建","江西","山东","河南","湖北","湖南","广东","海南","四川","贵州",
+        "云南","陕西","甘肃","青海","内蒙古","广西","西藏","宁夏","新疆","香港","澳门","台湾"
+    )
+
+    private fun regionOf(channel: Channel): String? =
+        regionNames.firstOrNull { channel.name.contains(it) || channel.group.contains(it) }
+
+    fun groups(): List<String> {
+        val regions = channels.mapNotNull { regionOf(it) }.groupingBy { it }.eachCount()
+            .filterValues { it >= 3 }.keys.sorted()
+            .map { "地区·$it" }
+        return listOf("全部", "收藏", "最近", "已隐藏") + regions +
+            channels.map { it.group }.distinct()
+    }
 
     /**
      * 某分组（或搜索词）下的频道，带全局下标（台号）。
@@ -1037,6 +1098,9 @@ class AppState(
                 indexed.firstOrNull { it.second.key == key }
             }.filter { !isHidden(it.second) }
             group == "已隐藏" -> indexed.filter { isHidden(it.second) }
+            group.startsWith("地区·") -> indexed.filter {
+                regionOf(it.second) == group.removePrefix("地区·") && !isHidden(it.second)
+            }
             else -> indexed.filter { it.second.group == group && !isHidden(it.second) }
         }
         return when (channelSortMode) {

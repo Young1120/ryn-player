@@ -1312,7 +1312,10 @@ internal fun handleProgrammeAction(
             }
         }
         else -> {
-            onToast("「${programme.title}」将于 ${programmeWhenLabel(programme)} 播出")
+            val added = state.toggleReminder(channel, programme)
+            onToast(if (added)
+                "已预约「${programme.title}」，${programmeWhenLabel(programme)} 开始前提醒"
+            else "已取消预约「${programme.title}」")
             false
         }
     }

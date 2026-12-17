@@ -1,6 +1,6 @@
 {
-  "version": "0.5.11",
-  "name": "云幕直播 v0.5.11",
-  "notes": "提高直播源兼容性：RTMP线路支持、解码器兜底、修复切台后偶发没声音。",
+  "version": "0.5.12",
+  "name": "云幕直播 v0.5.12",
+  "notes": "新增地区分类与节目预约提醒；含兼容性与解码方式改进。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }

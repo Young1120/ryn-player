@@ -533,6 +533,12 @@ class Store(context: Context) {
         get() = prefs.getBoolean("prefer_software_decoder", false)
         set(v) = prefs.edit().putBoolean("prefer_software_decoder", v).apply()
 
+    fun loadReminders(): List<String> =
+        prefs.getStringSet("programme_reminders", emptySet())?.toList() ?: emptyList()
+
+    fun saveReminders(lines: List<String>) =
+        prefs.edit().putStringSet("programme_reminders", lines.toSet()).apply()
+
     /** 每频道记住的好线路：频道 key -> 线路 URL（存 URL 不存序号，订阅更新后顺序变化也不错位） */
     fun preferredLineUrl(channelKey: String): String? {
         val raw = prefs.getString("preferred_lines", null) ?: return null
