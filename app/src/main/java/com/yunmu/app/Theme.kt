@@ -356,7 +356,7 @@ fun YtPrimaryButton(
         ),
         modifier = modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .onFocusChanged { focused = it.isFocused },
+            .onFocusChanged { focused = it.hasFocus },
         content = content
     )
 }
@@ -387,7 +387,7 @@ fun YtSecondaryButton(
         ),
         modifier = modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
-            .onFocusChanged { focused = it.isFocused },
+            .onFocusChanged { focused = it.hasFocus },
         content = content
     )
 }
@@ -413,7 +413,7 @@ fun YtSwitch(
                 if (focused) Yt.FocusBorder else Yt.Transparent,
                 RoundedCornerShape(20.dp)
             )
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { focused = it.hasFocus }
             .padding(horizontal = 4.dp, vertical = 2.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -467,7 +467,7 @@ fun YtIconButton(
                 if (focused) Yt.Cream else Yt.BorderSoft.copy(alpha = 0.8f),
                 RoundedCornerShape(14.dp)
             )
-            .onFocusChanged { focused = it.isFocused },
+            .onFocusChanged { focused = it.hasFocus },
         content = content
     )
 }
@@ -498,7 +498,7 @@ fun YtChip(
                 if (active) Yt.Cream else Yt.BorderSoft,
                 shape
             )
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { focused = it.hasFocus }
             .clickable { onClick() },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,

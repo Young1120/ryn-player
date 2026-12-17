@@ -1,6 +1,6 @@
 {
-  "version": "0.5.14",
-  "name": "云幕直播 v0.5.14",
-  "notes": "手机端按钮放大美化，播放界面控制层透明无色块。",
+  "version": "0.5.15",
+  "name": "云幕直播 v0.5.15",
+  "notes": "全面审计修复：节目指南崩溃、分组重名崩溃、订阅限长防卡死、断流自动切线等。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }

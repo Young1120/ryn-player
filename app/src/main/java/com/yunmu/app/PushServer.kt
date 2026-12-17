@@ -58,7 +58,7 @@ class PushServer(
                     } catch (_: Exception) {
                         break
                     }
-                    val done = handle(client, token)
+                    val done = runCatching { handle(client, token) }.getOrDefault(false)
                     if (done) {
                         closeReason = "已收到订阅"
                         break

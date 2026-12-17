@@ -603,7 +603,7 @@ class Store(context: Context) {
     fun isLocalSource(url: String): Boolean = url.startsWith(LOCAL_PREFIX)
 
     fun importLocalSource(name: String, content: String): SourceConfig {
-        val fileName = "import_${System.currentTimeMillis()}.m3u"
+        val fileName = "import_${System.currentTimeMillis()}_${java.util.UUID.randomUUID()}.m3u"
         File(importsDir, fileName).writeText(content, Charsets.UTF_8)
         return SourceConfig(name.ifBlank { "本地文件" }, LOCAL_PREFIX + fileName)
     }
@@ -836,7 +836,20 @@ object Fetcher {
             val code = conn.responseCode
             if (code !in 200..299) throw HttpStatusException(code)
             val stream = maybeGzip(conn.inputStream, conn.contentEncoding, url)
-            return stream.bufferedReader(Charsets.UTF_8).readText()
+            // 限长读取：误填大文件/直播流地址时不 OOM（订阅/EPG 上限 30MB）
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(64 * 1024)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > 30 * 1024 * 1024) {
+                    throw IllegalStateException("内容过大（超过 30MB），请检查地址是否正确")
+                }
+                out.write(buf, 0, n)
+            }
+            return out.toString("UTF-8")
         } finally {
             conn.disconnect()
         }

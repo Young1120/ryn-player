@@ -208,7 +208,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.14"
+        const val CURRENT_VERSION = "0.5.15"
     }
 
     // ---- 自动切换线路状态 ----
@@ -351,7 +351,17 @@ class AppState(
                         }
                     }
                 }
-                Player.STATE_ENDED, Player.STATE_IDLE -> {
+                Player.STATE_ENDED -> {
+                    stallJob?.cancel(); stallJob = null
+                    // 直播断流：自动切线/重连，不黑屏无提示
+                    if (!isCatchup && hasBeenReady && playError == null) {
+                        if (!autoSwitchToNext("断流")) {
+                            buffering = false
+                            playError = "播放已结束（服务器断流），可重试或手动切线路"
+                        }
+                    }
+                }
+                Player.STATE_IDLE -> {
                     stallJob?.cancel(); stallJob = null
                 }
             }
@@ -914,9 +924,9 @@ class AppState(
         val line = ch.lines[safeLine]
         catchupProgramme = catchup
         cancelAutoJobs()
+        bufferStarts.clear()
         if (!auto) {
             triedLines.clear()
-            bufferStarts.clear()
             lastStallSwitchAt = 0L
         }
         if (!keepTried) { reconnectTried = false; mimeFallbackTried = false }
@@ -1073,8 +1083,8 @@ class AppState(
         val regions = channels.mapNotNull { regionOf(it) }.groupingBy { it }.eachCount()
             .filterValues { it >= 3 }.keys.sorted()
             .map { "地区·$it" }
-        return listOf("全部", "收藏", "最近", "已隐藏") + regions +
-            channels.map { it.group }.distinct()
+        return (listOf("全部", "收藏", "最近", "已隐藏") + regions +
+            channels.map { it.group }).distinct()
     }
 
     /**

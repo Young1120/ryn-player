@@ -1715,7 +1715,7 @@ private fun PhoneEpgGrid(
                                 val startMinute = ((programme.startMs - dayStartMs) / 60_000L)
                                     .toInt().coerceIn(0, 1439)
                                 val endMinute = ((programme.stopMs - dayStartMs) / 60_000L)
-                                    .toInt().coerceIn(startMinute + 5, 1440)
+                                    .toInt().coerceIn(0, 1440).coerceAtLeast(minOf(startMinute + 5, 1440))
                                 val isNow = nowMs in programme.startMs until programme.stopMs
                                 val isPast = programme.stopMs <= nowMs
                                 Column(

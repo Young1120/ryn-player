@@ -313,10 +313,10 @@ fun TvApp(state: AppState, activity: MainActivity) {
                     if (showPanel) false else { state.stepChannel(1); true }
                 }
                 KeyEvent.KEYCODE_CHANNEL_UP -> {
-                    if (showPanel) false else { state.stepChannel(-1); true }
+                    if (showPanel) false else { state.stepChannel(1); true }
                 }
                 KeyEvent.KEYCODE_CHANNEL_DOWN -> {
-                    if (showPanel) false else { state.stepChannel(1); true }
+                    if (showPanel) false else { state.stepChannel(-1); true }
                 }
                 // 确认键打开选台覆盖层（纯选台）
                 KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
@@ -1364,7 +1364,7 @@ private fun TvChannelPanel(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            itemsIndexed(groups, key = { _, group -> group }) { index, group ->
+                            itemsIndexed(groups, key = { index, group -> "$index-$group" }) { index, group ->
                                 TvGroupItem(
                                     label = group,
                                     count = state.visibleChannels(group).size,
@@ -2134,7 +2134,7 @@ private fun TvEpgGuide(
                                                         ).toInt().coerceIn(0, 1439)
                                                     val endMinute = (
                                                         (programme.stopMs - dayStartMs) / 60_000L
-                                                        ).toInt().coerceIn(startMinute + 5, 1440)
+                                                        ).toInt().coerceIn(0, 1440).coerceAtLeast(minOf(startMinute + 5, 1440))
                                                     val startX = startMinute * pxPerMinute
                                                     val blockWidth =
                                                         (endMinute - startMinute) * pxPerMinute

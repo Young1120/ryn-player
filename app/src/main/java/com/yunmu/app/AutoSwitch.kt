@@ -82,6 +82,6 @@ object PlaybackUrls {
 
     /** 地址的域名（失败提示/日志用，不带路径与参数） */
     fun hostOf(url: String): String =
-        runCatching { java.net.URL(url).host }.getOrNull()?.takeIf { it.isNotBlank() }
+        runCatching { java.net.URI(url).host }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: "未知服务器"
 }
