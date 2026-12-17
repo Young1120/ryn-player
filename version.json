@@ -1,6 +1,6 @@
 {
-  "version": "0.5.18",
-  "name": "云幕直播 v0.5.18",
-  "notes": "复查问题修复：防误删订阅、PIN焦点、后台暂停、令牌防泄露、pipe头解析等。",
+  "version": "0.5.19",
+  "name": "云幕直播 v0.5.19",
+  "notes": "彻底审计一次性修复：家长锁验PIN、失败卡遥控、缓存防毒化、GBK源、冻结看门狗等。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }

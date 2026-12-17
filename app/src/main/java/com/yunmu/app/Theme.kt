@@ -14,7 +14,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.IconButton
@@ -108,6 +112,8 @@ object Yt {
     val DisabledBg = BtnBg.copy(alpha = 0.45f)
     val DisabledText = TextSub
     val OnDark = Color.White                 // 视频/全屏深色衬底上的文字图标
+    // 全屏播放/暂停等控制键专用白色：深色画面上必须白，勿用 BtnText（手机端为深棕）
+    val FullscreenIcon = Color.White
     val VideoBg = Color.Black                // 播放画面底
     val Transparent = Color.Transparent
     val ScrimStrong = Color(0xCC000000)
@@ -158,11 +164,14 @@ fun YunmuTheme(content: @Composable () -> Unit) {
 /** 画质标记：频道名含 4K/超高清时显示小徽标（标称画质，实际以播放分辨率为准） */
 @Composable
 fun QualityBadge(channelName: String, fontSize: Int = 12) {
-    val label = when {
-        channelName.contains("4K", ignoreCase = true) -> "4K"
-        channelName.contains("超高清") -> "超高清"
-        else -> return
-    }
+    // 列表滚动时避免每帧重复 contains 扫描
+    val label = remember(channelName) {
+        when {
+            channelName.contains("4K", ignoreCase = true) -> "4K"
+            channelName.contains("超高清") -> "超高清"
+            else -> null
+        }
+    } ?: return
     Box(
         Modifier.clip(RoundedCornerShape(6.dp))
             .background(Yt.Accent.copy(alpha = 0.20f))
@@ -287,6 +296,67 @@ object YtIcons {
             lineTo(22f, 14.5f); lineTo(12f, 20f); lineTo(2f, 14.5f); close()
         }
     }.build()
+}
+
+/**
+ * 频道名文本：长名两种策略二选一，避免一律省略号看不全。
+ * - [marquee]=true：单行跑马（适合播放信息条/当前频道大标题；列表里勿批量开，动画耗电）；
+ * - [marquee]=false：按 [maxLines] 换行，超出才省略（适合频道卡片/列表行）。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun ChannelNameText(
+    name: String,
+    modifier: Modifier = Modifier,
+    color: Color = Yt.TextMain,
+    fontSize: Int = 16,
+    fontWeight: FontWeight = FontWeight.Normal,
+    marquee: Boolean = false,
+    maxLines: Int = 2,
+    textAlign: TextAlign? = null
+) {
+    if (marquee) {
+        Text(
+            name,
+            color = color,
+            fontSize = fontSize.sp,
+            fontWeight = fontWeight,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Visible,
+            textAlign = textAlign,
+            modifier = modifier.basicMarquee()
+        )
+    } else {
+        Text(
+            name,
+            color = color,
+            fontSize = fontSize.sp,
+            fontWeight = fontWeight,
+            maxLines = maxLines.coerceAtLeast(1),
+            overflow = TextOverflow.Ellipsis,
+            textAlign = textAlign,
+            modifier = modifier
+        )
+    }
+}
+
+/**
+ * 全屏播放/暂停键图标：固定白色（[Yt.FullscreenIcon]），不随按钮配色变深棕，
+ * 深色画面上保证可见。调用方勿再传 tint 覆盖。
+ */
+@Composable
+fun FullscreenPlayPauseIcon(
+    playing: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val icon = if (playing) YtIcons.Pause else Icons.Filled.PlayArrow
+    Icon(
+        icon,
+        contentDescription = if (playing) "暂停" else "播放",
+        tint = Yt.FullscreenIcon,
+        modifier = modifier
+    )
 }
 
 /** 台标：加载失败或无台标时显示频道名首字占位 */
@@ -550,8 +620,10 @@ fun EmptyState(
 fun ProgrammeProgress(programme: Programme, modifier: Modifier = Modifier, height: Dp = 5.dp) {
     var now by remember(programme) { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(programme) {
-        while (true) {
-            delay(20_000)
+        // 只在节目进行中 tick，结束后停；末段按剩余时间醒来一次到 100%
+        while (now < programme.stopMs) {
+            val remaining = programme.stopMs - now
+            delay(minOf(20_000L, remaining).coerceAtLeast(1L))
             now = System.currentTimeMillis()
         }
     }
@@ -572,20 +644,26 @@ fun ProgrammeProgress(programme: Programme, modifier: Modifier = Modifier, heigh
 private fun Modifier.fillMaxWidthCompat(fraction: Float): Modifier =
     this.then(Modifier.fillMaxWidth(fraction))
 
-fun fmtTime(ms: Long): String =
-    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
+// 不用 ThreadLocal.withInitial（API 24+，minSdk 23 会崩），用子类 initialValue
+private val fmtTimeLocal = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat =
+        SimpleDateFormat("HH:mm", Locale.getDefault())
+}
 
-/** 实时时钟文本，每 10 秒刷新 */
+fun fmtTime(ms: Long): String = fmtTimeLocal.get()!!.format(Date(ms))
+
+/** 实时时钟文本，对齐分钟边界刷新 */
 @Composable
 fun rememberClockText(withDate: Boolean = true): String {
     var text by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(withDate) {
         val fmt = SimpleDateFormat(
             if (withDate) "M月d日 EEEE  HH:mm" else "HH:mm", Locale.CHINA
         )
         while (true) {
             text = fmt.format(Date())
-            delay(10_000)
+            // 显示精度只到分钟：睡到下一分钟边界再刷新
+            delay(60_000L - System.currentTimeMillis() % 60_000L)
         }
     }
     return text
@@ -631,34 +709,36 @@ fun NowNextText(
     showProgress: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    // 分钟 tick：跨节目边界自动刷新当前/下一节目，不用等换台或重组
-    var minuteTick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            // 对齐到下一分钟边界再 tick，刷新时机贴合节目切换
-            delay(60_000L - System.currentTimeMillis() % 60_000L)
-            minuteTick++
-        }
-    }
-    val (now, next) = remember(channel.key, epg, minuteTick) {
+    // 按节目边界 tick：睡到当前节目结束/下一节目开始再刷新，
+    // 不再每分钟空醒（列表里多个 NowNext 时省电省重组）；封顶 5 分钟防时钟漂移。
+    var tick by remember { mutableIntStateOf(0) }
+    val (now, next) = remember(channel.key, epg, tick) {
         epg?.nowNext(channel) ?: (null to null)
+    }
+    LaunchedEffect(channel.key, epg, tick, now?.startMs, now?.stopMs, next?.startMs) {
+        val nowMs = System.currentTimeMillis()
+        val boundary = listOfNotNull(now?.stopMs, next?.startMs)
+            .filter { it > nowMs }.minOrNull()
+        val wait = if (boundary != null) boundary - nowMs + 200L else 5 * 60_000L
+        delay(wait.coerceIn(1_000L, 5 * 60_000L))
+        tick++
     }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (now != null) {
-            Text(
+            ChannelNameText(
                 "${fmtTime(now.startMs)}–${fmtTime(now.stopMs)}  ${now.title}",
-                color = Yt.Live, fontSize = nowSize.sp, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis
+                color = Yt.Live, fontSize = nowSize, fontWeight = FontWeight.SemiBold,
+                maxLines = 2
             )
             if (showProgress) ProgrammeProgress(now, Modifier.fillMaxWidthCompat(1f))
         } else {
             Text("暂无节目单信息", color = Yt.TextSub, fontSize = nowSize.sp)
         }
         if (next != null) {
-            Text(
+            ChannelNameText(
                 "下一节目 ${fmtTime(next.startMs)}  ${next.title}",
-                color = Yt.TextSub, fontSize = nextSize.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis
+                color = Yt.TextSub, fontSize = nextSize,
+                maxLines = 2
             )
         }
     }

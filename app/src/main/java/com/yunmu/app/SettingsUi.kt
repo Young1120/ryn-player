@@ -41,6 +41,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,7 +82,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** 设置表单状态，TV / 手机两套布局共用 */
+/**
+ * 设置表单状态，TV / 手机两套布局共用。
+ *
+ * 防覆盖：记住加载时的基线（baseline）。备份恢复/外部变更改了 store 后，
+ * 用户没动过的字段自动同步成新值，退出保存时绝不把旧表单写回覆盖恢复结果；
+ * 用户与外部都改了同一字段时以外部（恢复）为准并同步表单。
+ */
 class SettingsForm(
     private val store: Store,
     /** 订阅增删改后回调：立即刷新频道，不用等「保存并刷新」或重启 */
@@ -96,48 +103,24 @@ class SettingsForm(
     var globalReferer by mutableStateOf(store.globalReferer)
     var message by mutableStateOf("")
 
-    fun persistSources() = store.saveSources(sources)
+    // 基线：上次与 store 对齐时的值，用于区分「用户改的」与「外部改的」
+    private var baseSources: List<SourceConfig> = sources.toList()
+    private var baseEpgUrl = store.epgUrl
+    private var baseEpgAuto = store.epgAutoEnabled
+    private var baseUa = store.globalUserAgent
+    private var baseReferer = store.globalReferer
 
-    /** EPG 自动采用开关即改即存并刷新，不用等「保存并刷新」 */
-    fun applyEpgAutoEnabled(enabled: Boolean) {
-        epgAutoEnabled = enabled
-        store.epgAutoEnabled = enabled
-        message = "正在刷新频道…"
-        onSourcesChanged()
+    companion object {
+        /** 订阅源数量上限：所有添加入口（手动/扫码/文件）统一校验 */
+        const val MAX_SOURCES = 50
     }
 
-    fun toggleSource(index: Int, enabled: Boolean) {
-        sources[index] = sources[index].copy(enabled = enabled)
-        persistSources()
-        message = "正在刷新频道…"
-        onSourcesChanged()
+    fun persistSources() {
+        store.saveSources(sources)
+        baseSources = sources.toList()
     }
 
-    fun deleteSource(index: Int) {
-        store.deleteLocalSourceFile(sources[index].url)
-        sources.removeAt(index)
-        persistSources()
-        message = "已删除，正在刷新频道…"
-        onSourcesChanged()
-    }
-
-    /** 扫码推送收到的订阅 */
-    fun addPushedSource(name: String, url: String) {
-        sources += SourceConfig(name.ifBlank { "订阅源 ${sources.size + 1}" }, url)
-        persistSources()
-        message = "已收到推送的订阅，正在刷新频道…"
-        onSourcesChanged()
-    }
-
-    /** 从本地文件导入的订阅（内容存本地） */
-    fun addLocalSource(name: String, content: String) {
-        sources += store.importLocalSource(name, content)
-        persistSources()
-        message = "已从文件导入，正在刷新频道…"
-        onSourcesChanged()
-    }
-
-    /** 备份恢复后重读表单 */
+    /** 备份恢复后重读表单并重置基线，旧草稿一并清掉不写回 */
     fun reloadFromStore() {
         sources.clear()
         sources.addAll(store.loadSources())
@@ -145,19 +128,161 @@ class SettingsForm(
         epgAutoEnabled = store.epgAutoEnabled
         globalUa = store.globalUserAgent
         globalReferer = store.globalReferer
+        newName = ""
+        newUrl = ""
+        textDirty = false
+        resetBaseline()
+    }
+
+    private fun resetBaseline() {
+        baseSources = sources.toList()
+        baseEpgUrl = store.epgUrl
+        baseEpgAuto = store.epgAutoEnabled
+        baseUa = store.globalUserAgent
+        baseReferer = store.globalReferer
+    }
+
+    /**
+     * 同步外部变更（备份恢复等）：用户没改的字段跟随 store；
+     * 双方都改了以 store 为准。返回是否有字段被同步。
+     * 设置页周期调用 + 保存前调用，双保险防旧表单覆盖。
+     */
+    fun syncExternalChanges(): Boolean {
+        var changed = false
+        val storedSources = store.loadSources()
+        if (storedSources != baseSources) {
+            // 外部动过订阅：无论表单是否也动过，都以外部为准重新对齐
+            sources.clear()
+            sources.addAll(storedSources)
+            baseSources = storedSources
+            changed = true
+        }
+        if (store.epgUrl != baseEpgUrl) {
+            epgUrl = store.epgUrl; baseEpgUrl = store.epgUrl; changed = true
+        }
+        if (store.epgAutoEnabled != baseEpgAuto) {
+            epgAutoEnabled = store.epgAutoEnabled
+            baseEpgAuto = store.epgAutoEnabled; changed = true
+        }
+        if (store.globalUserAgent != baseUa) {
+            globalUa = store.globalUserAgent; baseUa = store.globalUserAgent
+            changed = true
+        }
+        if (store.globalReferer != baseReferer) {
+            globalReferer = store.globalReferer; baseReferer = store.globalReferer
+            changed = true
+        }
+        if (changed) textDirty = false
+        return changed
+    }
+
+    /** EPG 自动采用开关即改即存并刷新，不用等「保存并刷新」 */
+    fun applyEpgAutoEnabled(enabled: Boolean) {
+        syncExternalChanges()
+        epgAutoEnabled = enabled
+        store.epgAutoEnabled = enabled
+        baseEpgAuto = enabled
+        message = "正在刷新频道…"
+        onSourcesChanged()
+    }
+
+    /** 按对象定位切换：列表移位/外部变更后不误切到别的源 */
+    fun toggleSource(source: SourceConfig, enabled: Boolean) {
+        if (syncExternalChanges()) {
+            message = "订阅已更新，已重新同步，请重试。"
+            return
+        }
+        val index = sources.indexOf(source)
+        if (index < 0) return
+        sources[index] = sources[index].copy(enabled = enabled)
+        persistSources()
+        message = "正在刷新频道…"
+        onSourcesChanged()
+    }
+
+    fun toggleSource(index: Int, enabled: Boolean) {
+        sources.getOrNull(index)?.let { toggleSource(it, enabled) }
+    }
+
+    /** 删除后其余源相对顺序不变（只 removeAt 一项，不重排） */
+    fun deleteSource(source: SourceConfig) {
+        if (syncExternalChanges()) {
+            message = "订阅已更新，已重新同步，请重试。"
+            return
+        }
+        val index = sources.indexOf(source)
+        if (index < 0) return
+        store.deleteLocalSourceFile(sources[index].url)
+        sources.removeAt(index)
+        persistSources()
+        message = "已删除，正在刷新频道…"
+        onSourcesChanged()
+    }
+
+    fun deleteSource(index: Int) {
+        sources.getOrNull(index)?.let { deleteSource(it) }
+    }
+
+    /** 添加前校验：上限 + 去重。返回拦截原因，null 表示可添加 */
+    fun checkAddable(url: String): String? {
+        if (sources.size >= MAX_SOURCES) {
+            return "订阅源已达上限 $MAX_SOURCES 个，请先删除不用的再添加。"
+        }
+        val normalized = normalizeUrl(url)
+        val dup = sources.firstOrNull { normalizeUrl(it.url) == normalized }
+        if (dup != null) return "该订阅已存在（「${dup.name}」），未重复添加。"
+        return null
+    }
+
+    private fun normalizeUrl(url: String): String =
+        url.trim().trimEnd('/')
+
+    /** 扫码推送确认后添加；上限/重复时提示并返回 false */
+    fun addPushedSource(name: String, url: String): Boolean {
+        syncExternalChanges()
+        checkAddable(url)?.let { message = it; return false }
+        sources += SourceConfig(name.ifBlank { "订阅源 ${sources.size + 1}" }, url.trim())
+        persistSources()
+        message = "已添加推送的订阅，正在刷新频道…"
+        onSourcesChanged()
+        return true
+    }
+
+    /** 从本地文件导入的订阅（内容存本地）；上限/同名重复时提示并返回 false */
+    fun addLocalSource(name: String, content: String): Boolean {
+        syncExternalChanges()
+        if (sources.size >= MAX_SOURCES) {
+            message = "订阅源已达上限 $MAX_SOURCES 个，请先删除不用的再添加。"
+            return false
+        }
+        // 本地源地址是内部路径无法按 URL 去重，按名称判重并提示
+        val dup = sources.firstOrNull {
+            it.url.startsWith(Store.LOCAL_PREFIX) && it.name == name
+        }
+        if (dup != null) {
+            message = "已有同名本地订阅「$name」，未重复导入；如需更新请先删除旧的。"
+            return false
+        }
+        sources += store.importLocalSource(name, content)
+        persistSources()
+        message = "已从文件导入，正在刷新频道…"
+        onSourcesChanged()
+        return true
     }
 
     fun addSource() {
+        syncExternalChanges()
         val url = newUrl.trim()
-        if (url.startsWith("http://") || url.startsWith("https://")) {
-            sources += SourceConfig(newName.trim().ifBlank { "订阅源 ${sources.size + 1}" }, url)
-            persistSources()
-            newName = ""; newUrl = ""
-            message = "已添加，正在刷新频道…"
-            onSourcesChanged()
-        } else {
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
             message = "地址需以 http:// 或 https:// 开头。"
+            return
         }
+        checkAddable(url)?.let { message = it; return }
+        sources += SourceConfig(newName.trim().ifBlank { "订阅源 ${sources.size + 1}" }, url)
+        persistSources()
+        newName = ""; newUrl = ""
+        message = "已添加，正在刷新频道…"
+        onSourcesChanged()
     }
 
     // 文本字段改动标记：退出设置自动保存后据此刷新生效
@@ -165,35 +290,59 @@ class SettingsForm(
 
     /** 文本字段即改即存（EPG/UA/Referer），进程被杀/切后台也不丢 */
     fun updateEpgUrl(value: String) {
+        // 外部刚恢复过而表单还是旧值时，先同步再接受编辑，避免旧值拼写回
+        if (store.epgUrl != baseEpgUrl && epgUrl == baseEpgUrl) {
+            syncExternalChanges()
+            message = "节目单地址已被外部更新，已重新同步。"
+            return
+        }
         if (value != epgUrl) textDirty = true
         epgUrl = value
         store.epgUrl = value.trim()
+        baseEpgUrl = store.epgUrl
     }
 
     fun updateGlobalUa(value: String) {
+        if (store.globalUserAgent != baseUa && globalUa == baseUa) {
+            syncExternalChanges()
+            message = "请求头已被外部更新，已重新同步。"
+            return
+        }
         if (value != globalUa) textDirty = true
         globalUa = value
         store.globalUserAgent = value.trim().ifBlank { Store.DEFAULT_UA }
+        baseUa = store.globalUserAgent
     }
 
     fun updateGlobalReferer(value: String) {
+        if (store.globalReferer != baseReferer && globalReferer == baseReferer) {
+            syncExternalChanges()
+            message = "请求头已被外部更新，已重新同步。"
+            return
+        }
         if (value != globalReferer) textDirty = true
         globalReferer = value
         store.globalReferer = value.trim()
+        baseReferer = store.globalReferer
     }
 
     /**
-     * 保存全部；[notify]=true（退出设置自动保存）且文本改过时触发刷新立即生效。
+     * 保存全部；保存前先同步外部变更，旧表单不覆盖恢复结果。
+     * [notify]=true（退出设置自动保存）且文本改过时触发刷新立即生效。
      * 「保存并刷新」按钮走 onSaveRefresh，传 notify=false 避免重复刷新。
      */
     fun saveAll(notify: Boolean = true) {
-        store.epgUrl = epgUrl.trim()
-        store.epgAutoEnabled = epgAutoEnabled
-        store.globalUserAgent = globalUa.trim().ifBlank { Store.DEFAULT_UA }
-        store.globalReferer = globalReferer.trim()
-        persistSources()
+        val externalSynced = syncExternalChanges()
+        if (!externalSynced) {
+            store.epgUrl = epgUrl.trim()
+            store.epgAutoEnabled = epgAutoEnabled
+            store.globalUserAgent = globalUa.trim().ifBlank { Store.DEFAULT_UA }
+            store.globalReferer = globalReferer.trim()
+            persistSources()
+        }
         if (notify && textDirty) onSourcesChanged()
         textDirty = false
+        resetBaseline()
     }
 }
 
@@ -211,11 +360,19 @@ private fun YtTextField(
     if (clickToEdit) {
         // TV 端：遥控器焦点落到输入框会直接弹系统输入法，移动焦点就被打断；
         // 改为只读展示，焦点只高亮，按确认键才弹编辑框，确认/取消后焦点回到原处不再弹。
-        var editing by remember { mutableStateOf(false) }
+        var editing by rememberSaveable { mutableStateOf(false) }
         var focused by remember { mutableStateOf(false) }
+        val boxFocus = remember { FocusRequester() }
+        var wasEditing by remember { mutableStateOf(false) }
+        LaunchedEffect(editing) {
+            // 编辑弹窗关闭后焦点回到原输入框，不丢到分类栏
+            if (!editing && wasEditing) runCatching { boxFocus.requestFocus() }
+            wasEditing = editing
+        }
         val shape = RoundedCornerShape(14.dp)
         Box(
             modifier
+                .focusRequester(boxFocus)
                 .clip(shape)
                 .background(Yt.Card)
                 .border(if (focused) 3.dp else 1.dp, if (focused) Yt.Accent else Yt.Outline, shape)
@@ -237,6 +394,8 @@ private fun YtTextField(
         }
         if (editing) {
             var draft by remember { mutableStateOf(value) }
+            // 外部变更（备份恢复）同步了表单值时，草稿跟随，不把旧值写回
+            LaunchedEffect(value) { draft = value }
             val fieldFocus = remember { FocusRequester() }
             LaunchedEffect(Unit) { fieldFocus.requestFocus() }
             androidx.compose.ui.window.Dialog(
@@ -335,7 +494,8 @@ private fun SourceRow(
     source: SourceConfig,
     big: Boolean,
     onToggle: (Boolean) -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    deleteFocus: FocusRequester? = null
 ) {
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Yt.Card)
@@ -370,9 +530,14 @@ private fun SourceRow(
             onCheckedChange = onToggle
         )
         // 按订阅地址+名称记确认状态：删一条后列表移位不会串到下一条误删
-        var confirmDelete by remember(source.url, source.name) { mutableStateOf(false) }
+        var confirmDelete by rememberSaveable(source.url, source.name) { mutableStateOf(false) }
         if (confirmDelete) {
-            YtSecondaryButton(onClick = onDelete, shape = RoundedCornerShape(12.dp)) {
+            YtSecondaryButton(
+                onClick = onDelete, shape = RoundedCornerShape(12.dp),
+                modifier = if (deleteFocus != null) {
+                    Modifier.focusRequester(deleteFocus)
+                } else Modifier
+            ) {
                 Text("确认删除", color = Yt.Error,
                     fontSize = if (big) 17.sp else 14.sp, fontWeight = FontWeight.Bold)
             }
@@ -381,7 +546,12 @@ private fun SourceRow(
                 Text("取消", fontSize = if (big) 17.sp else 14.sp)
             }
         } else {
-            YtIconButton(onClick = { confirmDelete = true }) {
+            YtIconButton(
+                onClick = { confirmDelete = true },
+                modifier = if (deleteFocus != null) {
+                    Modifier.focusRequester(deleteFocus)
+                } else Modifier
+            ) {
                 Icon(Icons.Filled.Delete, contentDescription = "删除", tint = Yt.Error)
             }
         }
@@ -453,7 +623,7 @@ private fun AboutBlock(state: AppState, big: Boolean, version: String = AppState
 @Composable
 private fun UpdateCheckBlock(state: AppState, big: Boolean) {
     val context = LocalContext.current
-    var autoCheck by remember(state.autoCheckUpdateEnabled) {
+    var autoCheck by rememberSaveable(state.autoCheckUpdateEnabled) {
         mutableStateOf(state.autoCheckUpdateEnabled)
     }
     val fs = if (big) 18 else 14
@@ -615,31 +785,43 @@ private fun QrCodeView(text: String, modifier: Modifier = Modifier) {
 }
 
 /**
- * 扫码添加订阅弹窗：启动临时推送服务并显示二维码，
- * 收到推送/超时/取消自动关闭服务。仅主动打开时运行，不常驻。
+ * 扫码添加订阅弹窗：启动临时推送服务并显示二维码。
+ * 取消/返回/点外关闭立即停服务关 socket；收到推送后先在本界面确认
+ * （名称+脱敏地址）再保存，不自动入库；保存后明确显示成功再由用户关闭。
  */
 @Composable
 private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit) {
     var pushUrl by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf("正在启动…") }
     var remainSec by remember { mutableIntStateOf(300) }
+    // 待确认的推送（未保存）与保存成功标记
+    var pending by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var savedName by remember { mutableStateOf<String?>(null) }
+    val cancelFocus = remember { FocusRequester() }
+    val confirmFocus = remember { FocusRequester() }
     val server = remember {
         PushServer(
             onReceived = { name, url ->
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    form.addPushedSource(name, url)
-                    onClose()
+                    // 只暂存待确认，不直接保存；服务随即关闭不再收第二条
+                    pending = name to url
+                    status = "收到一条订阅，请确认后添加。"
                 }
             },
             onClosed = { reason ->
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
-                    if (reason != "已收到订阅" && reason != "已取消") {
+                    if (reason != "已收到订阅" && reason != "已取消" && pending == null) {
                         form.message = reason
                         onClose()
                     }
                 }
             }
         )
+    }
+    fun closeNow() {
+        // 取消/关闭立即停服务关 socket，不等弹窗 dispose
+        server.stop()
+        onClose()
     }
     DisposableEffect(Unit) {
         val url = server.start()
@@ -651,16 +833,25 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
         }
         onDispose { server.stop() }
     }
-    LaunchedEffect(pushUrl) {
-        if (pushUrl != null) {
+    LaunchedEffect(pushUrl, pending) {
+        if (pushUrl != null && pending == null && savedName == null) {
             while (remainSec > 0) {
                 delay(1000)
                 remainSec--
             }
         }
     }
+    // 弹窗初始焦点：等待时落取消键，待确认时落确认添加键
+    LaunchedEffect(pending, savedName) {
+        delay(80)
+        runCatching {
+            if (pending != null && savedName == null) confirmFocus.requestFocus()
+            else cancelFocus.requestFocus()
+        }
+    }
+    BackHandler { closeNow() }
     androidx.compose.ui.window.Dialog(
-        onDismissRequest = onClose,
+        onDismissRequest = { closeNow() },
         properties = androidx.compose.ui.window.DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false
@@ -688,24 +879,134 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
                 fontSize = if (big) 26.sp else 22.sp, fontWeight = FontWeight.Bold)
             Text(status, color = Yt.TextSub,
                 fontSize = if (big) 19.sp else 15.sp, lineHeight = if (big) 27.sp else 21.sp)
-            pushUrl?.let { url ->
-                QrCodeView(
-                    url,
-                    Modifier.size(if (big) 260.dp else 240.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                )
-                Text(url, color = Yt.Accent, fontSize = if (big) 19.sp else 14.sp,
-                    fontWeight = FontWeight.SemiBold)
-                Text(
-                    "手机需与本设备在同一局域网 · ${remainSec / 60}分${remainSec % 60}秒后自动关闭",
-                    color = Yt.TextSub, fontSize = if (big) 17.sp else 13.sp
-                )
-            }
-            YtSecondaryButton(onClick = onClose, shape = RoundedCornerShape(14.dp)) {
-                Text("取消", fontSize = if (big) 20.sp else 16.sp)
+            val pendingNow = pending
+            when {
+                savedName != null -> {
+                    Icon(Icons.Filled.Check, contentDescription = null, tint = Yt.Live,
+                        modifier = Modifier.size(if (big) 48.dp else 40.dp))
+                    Text("已添加「$savedName」，正在刷新频道。",
+                        color = Yt.TextMain, fontSize = if (big) 20.sp else 16.sp,
+                        fontWeight = FontWeight.SemiBold)
+                    YtPrimaryButton(
+                        onClick = { closeNow() },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.focusRequester(cancelFocus)
+                    ) {
+                        Text("完成", fontSize = if (big) 20.sp else 16.sp,
+                            fontWeight = FontWeight.Bold)
+                    }
+                }
+                pendingNow != null -> {
+                    val (name, url) = pendingNow
+                    Text(name.ifBlank { "（未命名订阅）" }, color = Yt.TextMain,
+                        fontSize = if (big) 21.sp else 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(maskUrlForDisplay(url), color = Yt.Accent,
+                        fontSize = if (big) 17.sp else 13.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    // 上限/重复在确认前就明说，确认键点了也会被表单校验拦截
+                    form.checkAddable(url)?.let { warn ->
+                        Text(warn, color = Yt.Warning,
+                            fontSize = if (big) 17.sp else 14.sp)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        YtPrimaryButton(
+                            onClick = {
+                                if (form.addPushedSource(name, url)) {
+                                    savedName = name.ifBlank { "订阅源" }
+                                    status = "添加成功。"
+                                } else {
+                                    status = form.message
+                                    pending = null
+                                }
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.focusRequester(confirmFocus)
+                        ) {
+                            Text("确认添加", fontSize = if (big) 20.sp else 16.sp,
+                                fontWeight = FontWeight.Bold)
+                        }
+                        YtSecondaryButton(
+                            onClick = { closeNow() },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.focusRequester(cancelFocus)
+                        ) {
+                            Text("放弃", fontSize = if (big) 20.sp else 16.sp)
+                        }
+                    }
+                }
+                else -> {
+                    pushUrl?.let { url ->
+                        QrCodeView(
+                            url,
+                            Modifier.size(if (big) 260.dp else 240.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                        )
+                        Text(url, color = Yt.Accent, fontSize = if (big) 19.sp else 14.sp,
+                            fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "手机需与本设备在同一局域网 · ${remainSec / 60}分${remainSec % 60}秒后自动关闭",
+                            color = Yt.TextSub, fontSize = if (big) 17.sp else 13.sp
+                        )
+                    }
+                    YtSecondaryButton(
+                        onClick = { closeNow() },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.focusRequester(cancelFocus)
+                    ) {
+                        Text("取消", fontSize = if (big) 20.sp else 16.sp)
+                    }
+                }
             }
         }
     }
+    }
+}
+
+/**
+ * 订阅列表：key 用地址+名称+同名序号（重复源也不串行）；
+ * TV 删除一行后焦点落到相邻行删除键（删末行落上一行），不跳回分类栏。
+ */
+@Composable
+private fun SourceList(form: SettingsForm, big: Boolean) {
+    val deleteFocusers = remember { mutableMapOf<String, FocusRequester>() }
+    var pendingFocusIndex by remember { mutableStateOf<Int?>(null) }
+    val keys = run {
+        val seen = mutableMapOf<String, Int>()
+        form.sources.map { src ->
+            val base = src.url + "|" + src.name
+            val n = seen[base] ?: 0
+            seen[base] = n + 1
+            "$base#$n"
+        }
+    }
+    LaunchedEffect(keys) {
+        val targetIndex = pendingFocusIndex ?: return@LaunchedEffect
+        pendingFocusIndex = null
+        if (big) {
+            delay(60)
+            // 按删除后的新列表取相邻行（重复源 key 序号会变，按下标最稳）
+            val target = keys.getOrNull(targetIndex) ?: keys.lastOrNull()
+            if (target != null) {
+                runCatching { deleteFocusers[target]?.requestFocus() }
+            }
+        }
+    }
+    form.sources.forEachIndexed { i, src ->
+        val rowKey = keys[i]
+        key(rowKey) {
+            SourceRow(
+                src, big = big,
+                onToggle = { form.toggleSource(src, it) },
+                onDelete = {
+                    // 先记下删除后应聚焦的相邻行，再删（顺序其余行不变）
+                    pendingFocusIndex = i
+                    form.deleteSource(src)
+                },
+                deleteFocus = deleteFocusers.getOrPut(rowKey) { FocusRequester() }
+            )
+        }
     }
 }
 
@@ -714,7 +1015,25 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
 private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var showPush by remember { mutableStateOf(false) }
+    var showPush by rememberSaveable { mutableStateOf(false) }
+    val pushButtonFocus = remember { FocusRequester() }
+    var pushWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(showPush) {
+        // 扫码弹窗关闭后焦点回到「扫码添加」按钮
+        if (!showPush && pushWasOpen && big) {
+            delay(60)
+            runCatching { pushButtonFocus.requestFocus() }
+        }
+        pushWasOpen = showPush
+    }
+    // 已达上限时添加入口直接提示，不打开扫码/文件选择器白忙
+    fun atLimit(): Boolean {
+        if (form.sources.size >= SettingsForm.MAX_SOURCES) {
+            form.message = "订阅源已达上限 ${SettingsForm.MAX_SOURCES} 个，请先删除不用的再添加。"
+            return true
+        }
+        return false
+    }
     fun handlePicked(uri: Uri?) {
         if (uri == null) return
         // 读文件走 IO 线程，不卡主线程；回主线程再改表单状态
@@ -746,14 +1065,16 @@ private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
     ) { handlePicked(it) }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         YtPrimaryButton(
-            onClick = { showPush = true },
-            shape = RoundedCornerShape(14.dp)
+            onClick = { if (!atLimit()) showPush = true },
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.focusRequester(pushButtonFocus)
         ) {
             Text("扫码添加", fontSize = if (big) 19.sp else 15.sp,
                 fontWeight = FontWeight.Bold)
         }
         YtSecondaryButton(
             onClick = {
+                if (atLimit()) return@YtSecondaryButton
                 suppressPip(context) // 打开文件选择器不进画中画
                 runCatching {
                     fileLauncher.launch(arrayOf("*/*"))
@@ -805,7 +1126,22 @@ private fun queryDisplayName(context: android.content.Context, uri: Uri): String
 private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // 含完整备份文本，不做 rememberSaveable，避免进 savedState
     var pendingImport by remember { mutableStateOf<Pair<String, Backup.Summary>?>(null) }
+    val importButtonFocus = remember { FocusRequester() }
+    val importCancelFocus = remember { FocusRequester() }
+    var importWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(pendingImport) {
+        if (pendingImport != null) {
+            // 恢复确认弹窗初始焦点落「取消」，防遥控器误按覆盖
+            delay(80)
+            runCatching { importCancelFocus.requestFocus() }
+        } else if (importWasOpen && big) {
+            delay(60)
+            runCatching { importButtonFocus.requestFocus() }
+        }
+        importWasOpen = pendingImport != null
+    }
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? ->
@@ -867,7 +1203,8 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
                 runCatching { importLauncher.launch(arrayOf("*/*")) }
                     .onFailure { form.message = "这台设备没有文件选择器，无法导入。" }
             },
-            shape = RoundedCornerShape(14.dp)
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.focusRequester(importButtonFocus)
         ) {
             Text("导入恢复",
                 fontSize = if (big) 19.sp else 15.sp, fontWeight = FontWeight.Bold)
@@ -907,7 +1244,11 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
                                 }.onSuccess { count ->
                                     form.reloadFromStore()
                                     state.applyRestoredBackup()
-                                    form.message = "已恢复 $count 个订阅源，正在刷新…"
+                                    // 本地源缺失等警告一并提示，不静默丢源
+                                    val warnings = Backup.lastImportWarnings
+                                    form.message = "已恢复 $count 个订阅源，正在刷新…" +
+                                        if (warnings.isEmpty()) ""
+                                        else "（${warnings.joinToString("；")}）"
                                 }.onFailure {
                                     form.message = "恢复失败：${it.message}"
                                 }
@@ -920,7 +1261,8 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
                     }
                     YtSecondaryButton(
                         onClick = { pendingImport = null },
-                        shape = RoundedCornerShape(14.dp)
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.focusRequester(importCancelFocus)
                     ) {
                         Text("取消",
                             fontSize = if (big) 20.sp else 16.sp)
@@ -967,17 +1309,30 @@ private fun EpgAutoRow(state: AppState, form: SettingsForm, big: Boolean) {
 /** TV 设置：左侧分类导航 + 右侧大字内容，焦点清晰 */
 @Composable
 fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
-    val form = remember { SettingsForm(state.store) { state.refresh() } }
-    // 退出设置自动保存文本字段（EPG/UA/Referer），不用记得点「保存并刷新」
+    val form = remember { SettingsForm(state.store) { state.onSourcesChanged() } }
+    // 退出设置自动保存文本字段（EPG/UA/Referer），不用记得点「保存并刷新」；
+    // saveAll 内先同步外部变更，备份恢复后旧表单不写回覆盖
     DisposableEffect(form) { onDispose { form.saveAll() } }
-    var section by remember { mutableStateOf(0) }
+    // 周期同步外部变更（备份恢复等），表单当场跟随，不等退出才发现
+    LaunchedEffect(form) {
+        while (true) {
+            delay(1000)
+            form.syncExternalChanges()
+        }
+    }
+    var section by rememberSaveable { mutableIntStateOf(0) }
     val sections = listOf("订阅源", "节目单", "请求头", "播放", "家长锁", "备份恢复", "关于", "版权与免责")
-    // 打开设置初始焦点落第一个分类，遥控器立刻可操作
-    val firstSectionFocus = remember { FocusRequester() }
+    // 打开设置初始焦点落当前分类（旋转/重建后恢复到原分类），遥控器立刻可操作
+    val sectionFocusers = remember { sections.map { FocusRequester() } }
     LaunchedEffect(Unit) {
         delay(80)
-        runCatching { firstSectionFocus.requestFocus() }
+        runCatching {
+            sectionFocusers[section.coerceIn(sections.indices)].requestFocus()
+        }
     }
+    // 右侧内容滚动：切分类回顶，不停留在上一分类的滚动位置
+    val contentScroll = rememberScrollState()
+    LaunchedEffect(section) { contentScroll.scrollTo(0) }
 
     Row(Modifier.fillMaxSize().background(Yt.Bg).padding(36.dp)) {
         Column(Modifier.width(284.dp).fillMaxHeight()) {
@@ -1003,10 +1358,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                             RoundedCornerShape(16.dp)
                         )
                         .onFocusChanged { focused = it.isFocused } // 焦点只高亮，确认键才切页，避免路过分类就跳页丢位置
-                        .then(
-                            if (i == 0) Modifier.focusRequester(firstSectionFocus)
-                            else Modifier
-                        )
+                        .focusRequester(sectionFocusers[i])
                         .focusable()
                         .clickable { section = i }
                         .padding(horizontal = 18.dp, vertical = 12.dp),
@@ -1028,7 +1380,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
         }
         Spacer(Modifier.width(44.dp))
         Column(
-            Modifier.weight(1f).fillMaxHeight().verticalScroll(rememberScrollState()),
+            Modifier.weight(1f).fillMaxHeight().verticalScroll(contentScroll),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             when (section) {
@@ -1041,13 +1393,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                             color = Yt.TextSub, fontSize = 19.sp, lineHeight = 28.sp
                         )
                     }
-                    form.sources.forEachIndexed { i, src ->
-                        key(src.url + "|" + src.name) {
-                        SourceRow(src, big = true,
-                            onToggle = { form.toggleSource(i, it) },
-                            onDelete = { form.deleteSource(i) })
-                        }
-                    }
+                    SourceList(form, big = true)
                     SourceAddForm(form, big = true)
                     SourceAddButtons(form, big = true)
                     Text("扫码添加：手机扫码粘贴地址推送过来，不用遥控器打字；" +
@@ -1127,9 +1473,15 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
 @Composable
 private fun TvPlaybackSettings(state: AppState) {
     val store = state.store
-    var startLast by remember { mutableStateOf(store.startLastChannel) }
-    var panelTimeout by remember { mutableStateOf(store.tvPanelTimeoutSec) }
-    var aspect by remember { mutableStateOf(store.tvAspectMode) }
+    var startLast by rememberSaveable(store.startLastChannel) {
+        mutableStateOf(store.startLastChannel)
+    }
+    var panelTimeout by rememberSaveable(store.tvPanelTimeoutSec) {
+        mutableIntStateOf(store.tvPanelTimeoutSec)
+    }
+    var aspect by rememberSaveable(store.tvAspectMode) {
+        mutableIntStateOf(store.tvAspectMode)
+    }
 
     fun aspectLabel(mode: Int) = when (mode) {
         androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL -> "铺满"
@@ -1239,10 +1591,17 @@ private fun TvSettingCycleRow(label: String, value: String, onClick: () -> Unit)
 /** 手机设置：表单卡片式 */
 @Composable
 fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
-    val form = remember { SettingsForm(state.store) { state.refresh() } }
-    // 退出设置自动保存文本字段（EPG/UA/Referer），切标签/返回都不丢
+    val form = remember { SettingsForm(state.store) { state.onSourcesChanged() } }
+    // 退出设置自动保存文本字段（EPG/UA/Referer），切标签/返回都不丢；
+    // saveAll 内先同步外部变更，备份恢复后旧表单不写回覆盖
     DisposableEffect(form) { onDispose { form.saveAll() } }
-    var showDeclaration by remember { mutableStateOf(false) }
+    LaunchedEffect(form) {
+        while (true) {
+            delay(1000)
+            form.syncExternalChanges()
+        }
+    }
+    var showDeclaration by rememberSaveable { mutableStateOf(false) }
     BackHandler(enabled = showDeclaration) { showDeclaration = false }
     if (showDeclaration) {
         Column(Modifier.fillMaxSize().background(Yt.Bg)) {
@@ -1289,13 +1648,7 @@ fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit
                     color = Yt.TextSub, fontSize = 15.sp, lineHeight = 22.sp
                 )
             }
-            form.sources.forEachIndexed { i, src ->
-                key(src.url + "|" + src.name) {
-                    SourceRow(src, big = false,
-                        onToggle = { form.toggleSource(i, it) },
-                        onDelete = { form.deleteSource(i) })
-                }
-            }
+            SourceList(form, big = false)
             SourceAddForm(form, big = false)
 
             SourceAddButtons(form, big = false)
@@ -1582,7 +1935,11 @@ internal fun PinEntryDialog(
             }
             if (big) {
                 val firstKeyFocus = remember { FocusRequester() }
-                LaunchedEffect(Unit) { runCatching { firstKeyFocus.requestFocus() } }
+                // PIN 弹窗初始焦点落数字键盘中心键（5），方向键立刻可用
+                LaunchedEffect(Unit) {
+                    delay(80)
+                    runCatching { firstKeyFocus.requestFocus() }
+                }
                 listOf(
                     listOf("1", "2", "3"),
                     listOf("4", "5", "6"),
@@ -1605,6 +1962,12 @@ internal fun PinEntryDialog(
                 Text("方向键选数字、确认输入，也可直接按遥控器数字键；返回键取消。",
                     color = Yt.TextSub, fontSize = 16.sp)
             } else {
+                val pinFieldFocus = remember { FocusRequester() }
+                // PIN 弹窗打开即聚焦输入框并弹数字键盘，不用再点一下
+                LaunchedEffect(Unit) {
+                    delay(80)
+                    runCatching { pinFieldFocus.requestFocus() }
+                }
                 OutlinedTextField(
                     value = entered,
                     onValueChange = { value ->
@@ -1629,7 +1992,7 @@ internal fun PinEntryDialog(
                         focusedContainerColor = Yt.Card,
                         unfocusedContainerColor = Yt.Card
                     ),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().focusRequester(pinFieldFocus)
                 )
             }
             YtSecondaryButton(onClick = onCancel, shape = RoundedCornerShape(14.dp)) {
@@ -1708,6 +2071,18 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
     var lockSettings by remember(state.lockSettingsEnabled) {
         mutableStateOf(state.lockSettingsEnabled)
     }
+    // 待解锁分组（验 PIN 通过后才真正解锁）
+    var pendingUnlockGroup by remember { mutableStateOf<String?>(null) }
+    val primaryFocus = remember { FocusRequester() }
+    var flowWasOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(flow) {
+        // PIN 弹窗关闭后焦点回到家长锁主按钮，不丢到分类栏
+        if (flow == null && flowWasOpen && big) {
+            delay(60)
+            runCatching { primaryFocus.requestFocus() }
+        }
+        flowWasOpen = flow != null
+    }
     val fs = if (big) 19 else 15
 
     fun startFlow(name: String) {
@@ -1726,7 +2101,8 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
         YtPrimaryButton(
             onClick = { startFlow("set") },
             shape = RoundedCornerShape(14.dp),
-            modifier = if (big) Modifier else Modifier.fillMaxWidth()
+            modifier = (if (big) Modifier else Modifier.fillMaxWidth())
+                .focusRequester(primaryFocus)
         ) {
             Icon(Icons.Filled.Lock, contentDescription = null)
             Spacer(Modifier.width(6.dp))
@@ -1736,7 +2112,8 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             YtPrimaryButton(
                 onClick = { startFlow("change") },
-                shape = RoundedCornerShape(14.dp)
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.focusRequester(primaryFocus)
             ) {
                 Icon(Icons.Filled.Lock, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
@@ -1765,9 +2142,14 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
             }
             YtSwitch(
                 checked = lockSettings,
-                onCheckedChange = {
-                    lockSettings = it
-                    state.updateLockSettingsEnabled(it)
+                onCheckedChange = { enabled ->
+                    if (enabled) {
+                        lockSettings = true
+                        state.updateLockSettingsEnabled(true)
+                    } else {
+                        // 关闭锁定设置页属于解锁操作：先验 PIN，通过才关
+                        startFlow("unlockSettings")
+                    }
                 }
             )
         }
@@ -1794,7 +2176,15 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
                     )
                     .onFocusChanged { focused = it.isFocused }
                     .focusable()
-                    .clickable { state.toggleLockedGroup(group) }
+                    .clickable {
+                        if (locked) {
+                            // 解锁分组先验 PIN，通过才解锁
+                            pendingUnlockGroup = group
+                            startFlow("unlockGroup")
+                        } else {
+                            state.toggleLockedGroup(group)
+                        }
+                    }
                     .padding(horizontal = 18.dp, vertical = if (big) 15.dp else 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1835,6 +2225,8 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
         val title = when (currentFlow) {
             "set" -> "设置家长锁 PIN"
             "change" -> "修改 PIN"
+            "unlockGroup" -> "解锁分组"
+            "unlockSettings" -> "关闭锁定设置页"
             else -> "关闭家长锁"
         }
         val subtitle = when {
@@ -1843,6 +2235,10 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
             currentFlow == "change" && stage == 0 -> "请输入原来的 PIN。"
             currentFlow == "change" && stage == 1 -> "请输入新的 4 位数字 PIN。"
             currentFlow == "change" -> "请再次输入新 PIN 确认。"
+            currentFlow == "unlockGroup" ->
+                "输入 PIN 后解锁分组「${pendingUnlockGroup ?: ""}」。"
+            currentFlow == "unlockSettings" ->
+                "输入 PIN 后关闭「锁定设置页」，进入设置将不再询问。"
             else -> "输入 PIN 后关闭家长锁，锁定的频道与分组将全部解锁。"
         }
         key(currentFlow, stage) {
@@ -1850,7 +2246,7 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
                 title = title,
                 subtitle = subtitle,
                 big = big,
-                onCancel = { flow = null },
+                onCancel = { flow = null; pendingUnlockGroup = null },
                 onPin = { pin ->
                     when (currentFlow) {
                         "set" -> when {
@@ -1878,6 +2274,30 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
                             }
                             else -> "修改失败，请重试"
                         }
+                        "unlockGroup" ->
+                            if (state.verifyPin(pin)) {
+                                pendingUnlockGroup?.let { group ->
+                                    if (state.lockedGroups.contains(group)) {
+                                        state.toggleLockedGroup(group)
+                                    }
+                                    message = "已解锁分组「$group」。"
+                                }
+                                pendingUnlockGroup = null
+                                flow = null
+                                null
+                            } else {
+                                "PIN 不正确"
+                            }
+                        "unlockSettings" ->
+                            if (state.verifyPin(pin)) {
+                                lockSettings = false
+                                state.updateLockSettingsEnabled(false)
+                                flow = null
+                                message = "已关闭锁定设置页。"
+                                null
+                            } else {
+                                "PIN 不正确"
+                            }
                         else ->
                             if (state.verifyPin(pin)) {
                                 state.clearPin()

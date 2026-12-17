@@ -1,6 +1,7 @@
 package com.yunmu.app
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -8,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
@@ -15,7 +17,6 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.AudioAttributes
-import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.rtmp.RtmpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -24,7 +25,10 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -33,7 +37,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * TV / 手机共享的状态与播放逻辑。两套 UI 只读状态、调方法，不各自维护一份。
@@ -150,12 +157,39 @@ class AppState(
     /** 设置页当前是否被锁（UI 据此决定是否先弹 PIN） */
     val isSettingsLocked: Boolean
         get() = pinEnabled && lockSettingsEnabled && !sessionUnlocked
+    /** 通用解锁动作的说明文案（如「进入设置」），UI 弹 PIN 时展示；无待解锁动作时为 null */
+    var pendingUnlockLabel by mutableStateOf<String?>(null)
+        private set
+    /** 通用解锁动作（requestUnlock 登记，验 PIN 成功后执行一次）；频道拦截也走同一通道 */
+    private var pendingUnlockAction: (() -> Unit)? = null
+    /** 退后台时刻（elapsedRealtime）；0 = 未在后台。超时回前台重新上锁 */
+    private var backgroundedAtElapsed = 0L
+    /** 当前是否在前台：后台不自动切线/切解码/重连，避免后台唤醒播放 */
+    @Volatile private var inForeground = true
+    /** PIN 冷却截止（elapsedRealtime 口径，改系统时间绕不过；进程重启后失效，
+     *  失败次数仍存 Store，重启后输错一次即重新进入冷却判定） */
+    @Volatile private var pinLockUntilElapsed = 0L
 
     // ---- 回看 ----
     /** 正在回看的节目；null = 直播 */
     var catchupProgramme by mutableStateOf<Programme?>(null)
         private set
     val isCatchup: Boolean get() = catchupProgramme != null
+    /** 回看状态文案（重连中/已播完/加载超时等），UI 直接展示；直播时为 null */
+    var catchupStatus by mutableStateOf<String?>(null)
+        private set
+    /** 无声风险提示（无音轨/音轨未选中），UI 展示；正常有声时为 null */
+    var noAudioWarning by mutableStateOf<String?>(null)
+        private set
+    /** 分组频道数缓存（全部/收藏/最近/已隐藏/地区·X/各订阅分组），UI 用 groupCount() 读 */
+    var groupCounts by mutableStateOf<Map<String, Int>>(emptyMap())
+        private set
+    /** 正在播放的频道快照：刷新后频道被移除时 currentIndex=-1，
+     *  UI 仍可据此显示「正在播」；频道重新出现时按 key 恢复下标 */
+    var nowPlayingSnapshot by mutableStateOf<Channel?>(null)
+        private set
+    private var playingChannelKey: String? = null
+    private var playingLineUrl: String? = null
 
     // ---- 更新检查 ----
     private var updateJob: Job? = null
@@ -204,15 +238,44 @@ class AppState(
         )
         .build().apply {
             playWhenReady = true
+            // ABR 视口上限：按屏幕尺寸封顶且不超过 1080p，避免弱网/低端电视
+            // 被自适应码率拉到 4K 档卡顿；单码率 4K 线路不受影响（无更低档可选时仍播）
+            val metrics = context.resources.displayMetrics
+            val screenW = maxOf(metrics.widthPixels, metrics.heightPixels)
+            val screenH = minOf(metrics.widthPixels, metrics.heightPixels)
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setPreferredAudioLanguages("zh", "chi", "zho", "en")
+                // 音轨偏好 AAC 优先（兼容性最好），其次 MP3；治多音轨源默认选到
+                // 设备解不了的 AC3/DTS 导致有画面没声音
+                .setPreferredAudioMimeTypes(MimeTypes.AUDIO_AAC, MimeTypes.AUDIO_MPEG)
+                .setMaxVideoSize(
+                    if (screenW > 0) minOf(screenW, 1920) else 1920,
+                    if (screenH > 0) minOf(screenH, 1080) else 1080
+                )
                 .build()
         }
 
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.18"
+        const val CURRENT_VERSION = "0.5.19"
+        /** 启用订阅源上限：超过只加载前 50 个（防误导入海量源拖垮刷新） */
+        const val MAX_SOURCES = 50
+        /** 节目预约上限 */
+        const val MAX_REMINDERS = 100
+        /** 退后台超过此时长回前台，家长锁重新上锁 */
+        const val RELOCK_AFTER_BACKGROUND_MS = 5 * 60_000L
+        /** 画面冻结判定：位置连续这么久不推进视为卡顿 */
+        const val FREEZE_TIMEOUT_MS = 6_000L
+        /** 多源并发拉取上限 */
+        private const val MAX_CONCURRENT_FETCH = 4
+    }
+
+    /** 快速失败的加载错误策略：重试 1 次、重试间隔封顶 1 秒，
+     *  死线路尽快报错触发自动切线，不在单条线路上耗几十秒 */
+    private val fastFailPolicy = object : DefaultLoadErrorHandlingPolicy(1) {
+        override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+            minOf(super.getRetryDelayMsFor(loadErrorInfo), 1_000L)
     }
 
     // ---- 自动切换线路状态 ----
@@ -225,7 +288,17 @@ class AppState(
     /** 当前播放地址与推断格式（解析失败时换格式重试、失败提示带域名用） */
     private var currentPlayUrl: String = ""
     private var currentMime: String? = null
-    private var mimeFallbackTried = false
+    /** mime 候选链：解析失败依次换下一个候选重试（同线路），链尾为 null（普通流推断） */
+    private var mimeChain: List<String?> = emptyList()
+    private var mimeChainIndex = 0
+    /** 直播窗口过期同线重同步次数（成功出画面后清零），超限才切线/报错 */
+    private var behindLiveResyncCount = 0
+    /** 回看是否已自动重连过一次 */
+    private var catchupRetryTried = false
+    /** 关自动切线时卡顿提示是否已弹过（本次缓冲只弹一次） */
+    private var stallNoticeShown = false
+    private var freezeJob: Job? = null
+    private var audioCheckJob: Job? = null
     /** 最近缓冲开始时间（反复缓冲判定） */
     private val bufferStarts = mutableListOf<Long>()
     /** 上次因卡顿自动切换的时间（冷却期判定） */
@@ -240,6 +313,93 @@ class AppState(
         startupJob?.cancel(); startupJob = null
         stallJob?.cancel(); stallJob = null
         stableJob?.cancel(); stableJob = null
+        freezeJob?.cancel(); freezeJob = null
+        audioCheckJob?.cancel(); audioCheckJob = null
+    }
+
+    /** 是否允许自动动作（切线/重连/切解码）：用户已暂停或 App 在后台时不唤醒播放 */
+    private fun canAutoAct(): Boolean = player.playWhenReady && inForeground
+
+    /**
+     * 画面冻结看门狗：READY 且用户意图播放、非缓冲时每 2 秒采样播放位置，
+     * 连续 6 秒不推进（解码器假死/流停了但不断开）按卡顿处理。
+     * 暂停、缓冲、后台、报错状态不采样，避免误判。
+     */
+    private fun startFreezeWatchdog() {
+        freezeJob?.cancel()
+        freezeJob = scope.launch {
+            var lastPos = -1L
+            var frozenMs = 0L
+            while (true) {
+                delay(2_000)
+                if (!canAutoAct() || buffering || playError != null ||
+                    player.playbackState != Player.STATE_READY
+                ) {
+                    lastPos = -1L; frozenMs = 0L
+                    continue
+                }
+                val pos = player.currentPosition
+                // 位置恒为 0 的流（个别 RTSP/无时间戳源）无法判断冻结，不误杀
+                if (pos <= 0L) { lastPos = pos; frozenMs = 0L; continue }
+                if (lastPos >= 0 && pos <= lastPos + 250) {
+                    frozenMs += 2_000
+                } else {
+                    frozenMs = 0L
+                }
+                lastPos = pos
+                if (frozenMs >= FREEZE_TIMEOUT_MS) {
+                    frozenMs = 0L
+                    lastPos = -1L
+                    onFrozen()
+                }
+            }
+        }
+    }
+
+    /** 画面冻结处理：回看重连一次；直播按卡顿切线；关自动切线只提示 */
+    private fun onFrozen() {
+        if (!canAutoAct() || playError != null) return
+        if (isCatchup) {
+            if (!reconnectCatchup("回看画面冻结")) {
+                catchupStatus = "回看画面长时间未更新，可重试或返回直播"
+                notifySwitch("回看画面长时间未更新，可重试或返回直播")
+            }
+            return
+        }
+        if (!autoSwitchEnabled) {
+            if (!stallNoticeShown) {
+                stallNoticeShown = true
+                notifySwitch("画面长时间未更新（已关闭自动切换线路，可手动切线路）")
+            }
+            return
+        }
+        val ch = currentChannel ?: return
+        if (ch.lines.size <= 1) {
+            if (!reconnectTried) {
+                reconnectTried = true
+                notifySwitch("画面冻结，正在重连…")
+                playLine(currentIndex, currentLine, auto = true, keepTried = true)
+            } else {
+                buffering = false
+                playError = "播放失败：画面长时间未更新（服务器 " +
+                    PlaybackUrls.hostOf(currentPlayUrl) + "），可重试或手动切线路"
+            }
+            return
+        }
+        onStall()
+    }
+
+    /** 回看自动重连一次（同回看 URL 重播，不跳直播）；已重连过或暂停/后台返回 false */
+    private fun reconnectCatchup(reason: String): Boolean {
+        val programme = catchupProgramme ?: return false
+        if (catchupRetryTried || !canAutoAct() || currentIndex < 0) return false
+        catchupRetryTried = true
+        catchupStatus = "$reason，正在重连…"
+        notifySwitch("$reason，正在重连…")
+        playUrl(currentIndex, currentLine, currentPlayUrl, programme,
+            auto = true, keepTried = true,
+            mimeChainOverride = mimeChain, mimeChainIndexOverride = mimeChainIndex)
+        return true
     }
 
     private fun notifySwitch(text: String) {
@@ -255,6 +415,8 @@ class AppState(
     private fun autoSwitchToNext(reason: String): Boolean {
         // 回看不自动换线（避免把回看切成直播），失败直接显示错误
         if (isCatchup) return false
+        // 暂停/后台不自动切线：不把用户暂停的播放唤醒
+        if (!canAutoAct()) return false
         val ch = currentChannel ?: return false
         if (!autoSwitchEnabled || ch.lines.size <= 1) return false
         val next = AutoSwitchPolicy.nextUntriedLine(currentLine, ch.lines.size, triedLines)
@@ -272,6 +434,7 @@ class AppState(
     /** 卡顿处理：先同线路快速重连一次，再卡才换线；冷却期内延后判定 */
     private fun onStall() {
         if (isCatchup || !autoSwitchEnabled || playError != null) return
+        if (!canAutoAct()) return
         val ch = currentChannel ?: return
         if (ch.lines.size <= 1) return
         val remain = AutoSwitchPolicy.cooldownRemainingMs(lastStallSwitchAt, now())
@@ -280,7 +443,7 @@ class AppState(
             stallJob?.cancel()
             stallJob = scope.launch {
                 delay(remain)
-                if (buffering && player.playWhenReady) onStall()
+                if (buffering && canAutoAct()) onStall()
             }
             return
         }
@@ -335,30 +498,73 @@ class AppState(
                 Player.STATE_READY -> {
                     playError = null
                     hasBeenReady = true
+                    behindLiveResyncCount = 0
+                    stallNoticeShown = false
+                    if (isCatchup) catchupStatus = null
                     startupJob?.cancel(); startupJob = null
                     stallJob?.cancel(); stallJob = null
+                    startFreezeWatchdog()
+                    scheduleNoAudioCheck()
                 }
                 Player.STATE_BUFFERING -> {
-                    if (!isCatchup && hasBeenReady && autoSwitchEnabled && player.playWhenReady) {
-                        val t = now()
-                        bufferStarts += t
-                        bufferStarts.removeAll { t - it > AutoSwitchPolicy.REPEAT_WINDOW_MS }
-                        if (AutoSwitchPolicy.isRepeatBuffering(bufferStarts, t)) {
-                            bufferStarts.clear()
-                            onStall()
-                        } else {
-                            stallJob?.cancel()
-                            stallJob = scope.launch {
-                                delay(AutoSwitchPolicy.STALL_BUFFER_MS)
-                                if (buffering && player.playWhenReady) onStall()
+                    if (hasBeenReady && canAutoAct()) {
+                        when {
+                            isCatchup -> {
+                                // 回看持续缓冲：重连一次，再不行提示（不切直播）
+                                stallJob?.cancel()
+                                stallJob = scope.launch {
+                                    delay(AutoSwitchPolicy.STALL_BUFFER_MS)
+                                    if (buffering && canAutoAct() &&
+                                        !reconnectCatchup("回看卡顿")
+                                    ) {
+                                        catchupStatus = "回看卡顿，可重试或返回直播"
+                                        notifySwitch("回看卡顿，可重试或返回直播")
+                                    }
+                                }
+                            }
+                            autoSwitchEnabled -> {
+                                val t = now()
+                                bufferStarts += t
+                                bufferStarts.removeAll {
+                                    t - it > AutoSwitchPolicy.REPEAT_WINDOW_MS
+                                }
+                                if (AutoSwitchPolicy.isRepeatBuffering(bufferStarts, t)) {
+                                    bufferStarts.clear()
+                                    onStall()
+                                } else {
+                                    stallJob?.cancel()
+                                    stallJob = scope.launch {
+                                        delay(AutoSwitchPolicy.STALL_BUFFER_MS)
+                                        if (buffering && canAutoAct()) onStall()
+                                    }
+                                }
+                            }
+                            else -> {
+                                // 关了自动切线也要有超时提示，不让用户对着转圈干等
+                                stallJob?.cancel()
+                                stallJob = scope.launch {
+                                    delay(AutoSwitchPolicy.STALL_BUFFER_MS)
+                                    if (buffering && canAutoAct() && !stallNoticeShown) {
+                                        stallNoticeShown = true
+                                        notifySwitch(
+                                            "线路卡顿（已关闭自动切换线路，可手动切线路）"
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 Player.STATE_ENDED -> {
                     stallJob?.cancel(); stallJob = null
-                    // 直播断流：自动切线/重连，不黑屏无提示
-                    if (!isCatchup && hasBeenReady && playError == null) {
+                    freezeJob?.cancel(); freezeJob = null
+                    if (isCatchup) {
+                        // 回看播完明确提示，不自动跳直播（用户可能想重看/选别的节目）
+                        buffering = false
+                        catchupStatus = "回看已播完，可返回直播"
+                        notifySwitch("回看已播完，可返回直播")
+                    } else if (hasBeenReady && playError == null && canAutoAct()) {
+                        // 直播断流：自动切线/重连，不黑屏无提示；暂停/后台不唤醒
                         if (!autoSwitchToNext("断流")) {
                             buffering = false
                             playError = "播放已结束（服务器断流），可重试或手动切线路"
@@ -381,7 +587,9 @@ class AppState(
                 stableJob = scope.launch {
                     delay(AutoSwitchPolicy.STABLE_RECORD_MS)
                     val ch = channels.getOrNull(idx) ?: return@launch
-                    if (currentIndex == idx && currentLine == line && isPlaying) {
+                    if (currentIndex == idx && currentLine == line && isPlaying &&
+                        canAutoAct()
+                    ) {
                         ch.lines.getOrNull(line)?.let { store.savePreferredLine(ch.key, it.url) }
                     }
                 }
@@ -412,26 +620,71 @@ class AppState(
             val host = PlaybackUrls.hostOf(currentPlayUrl)
             val reason = playbackErrorReason(error)
             cancelAutoJobs()
-            // 格式误判兜底：按 HLS 试播解析失败时，换普通流重试一次（无后缀地址两种都有）
+            // 直播窗口过期：同线 seek 到直播边缘重同步，不换线（换线也解决不了窗口问题）；
+            // 重同步 3 次仍失败才走切线/报错。暂停/后台不唤醒，直接报错等用户操作。
+            if (!isCatchup &&
+                error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW &&
+                canAutoAct() && behindLiveResyncCount < 3
+            ) {
+                behindLiveResyncCount++
+                playError = null
+                buffering = true
+                hasBeenReady = false
+                notifySwitch("直播窗口已过期，正在重新同步…")
+                runCatching {
+                    player.seekToDefaultPosition()
+                    player.prepare()
+                    player.play()
+                }.onFailure {
+                    buffering = false
+                    playError = "播放失败：直播窗口过期且重同步失败，可重试或手动切线路"
+                }
+                startFreezeWatchdog()
+                // 重同步超时兜底：10 秒仍不出画面则切线/报错，不无限转圈
+                val event = playEvent
+                startupJob = scope.launch {
+                    delay(AutoSwitchPolicy.STARTUP_TIMEOUT_MS)
+                    if (event == playEvent && !hasBeenReady && playError == null &&
+                        canAutoAct() && !autoSwitchToNext("直播重同步超时")
+                    ) {
+                        buffering = false
+                        playError = "播放失败：直播窗口过期且重同步超时，可重试或手动切线路"
+                    }
+                }
+                return
+            }
+            // 格式误判兜底：沿 mime 候选链换下一种格式同线重试
+            // （无后缀地址 HLS/DASH/普通流都有可能；同线纠错，关自动切线也执行）
             val parsingError = error.errorCode in setOf(
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED
             )
-            if (!isCatchup && parsingError && !mimeFallbackTried &&
-                currentMime == PlaybackUrls.MIME_HLS && currentIndex >= 0
+            if (parsingError && currentIndex >= 0 && canAutoAct() &&
+                mimeChainIndex + 1 < mimeChain.size
             ) {
-                mimeFallbackTried = true
                 notifySwitch("线路 ${currentLine + 1} 格式识别失败，换一种方式重试…")
-                playUrl(currentIndex, currentLine, currentPlayUrl, null,
-                    auto = true, keepTried = true, forceProgressive = true)
+                playUrl(currentIndex, currentLine, currentPlayUrl, catchupProgramme,
+                    auto = true, keepTried = true,
+                    mimeChainOverride = mimeChain,
+                    mimeChainIndexOverride = mimeChainIndex + 1)
                 return
             }
-            if (!isCatchup && autoSwitchEnabled && autoSwitchToNext("播放失败")) return
-            // 单线路频道：自动重连一次再报失败（多线路已在上面换线）
+            // 回看失败：同回看 URL 重连一次，再失败报错（不切直播）
+            if (isCatchup) {
+                if (reconnectCatchup("回看播放失败")) return
+                buffering = false
+                catchupStatus = "回看播放失败，可重试或返回直播"
+                playError = "回看播放失败：$reason（服务器 $host），可重试或返回直播"
+                return
+            }
+            if (autoSwitchEnabled && autoSwitchToNext("播放失败")) return
+            // 单线路频道：自动重连一次再报失败（多线路已在上面换线；暂停/后台不唤醒）
             val ch = currentChannel
-            if (!isCatchup && autoSwitchEnabled && ch != null && ch.lines.size <= 1 && !reconnectTried) {
+            if (autoSwitchEnabled && canAutoAct() && ch != null &&
+                ch.lines.size <= 1 && !reconnectTried
+            ) {
                 reconnectTried = true
                 notifySwitch("播放失败，正在重连…")
                 playLine(currentIndex, currentLine, auto = true, keepTried = true)
@@ -442,6 +695,32 @@ class AppState(
         }
     }
 
+    /**
+     * 无声检测：出画面 3 秒后查音轨——无音轨或音轨未被选中时提示切线路，
+     * 不再让用户对着有画面没声音干猜。暂停/后台不检测。
+     */
+    private fun scheduleNoAudioCheck() {
+        audioCheckJob?.cancel()
+        val event = playEvent
+        audioCheckJob = scope.launch {
+            delay(3_000)
+            if (event != playEvent || !canAutoAct() || playError != null) return@launch
+            val warning = when {
+                audioTracks.isEmpty() ->
+                    "当前线路没有音轨，可能无声，可切线路试试"
+                audioTracks.none { it.selected } ->
+                    "当前线路音轨未选中，可能无声，可在音轨菜单选择或切线路"
+                else -> null
+            }
+            if (warning != null && noAudioWarning != warning) {
+                noAudioWarning = warning
+                notifySwitch(warning)
+            } else if (warning == null) {
+                noAudioWarning = null
+            }
+        }
+    }
+
     init {
         player.addListener(listener)
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
@@ -449,6 +728,7 @@ class AppState(
 
     fun release() {
         cancelAutoJobs()
+        pendingUnlockAction = null
         loadJob?.cancel(); loadJob = null
         updateJob?.cancel(); updateJob = null
         reminderJob?.cancel(); reminderJob = null
@@ -460,10 +740,21 @@ class AppState(
         private set
 
     fun updatePreferSoftwareDecoder(enabled: Boolean) {
+        if (preferSoftwareDecoder == enabled) return
         preferSoftwareDecoder = enabled
         store.preferSoftwareDecoder = enabled
-        // 切换后重播当前频道使新解码方式立即生效
-        if (currentIndex >= 0 && !isCatchup) playLine(currentIndex, currentLine, auto = true, keepTried = true)
+        // 切换后重播当前节目使新解码方式立即生效；暂停/后台不唤醒，
+        // 下次手动播放时解码器选择器会读到新设置自然生效
+        if (currentIndex >= 0 && canAutoAct()) {
+            val programme = catchupProgramme
+            if (programme != null) {
+                playUrl(currentIndex, currentLine, currentPlayUrl, programme,
+                    auto = true, keepTried = true,
+                    mimeChainOverride = mimeChain, mimeChainIndexOverride = mimeChainIndex)
+            } else {
+                playLine(currentIndex, currentLine, auto = true, keepTried = true)
+            }
+        }
     }
 
     // ---- 节目预约提醒（借鉴超级直播节目预约）----
@@ -479,9 +770,22 @@ class AppState(
     fun isReminded(channel: Channel, programme: Programme): Boolean =
         reminders.any { it.channelKey == channel.key && it.startMs == programme.startMs }
 
-    /** 未来节目确认键预约/取消；到点前 1 分钟弹提示 */
+    /**
+     * 未来节目确认键预约/取消；到点前 1 分钟弹提示。
+     * 返回 true=已预约，false=已取消或未预约成功（已播节目/达到上限，原因走 switchNotice 提示）。
+     */
     fun toggleReminder(channel: Channel, programme: Programme): Boolean {
         val exists = isReminded(channel, programme)
+        if (!exists) {
+            if (programme.startMs < System.currentTimeMillis() - 60_000) {
+                notifySwitch("该节目已开始或已播完，不能预约")
+                return false
+            }
+            if (reminders.size >= MAX_REMINDERS) {
+                notifySwitch("预约已达上限 $MAX_REMINDERS 条，请先取消部分预约")
+                return false
+            }
+        }
         reminders = if (exists) reminders.filterNot {
             it.channelKey == channel.key && it.startMs == programme.startMs
         } else reminders + Reminder(channel.key, channel.name, programme.title, programme.startMs)
@@ -494,9 +798,13 @@ class AppState(
     /** 从 Store 重读预约并重启提醒任务（备份恢复后也走这里同步） */
     fun loadReminders() {
         val now = System.currentTimeMillis()
+        // 去重（同频道同时刻只留一条）+ 按开始时间排序 + 上限截断，防备份导入海量预约
         reminders = store.loadReminders()
             .map { Reminder(it.channelKey, it.channelName, it.title, it.startMs) }
             .filter { it.startMs > now - 60_000 }
+            .distinctBy { it.channelKey to it.startMs }
+            .sortedBy { it.startMs }
+            .take(MAX_REMINDERS)
         reminderJob?.cancel()
         reminderJob = scope.launch {
             while (true) {
@@ -526,10 +834,8 @@ class AppState(
     fun updateAutoSwitchEnabled(enabled: Boolean) {
         autoSwitchEnabled = enabled
         store.autoSwitchLine = enabled
-        if (!enabled) {
-            startupJob?.cancel(); startupJob = null
-            stallJob?.cancel(); stallJob = null
-        }
+        // 不取消起播/卡顿计时任务：它们到点按当前开关分支，
+        // 关自动切线时改为超时提示，开回来则继续自动切线
     }
 
     /** 该频道记住的好线路下标（无记录或线路已不在订阅中返回 0） */
@@ -580,14 +886,31 @@ class AppState(
             (subtitleTracks.isNotEmpty() && subtitleTracks.none { it.selected })
     }
 
-    /** 选择音轨/字幕轨并按频道记住（字幕传 null 表示关闭字幕） */
-    fun selectTrack(isAudio: Boolean, option: TrackOption?) {
+    /**
+     * 选择音轨/字幕轨并按频道记住（字幕传 null 表示关闭字幕；音轨传 null 无效）。
+     * 点击时校验轨道仍存在且受支持（列表可能是切台前的旧快照），
+     * 校验不过返回 false 并提示，不套用失效覆盖（防没声音/崩溃）。
+     */
+    fun selectTrack(isAudio: Boolean, option: TrackOption?): Boolean {
         val type = if (isAudio) C.TRACK_TYPE_AUDIO else C.TRACK_TYPE_TEXT
+        if (option == null && isAudio) return false
         val builder = player.trackSelectionParameters.buildUpon()
         if (option == null) {
             builder.setTrackTypeDisabled(type, true)
         } else {
-            val group = player.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+            val currentOptions = if (isAudio) audioTracks else subtitleTracks
+            val stillListed = currentOptions.any {
+                it.groupIndex == option.groupIndex &&
+                    it.trackIndex == option.trackIndex && it.id == option.id
+            }
+            val group = player.currentTracks.groups.getOrNull(option.groupIndex)
+            val valid = stillListed && group != null && group.type == type &&
+                option.trackIndex in 0 until group.length &&
+                group.isTrackSupported(option.trackIndex)
+            if (!valid || group == null) {
+                notifySwitch("该轨道已变化，请重新打开音轨/字幕菜单选择")
+                return false
+            }
             builder.setTrackTypeDisabled(type, false)
             builder.setOverrideForType(
                 TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex)
@@ -602,6 +925,8 @@ class AppState(
                 store.saveTrackPref(ch.key, audioId, option?.id ?: SUBTITLE_OFF)
             }
         }
+        if (isAudio && option != null) noAudioWarning = null
+        return true
     }
 
     /**
@@ -625,7 +950,11 @@ class AppState(
         var changed = false
         if (audioId != null) {
             audioTracks.firstOrNull { it.id == audioId && !it.selected }?.let { opt ->
-                player.currentTracks.groups.getOrNull(opt.groupIndex)?.let { group ->
+                val group = player.currentTracks.groups.getOrNull(opt.groupIndex)
+                if (group != null && group.type == C.TRACK_TYPE_AUDIO &&
+                    opt.trackIndex in 0 until group.length &&
+                    group.isTrackSupported(opt.trackIndex)
+                ) {
                     builder.setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
                     builder.setOverrideForType(
                         TrackSelectionOverride(group.mediaTrackGroup, opt.trackIndex)
@@ -639,7 +968,11 @@ class AppState(
             changed = true
         } else if (subId != null) {
             subtitleTracks.firstOrNull { it.id == subId && !it.selected }?.let { opt ->
-                player.currentTracks.groups.getOrNull(opt.groupIndex)?.let { group ->
+                val group = player.currentTracks.groups.getOrNull(opt.groupIndex)
+                if (group != null && group.type == C.TRACK_TYPE_TEXT &&
+                    opt.trackIndex in 0 until group.length &&
+                    group.isTrackSupported(opt.trackIndex)
+                ) {
                     builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                     builder.setOverrideForType(
                         TrackSelectionOverride(group.mediaTrackGroup, opt.trackIndex)
@@ -651,7 +984,13 @@ class AppState(
         if (changed) player.trackSelectionParameters = builder.build()
     }
 
-    /** 备份恢复后：重读收藏/隐藏/锁定/排序/开关等并刷新订阅 */
+    /**
+     * 备份恢复后：同步全部设置并立即生效，再刷新订阅。
+     * 覆盖：收藏/最近/隐藏/锁定/排序/自动切线/解码方式/预约/PIN 状态/更新检查开关；
+     * 解码方式变了且正在播则重播当前节目；自动检查更新开则立即查一次；
+     * EPG 自动地址作废重解析。TV 比例/面板时长等 UI 直读 Store 的设置
+     * 由 UI 重读 Store 生效（不在 AppState 持有）。
+     */
     fun applyRestoredBackup() {
         val storedFavorites = store.loadStringSet("favorites")
         val restoredOrder = store.loadFavoriteOrder()
@@ -661,26 +1000,49 @@ class AppState(
         favoriteOrder.clear()
         favoriteOrder.addAll(favorites)
         recent.clear()
-        recent.addAll(store.loadRecent().distinct())
+        recent.addAll(store.loadRecent().distinct().take(30))
         hiddenChannels.clear()
-        hiddenChannels.addAll(store.loadHiddenChannels())
+        hiddenChannels.addAll(store.loadHiddenChannels().distinct())
         lockedGroups.clear()
-        lockedGroups.addAll(store.loadLockedGroups())
+        lockedGroups.addAll(store.loadLockedGroups().distinct())
         lockedChannels.clear()
-        lockedChannels.addAll(store.loadLockedChannels())
-        channelSortMode = store.channelSortMode
+        lockedChannels.addAll(store.loadLockedChannels().distinct())
+        channelSortMode = store.channelSortMode.coerceIn(0, 2)
         pinEnabled = store.pinHash.isNotBlank()
         lockSettingsEnabled = store.lockSettings
         autoCheckUpdateEnabled = store.autoCheckUpdate
         autoSwitchEnabled = store.autoSwitchLine
-        // 同步解码方式与预约提醒；恢复后本次解锁作废，家长锁重新生效
-        preferSoftwareDecoder = store.preferSoftwareDecoder
         loadReminders()
+        // 恢复后本次解锁与待解锁动作作废，家长锁按恢复后的锁定记录重新生效
         sessionUnlocked = false
+        pendingUnlockAction = null
+        pendingUnlockLabel = null
+        pendingLockChannel = null
+        pendingLockProgramme = null
+        // EPG 重新解析：清掉旧源自动采用记录的展示状态，刷新时按恢复后的设置重选
+        lastEpgUrl = ""
+        epg = null
+        // 解码方式立即生效：变了且正在播（非暂停/后台）重播当前节目
+        val restoredDecoder = store.preferSoftwareDecoder
+        if (restoredDecoder != preferSoftwareDecoder) {
+            preferSoftwareDecoder = restoredDecoder
+            if (currentIndex >= 0 && canAutoAct()) {
+                val programme = catchupProgramme
+                if (programme != null) {
+                    playUrl(currentIndex, currentLine, currentPlayUrl, programme,
+                        auto = true, keepTried = true,
+                        mimeChainOverride = mimeChain,
+                        mimeChainIndexOverride = mimeChainIndex)
+                } else {
+                    playLine(currentIndex, currentLine, auto = true, keepTried = true)
+                }
+            }
+        }
         if (!pinEnabled && (lockedGroups.isNotEmpty() || lockedChannels.isNotEmpty())) {
             // 备份不含 PIN：有锁定记录但本机没设 PIN 时锁不生效，提醒重设
             notifySwitch("已恢复锁定记录，请在设置里重新设置家长锁 PIN")
         }
+        if (autoCheckUpdateEnabled) checkForUpdate(silent = true)
         refresh()
     }
 
@@ -717,10 +1079,30 @@ class AppState(
         store.saveFavoriteOrder(favoriteOrder)
     }
 
+    // 频道 key -> 全局下标索引缓存：channels 引用变化时重建，列表查询 O(1) 定位
+    private var indexCacheFor: List<Channel>? = null
+    private var indexByKey: Map<String, Int> = emptyMap()
+
+    private fun channelIndexByKey(): Map<String, Int> {
+        val snapshot = channels
+        if (indexCacheFor !== snapshot) {
+            indexCacheFor = snapshot
+            indexByKey = HashMap<String, Int>(snapshot.size * 2).apply {
+                snapshot.forEachIndexed { i, ch -> if (ch.key !in this) put(ch.key, i) }
+            }
+        }
+        return indexByKey
+    }
+
     /** 按收藏顺序返回收藏频道（隐藏的收藏不在此列出） */
-    fun favoriteChannels(): List<Channel> =
-        favorites.mapNotNull { key -> channels.firstOrNull { it.key == key } }
-            .filter { !isHidden(it) }
+    fun favoriteChannels(): List<Channel> {
+        val snapshot = channels
+        val index = channelIndexByKey()
+        val hidden = hiddenChannels.toSet()
+        return favorites.toList().mapNotNull { key ->
+            index[key]?.let { snapshot.getOrNull(it) }
+        }.filter { it.key !in hidden }
+    }
 
     fun isHidden(channel: Channel): Boolean = hiddenChannels.contains(channel.key)
 
@@ -748,6 +1130,7 @@ class AppState(
         sessionUnlocked = true
         store.pinFailCount = 0
         store.pinLockUntilMs = 0
+        pinLockUntilElapsed = 0L
         return true
     }
 
@@ -758,16 +1141,24 @@ class AppState(
         sessionUnlocked = false
         pendingLockChannel = null
         pendingLockProgramme = null
+        pendingUnlockAction = null
+        pendingUnlockLabel = null
+        pinLockUntilElapsed = 0L
+        store.pinFailCount = 0
+        store.pinLockUntilMs = 0
     }
 
-    // PIN 尝试冷却：连续错 5 次锁定 60 秒（双端共用，存 Store 防重启绕过）
+    // PIN 尝试冷却：连续错 5 次锁定 60 秒。冷却截止用 elapsedRealtime 计时，
+    // 改系统时间绕不过；失败次数存 Store 防重启清零（重启后冷却本身失效，
+    // 但次数保留，再错一次即重新冷却）。旧版 pinLockUntilMs（墙钟）不再使用。
     /** 剩余锁定秒数，0 表示未锁定 */
     fun pinLockRemainingSec(): Int {
-        val remain = store.pinLockUntilMs - System.currentTimeMillis()
+        val remain = pinLockUntilElapsed - SystemClock.elapsedRealtime()
         return if (remain > 0) ((remain + 999) / 1000).toInt() else 0
     }
 
-    /** 校验 PIN；正确则本次运行解锁。锁定期间直接返回 false。 */
+    /** 校验 PIN；正确则本次运行解锁（不自动执行待解锁动作，见 verifyPinAndRun）。
+     *  锁定期间直接返回 false。 */
     fun verifyPin(pin: String): Boolean {
         if (!pinEnabled) return false
         if (pinLockRemainingSec() > 0) return false
@@ -776,16 +1167,128 @@ class AppState(
             sessionUnlocked = true
             store.pinFailCount = 0
             store.pinLockUntilMs = 0
+            pinLockUntilElapsed = 0L
         } else {
             val fails = store.pinFailCount + 1
             if (fails >= 5) {
                 store.pinFailCount = 0
-                store.pinLockUntilMs = System.currentTimeMillis() + 60_000
+                pinLockUntilElapsed = SystemClock.elapsedRealtime() + 60_000
             } else {
                 store.pinFailCount = fails
             }
         }
         return ok
+    }
+
+    /**
+     * 统一解锁入口：未设 PIN 或已解锁时立即执行 action 返回 true；
+     * 否则登记待解锁动作并通知 UI 弹 PIN（监听 lockRequestEvent，
+     * 文案读 pendingUnlockLabel），返回 false。
+     * 例：state.requestUnlock("进入设置") { showSettings = true }
+     */
+    fun requestUnlock(label: String, action: () -> Unit): Boolean {
+        if (!pinEnabled || sessionUnlocked) {
+            action()
+            return true
+        }
+        pendingUnlockLabel = label
+        pendingUnlockAction = action
+        lockRequestEvent++
+        return false
+    }
+
+    /** 验 PIN 并执行待解锁动作（频道拦截/通用动作统一走这里）；PIN 错返回 false 不执行 */
+    fun verifyPinAndRun(pin: String): Boolean {
+        if (!verifyPin(pin)) return false
+        runPendingUnlock()
+        return true
+    }
+
+    /** 执行并清除待解锁动作（已解锁状态下调用；无待动作时无操作） */
+    fun runPendingUnlock() {
+        val action = pendingUnlockAction
+        pendingUnlockAction = null
+        pendingUnlockLabel = null
+        pendingLockChannel = null
+        pendingLockProgramme = null
+        action?.invoke()
+    }
+
+    /** 取消待解锁动作（UI 取消 PIN 输入时调用） */
+    fun cancelPendingUnlock() {
+        pendingUnlockAction = null
+        pendingUnlockLabel = null
+        pendingLockChannel = null
+        pendingLockProgramme = null
+    }
+
+    /** 立即重新上锁（清本次解锁与待解锁动作）；正在播被锁频道则暂停并提示 */
+    fun relock() {
+        sessionUnlocked = false
+        cancelPendingUnlock()
+        interruptIfPlayingLocked("家长锁已重新锁定")
+    }
+
+    /**
+     * 退后台记录（MainActivity onStop 调用）：停看门狗，后台不自动动作。
+     * recordRelockTimer=false 用于画中画（仍在看，不计家长锁超时）。
+     */
+    fun onAppBackground(recordRelockTimer: Boolean = true) {
+        inForeground = false
+        if (recordRelockTimer) {
+            backgroundedAtElapsed = SystemClock.elapsedRealtime()
+        }
+        freezeJob?.cancel(); freezeJob = null
+        audioCheckJob?.cancel(); audioCheckJob = null
+    }
+
+    /**
+     * 回前台检查（MainActivity onStart 调用）：退后台超 5 分钟则重新上锁，
+     * 正在播被锁频道时暂停并弹 PIN（解锁后恢复播放）。
+     * 返回 true 表示播放因重新上锁被中断（MainActivity 不要自动恢复播放）；
+     * 仅重新上锁但播的不是被锁内容时返回 false，可正常恢复。
+     */
+    fun onAppForeground(): Boolean {
+        inForeground = true
+        val awayMs = if (backgroundedAtElapsed > 0)
+            SystemClock.elapsedRealtime() - backgroundedAtElapsed else 0L
+        backgroundedAtElapsed = 0L
+        var interruptedForLock = false
+        if (awayMs >= RELOCK_AFTER_BACKGROUND_MS && pinEnabled && sessionUnlocked) {
+            sessionUnlocked = false
+            val playing = nowPlayingSnapshot ?: currentChannel
+            if (playing != null && isLocked(playing) && player.playWhenReady) {
+                player.pause()
+                interruptedForLock = true
+                requestUnlock("继续播放「${playing.name}」") { player.play() }
+            } else {
+                notifySwitch("家长锁已重新锁定")
+            }
+        }
+        if (player.playbackState == Player.STATE_READY && player.playWhenReady) {
+            startFreezeWatchdog()
+        }
+        return interruptedForLock
+    }
+
+    /** 耳机拔出/音频变嘈杂（MainActivity 广播调用）：暂停并提示，不自动恢复 */
+    fun onAudioBecomingNoisy() {
+        if (player.playWhenReady) {
+            player.pause()
+            notifySwitch("耳机已断开，播放已暂停")
+        }
+    }
+
+    /** 正在播的频道被锁定时中断播放并提示（加锁/重新上锁共用） */
+    private fun interruptIfPlayingLocked(reason: String) {
+        val playing = nowPlayingSnapshot ?: currentChannel ?: return
+        if (!pinEnabled) return
+        val lockedNow = lockedChannels.contains(playing.key) ||
+            lockedGroups.contains(playing.group)
+        if (lockedNow && player.playWhenReady) {
+            player.pause()
+            notifySwitch("$reason：「${playing.name}」播放已暂停，解锁后可继续")
+        }
     }
 
     fun updateLockSettingsEnabled(enabled: Boolean) {
@@ -794,14 +1297,28 @@ class AppState(
     }
 
     fun toggleLockedGroup(group: String) {
-        if (lockedGroups.contains(group)) lockedGroups.remove(group)
-        else lockedGroups.add(group)
+        if (lockedGroups.contains(group)) {
+            lockedGroups.remove(group)
+        } else {
+            lockedGroups.add(group)
+            // 正在播的频道属于刚加锁的分组：立即中断并提示，不等下次选台
+            if ((nowPlayingSnapshot ?: currentChannel)?.group == group) {
+                interruptIfPlayingLocked("当前频道所在分组已加锁")
+            }
+        }
         store.saveLockedGroups(lockedGroups.toSet())
     }
 
     fun toggleLockedChannel(channel: Channel) {
-        if (lockedChannels.contains(channel.key)) lockedChannels.remove(channel.key)
-        else lockedChannels.add(channel.key)
+        if (lockedChannels.contains(channel.key)) {
+            lockedChannels.remove(channel.key)
+        } else {
+            lockedChannels.add(channel.key)
+            // 正在播的频道被加锁：立即中断并提示
+            if ((nowPlayingSnapshot ?: currentChannel)?.key == channel.key) {
+                interruptIfPlayingLocked("当前频道已加锁")
+            }
+        }
         store.saveLockedChannels(lockedChannels.toSet())
     }
 
@@ -815,33 +1332,35 @@ class AppState(
             (lockedChannels.contains(channel.key) || lockedGroups.contains(channel.group))
 
     /**
-     * 家长锁拦截：目标被锁时记下待播频道/节目并通知 UI 弹 PIN，返回 true 表示已拦截。
+     * 家长锁拦截：目标被锁时登记待播动作并通知 UI 弹 PIN，返回 true 表示已拦截。
      * 自动切线（auto）不走这里，避免已在播的频道中途被拦。
+     * UI 验 PIN 统一调 verifyPinAndRun(pin)，成功自动续播；旧的
+     * verifyPin + unlockAndPlayPending 两步调用仍兼容。
      */
     private fun interceptIfLocked(channel: Channel, programme: Programme? = null): Boolean {
         if (!isLocked(channel)) return false
         pendingLockChannel = channel
         pendingLockProgramme = programme
+        pendingUnlockLabel = if (programme != null)
+            "回看「${channel.name}」" else "播放「${channel.name}」"
+        pendingUnlockAction = {
+            if (programme != null) playCatchup(channel, programme)
+            else playChannel(channel)
+        }
         lockRequestEvent++
         return true
     }
 
-    /** PIN 校验通过后调用：解锁并播放被拦截的频道（或回看节目） */
+    /** 兼容旧 UI：PIN 校验通过后调用，解锁并播放被拦截的频道（或回看节目）。
+     *  新 UI 请直接用 verifyPinAndRun(pin) 一步完成。 */
     fun unlockAndPlayPending() {
         sessionUnlocked = true
-        val channel = pendingLockChannel
-        val programme = pendingLockProgramme
-        pendingLockChannel = null
-        pendingLockProgramme = null
-        if (channel == null) return
-        if (programme != null) playCatchup(channel, programme)
-        else playChannel(channel)
+        runPendingUnlock()
     }
 
-    /** UI 取消 PIN 输入时调用：清掉待播记录 */
+    /** 兼容旧 UI：取消 PIN 输入时调用，清掉待播记录 */
     fun cancelPendingLock() {
-        pendingLockChannel = null
-        pendingLockProgramme = null
+        cancelPendingUnlock()
     }
 
     // ---- 回看 ----
@@ -872,18 +1391,44 @@ class AppState(
     /** 回到当前频道的直播 */
     fun backToLive() {
         catchupProgramme = null
+        catchupStatus = null
+        catchupRetryTried = false
         if (currentIndex >= 0) playChannelAt(currentIndex)
+        else notifySwitch("当前频道已不在订阅中，请重新选台")
     }
 
     // ---- 节目搜索 / 更新检查 ----
 
-    /** 在 EPG 中搜索节目（隐藏频道不参与） */
+    /**
+     * 在 EPG 中搜索节目（隐藏频道不参与）。
+     * 并发安全：先快照 channels/epg/隐藏集合再搜索，刷新并发替换列表
+     * 不会让搜索看到一半新一半旧的数据。
+     */
     fun searchProgrammes(query: String): List<ProgrammeHit> {
         val data = epg ?: return emptyList()
         if (query.isBlank()) return emptyList()
-        return ProgrammeSearch.search(
-            channels.filter { !isHidden(it) }, data, query, now(), 50
-        )
+        val hidden = hiddenChannels.toSet()
+        val snapshot = channels.filter { it.key !in hidden }
+        return ProgrammeSearch.search(snapshot, data, query, now(), 50)
+    }
+
+    private val searchGeneration = AtomicInteger(0)
+
+    /**
+     * 异步版节目搜索（后台线程算，大 EPG 不卡 UI）：
+     * 连续输入时旧查询结果自动作废返回空表，UI 只需展示最新一次的非空/最终结果。
+     * 注意：返回空表也可能是真的无结果，UI 以最后一次调用的返回为准即可。
+     */
+    suspend fun searchProgrammesAsync(query: String, limit: Int = 50): List<ProgrammeHit> {
+        val generation = searchGeneration.incrementAndGet()
+        val data = epg ?: return emptyList()
+        if (query.isBlank()) return emptyList()
+        val hidden = hiddenChannels.toSet()
+        val snapshot = channels.filter { it.key !in hidden }
+        val hits = withContext(Dispatchers.Default) {
+            ProgrammeSearch.search(snapshot, data, query, now(), limit)
+        }
+        return if (generation == searchGeneration.get()) hits else emptyList()
     }
 
     fun updateAutoCheckUpdate(enabled: Boolean) {
@@ -901,42 +1446,22 @@ class AppState(
         if (!silent) updateMessage = null
         updateJob = scope.launch {
             try {
-                // 多端点兜底：version.json 国内镜像优先，GitHub API 最后。
-                // 手动检查三端点都查取最高版本（镜像缓存可能陈旧）；
-                // silent 启动检查首个端点成功即停，少打请求、快进快出。
-                var release: UpdateCheck.Release? = null
-                val errors = mutableListOf<String>()
-                for (url in UpdateCheck.endpoints()) {
-                    try {
-                        val json = withContext(Dispatchers.IO) {
-                            Fetcher.fetchTextWithHeaders(
-                                url,
-                                store.globalUserAgent,
-                                mapOf("Accept" to "application/vnd.github+json")
-                            )
-                        }
-                        val found = UpdateCheck.parseEndpoint(url, json, CURRENT_VERSION)
-                        if (found == null) {
-                            errors += "HTTP 404（无版本信息）"
-                        } else if (release == null ||
-                            UpdateCheck.isNewerVersion(found.tag, release.tag)
-                        ) {
-                            release = found
-                        }
-                        if (silent && found != null) break
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
-                        errors += FetchErrors.describe(e)
-                    }
+                // 三端点并行查（镜像+GitHub API），取可接受的最高版本，禁降级；
+                // 并行总时长约等于最慢一个端点，silent 启动检查也不串行等超时。
+                val result = withContext(Dispatchers.IO) {
+                    UpdateCheck.checkParallel(CURRENT_VERSION, store.globalUserAgent)
                 }
-                if (release != null && release.isNewer) {
+                val release = result.release
+                if (release != null) {
                     updateInfo = release
                     updateMessage = "发现新版本，可前往发布页下载更新"
-                } else if (release != null) {
+                } else if (result.errors.size < UpdateCheck.endpoints().size) {
+                    // 至少一个端点成功返回且无更高版本
                     updateInfo = null
                     if (!silent) updateMessage = "已是最新版本（$CURRENT_VERSION）"
                 } else if (!silent) {
-                    updateMessage = "检查更新失败：${UpdateCheck.failureMessage(errors)}"
+                    updateMessage =
+                        "检查更新失败：${UpdateCheck.failureMessage(result.errors)}"
                 }
             } finally {
                 updateChecking = false
@@ -964,9 +1489,22 @@ class AppState(
         playUrl(channelIndex, safeLine, ch.lines[safeLine].url, null, auto, keepTried)
     }
 
+    /** mime 候选链：首选推断格式，解析失败依次降级（普通流 null 居中或链尾） */
+    private fun mimeCandidatesFor(url: String): List<String?> {
+        val initial = PlaybackUrls.mimeType(url)
+        val chain: List<String?> = when (initial) {
+            PlaybackUrls.MIME_HLS -> listOf(PlaybackUrls.MIME_HLS, null, PlaybackUrls.MIME_DASH)
+            PlaybackUrls.MIME_DASH -> listOf(PlaybackUrls.MIME_DASH, null, PlaybackUrls.MIME_HLS)
+            null -> listOf(null, PlaybackUrls.MIME_HLS, PlaybackUrls.MIME_DASH)
+            else -> listOf(initial, null, PlaybackUrls.MIME_HLS)
+        }
+        return chain.distinct()
+    }
+
     /**
      * 实际起播：直播（catchup=null）与回看共用播放器设置。
-     * 回看时不启用起播超时自动切线，失败只显示错误。
+     * mimeChainOverride 非空时沿用已有候选链（解析失败换格式/重连时传），
+     * 否则按地址重新推断。回看不自动切线，超时/失败同 URL 重连一次后提示。
      */
     private fun playUrl(
         channelIndex: Int,
@@ -975,24 +1513,36 @@ class AppState(
         catchup: Programme?,
         auto: Boolean = false,
         keepTried: Boolean = false,
-        forceProgressive: Boolean = false
+        mimeChainOverride: List<String?>? = null,
+        mimeChainIndexOverride: Int = 0
     ) {
         val ch = channels.getOrNull(channelIndex) ?: return
         if (ch.lines.isEmpty()) return
         val safeLine = lineIndex.coerceIn(0, ch.lines.lastIndex)
         val line = ch.lines[safeLine]
         catchupProgramme = catchup
+        if (catchup == null) catchupStatus = null
         cancelAutoJobs()
         bufferStarts.clear()
+        stallNoticeShown = false
+        noAudioWarning = null
         if (!auto) {
             triedLines.clear()
             lastStallSwitchAt = 0L
+            behindLiveResyncCount = 0
         }
-        if (!keepTried) { reconnectTried = false; mimeFallbackTried = false }
+        if (!keepTried) {
+            reconnectTried = false
+            catchupRetryTried = false
+        }
         triedLines += safeLine
         hasBeenReady = false
         currentIndex = channelIndex
         currentLine = safeLine
+        // 正在播快照：刷新移除频道后仍可显示/恢复下标
+        playingChannelKey = ch.key
+        playingLineUrl = line.url
+        nowPlayingSnapshot = ch
         playError = null
         buffering = true
         videoInfo = null
@@ -1004,34 +1554,46 @@ class AppState(
         store.saveRecent(recent)
 
         val ua = line.userAgent?.takeIf { it.isNotBlank() } ?: store.globalUserAgent
-        val referer = line.referer?.takeIf { it.isNotBlank() }
-            ?: store.globalReferer.takeIf { it.isNotBlank() }
-        val headers = mutableMapOf<String, String>()
-        if (referer != null) headers["Referer"] = referer
-        val dataSourceFactory = DefaultHttpDataSource.Factory()
+        // 线路自带请求头（Cookie/Origin/Referer 等）+ 全局 Referer 同站才带，
+        // 组装规则在 StreamLine.requestHeaders；User-Agent 单独走 setUserAgent 不重复
+        val headers = line.requestHeaders(store.globalReferer)
+            .filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+        val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(ua)
             .setAllowCrossProtocolRedirects(true)
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
             .setDefaultRequestProperties(headers)
-        // 按协议分发数据源：rtmp 走 RTMP 数据源（此前只有 HTTP 工厂，
-        // rtmp 线路直接报不支持），其余走带 UA/Referer 的 HTTP 工厂
-        val schemeFactory = DataSource.Factory {
-            val uri = android.net.Uri.parse(url)
-            if (uri.scheme.equals("rtmp", ignoreCase = true)) {
-                RtmpDataSource.Factory().createDataSource()
-            } else {
-                dataSourceFactory.createDataSource()
-            }
-        }
-        val mediaSourceFactory =
-            DefaultMediaSourceFactory(context).setDataSourceFactory(schemeFactory)
-        // 明确指定格式：无 .m3u8 后缀的 HLS 地址靠后缀推断会误判（真机播放失败主因之一）
+        // 明确指定格式：无 .m3u8 后缀的 HLS 地址靠后缀推断会误判（真机播放失败主因之一）；
+        // 解析失败沿候选链换格式同线重试
         currentPlayUrl = url
-        currentMime = if (forceProgressive) null else PlaybackUrls.mimeType(url)
-        val mediaItem = MediaItem.Builder().setUri(url)
+        mimeChain = mimeChainOverride?.takeIf { it.isNotEmpty() } ?: mimeCandidatesFor(url)
+        mimeChainIndex = mimeChainIndexOverride.coerceIn(0, mimeChain.lastIndex)
+        currentMime = mimeChain[mimeChainIndex]
+        // 播放地址中文/空格百分号编码（已有 %XX 不双编），防 ExoPlayer 解析失败
+        val mediaItem = MediaItem.Builder().setUri(PlaybackUrls.encodedUrl(url))
             .apply { currentMime?.let { setMimeType(it) } }
             .build()
+        // 按协议分发：rtsp 走 RTSP 源并强制 RTP over TCP（UDP 在多数家庭网络/NAT
+        // 下丢包花屏甚至连不上）；rtmp/rtmps 走 RTMP 数据源（rtmps 依赖底层
+        // rtmp 客户端的 TLS 支持）；其余走带 UA/Referer 的 HTTP 工厂
+        val scheme = android.net.Uri.parse(url).scheme?.lowercase()
+        val mediaSource = when (scheme) {
+            "rtsp", "rtsps" -> RtspMediaSource.Factory()
+                .setForceUseRtpTcp(true)
+                .setUserAgent(ua)
+                .setTimeoutMs(10_000)
+                .setLoadErrorHandlingPolicy(fastFailPolicy)
+                .createMediaSource(mediaItem)
+            "rtmp", "rtmps" -> DefaultMediaSourceFactory(context)
+                .setDataSourceFactory(RtmpDataSource.Factory())
+                .setLoadErrorHandlingPolicy(fastFailPolicy)
+                .createMediaSource(mediaItem)
+            else -> DefaultMediaSourceFactory(context)
+                .setDataSourceFactory(httpFactory)
+                .setLoadErrorHandlingPolicy(fastFailPolicy)
+                .createMediaSource(mediaItem)
+        }
         // 清掉上一频道残留的音轨/字幕覆盖：覆盖指向旧频道的轨道组，
         // 新频道无匹配轨道时会没声音；记住的偏好在轨道就绪后重新套用
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
@@ -1040,28 +1602,45 @@ class AppState(
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .build()
-        player.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem))
+        player.setMediaSource(mediaSource)
         player.prepare()
         player.play()
-        // 起播超时：10 秒未出画面自动换下一线路；单线路则重连一次后报具体原因
-        if (catchup == null && autoSwitchEnabled) {
-            val idx = channelIndex
-            val ln = safeLine
-            startupJob = scope.launch {
-                delay(AutoSwitchPolicy.STARTUP_TIMEOUT_MS)
-                if (currentIndex == idx && currentLine == ln && !hasBeenReady &&
-                    playError == null && player.playWhenReady
-                ) {
-                    if (!autoSwitchToNext("加载超时")) {
-                        if (!reconnectTried) {
-                            reconnectTried = true
-                            notifySwitch("加载超时，正在重连…")
-                            playLine(idx, ln, auto = true, keepTried = true)
-                        } else {
-                            buffering = false
-                            playError = "播放失败：加载超时（服务器 " +
-                                PlaybackUrls.hostOf(currentPlayUrl) + " 无响应）"
-                        }
+        // 起播超时：直播自动切线/重连（关自动切线则提示）；回看重连一次后提示。
+        // 暂停/后台到点不动作，不唤醒播放。
+        val idx = channelIndex
+        val ln = safeLine
+        val event = playEvent
+        startupJob = scope.launch {
+            delay(AutoSwitchPolicy.STARTUP_TIMEOUT_MS)
+            if (event != playEvent || currentIndex != idx || currentLine != ln ||
+                hasBeenReady || playError != null || !canAutoAct()
+            ) return@launch
+            when {
+                catchup != null -> {
+                    if (!reconnectCatchup("回看加载超时")) {
+                        buffering = false
+                        catchupStatus = "回看加载超时，可重试或返回直播"
+                        playError = "回看加载超时（服务器 " +
+                            PlaybackUrls.hostOf(currentPlayUrl) +
+                            " 无响应），可重试或返回直播"
+                    }
+                }
+                !autoSwitchEnabled -> {
+                    buffering = false
+                    playError = "播放失败：加载超时（服务器 " +
+                        PlaybackUrls.hostOf(currentPlayUrl) +
+                        " 无响应；已关闭自动切换线路，可手动切线路或重试）"
+                    notifySwitch("加载超时（已关闭自动切换线路，可手动切线路）")
+                }
+                !autoSwitchToNext("加载超时") -> {
+                    if (!reconnectTried) {
+                        reconnectTried = true
+                        notifySwitch("加载超时，正在重连…")
+                        playLine(idx, ln, auto = true, keepTried = true)
+                    } else {
+                        buffering = false
+                        playError = "播放失败：加载超时（服务器 " +
+                            PlaybackUrls.hostOf(currentPlayUrl) + " 无响应）"
                     }
                 }
             }
@@ -1155,65 +1734,201 @@ class AppState(
             ?: regionNames.firstOrNull { channel.name.contains(it) }
     }
 
+    // 分组列表与计数缓存：channels/隐藏/收藏/最近任一变化才重算，
+    // UI 每帧调 groups()/groupCount() 不再全表扫描
+    private var groupCacheKey: Int? = null
+    private var cachedGroups: List<String> = emptyList()
+
+    private fun computeGroupKey(): Int {
+        var h = System.identityHashCode(channels)
+        h = 31 * h + hiddenChannels.toList().hashCode()
+        h = 31 * h + favorites.toList().hashCode()
+        h = 31 * h + recent.toList().hashCode()
+        return h
+    }
+
     fun groups(): List<String> {
+        val key = computeGroupKey()
+        if (groupCacheKey == key) return cachedGroups
+        val snapshot = channels
+        val hidden = hiddenChannels.toSet()
+        val visible = snapshot.filter { it.key !in hidden }
         // 地区分组只计可见频道：隐藏频道凑数成组会出现点开为空的分组
-        val regions = channels.filter { !isHidden(it) }
-            .mapNotNull { regionOf(it) }.groupingBy { it }.eachCount()
-            .filterValues { it >= 3 }.keys.sorted()
+        val regionCounts = visible.mapNotNull { regionOf(it) }
+            .groupingBy { it }.eachCount()
+        val regions = regionCounts.filterValues { it >= 3 }.keys.sorted()
             .map { "地区·$it" }
-        return (listOf("全部", "收藏", "最近", "已隐藏") + regions +
-            channels.map { it.group }).distinct()
+        val result = (listOf("全部", "收藏", "最近", "已隐藏") + regions +
+            snapshot.map { it.group }).distinct()
+        // 同步计数缓存（只在变化时写状态，避免组合期反复触发重组）
+        val index = channelIndexByKey()
+        val counts = HashMap<String, Int>()
+        counts["全部"] = visible.size
+        counts["已隐藏"] = snapshot.size - visible.size
+        counts["收藏"] = favorites.count { k -> index[k]?.let {
+            snapshot.getOrNull(it)?.key !in hidden } == true }
+        counts["最近"] = recent.count { k -> index[k]?.let {
+            snapshot.getOrNull(it)?.key !in hidden } == true }
+        regionCounts.forEach { (region, count) ->
+            if (count >= 3) counts["地区·$region"] = count
+        }
+        visible.groupingBy { it.group }.eachCount().forEach { (g, c) -> counts[g] = c }
+        if (groupCounts != counts) groupCounts = counts
+        groupCacheKey = key
+        cachedGroups = result
+        return result
+    }
+
+    /** 某分组频道数（缓存读，UI 角标用；未知分组返回 0） */
+    fun groupCount(group: String): Int {
+        groups() // 确保缓存新鲜
+        return groupCounts[group] ?: 0
     }
 
     /**
      * 某分组（或搜索词）下的频道，带全局下标（台号）。
      * 隐藏频道默认不显示（搜索同样过滤），只在「已隐藏」分组列出；
      * 「收藏」按收藏顺序；排序模式只改变顺序，下标值仍是全局台号。
+     * 全程用快照集合判断，刷新并发替换不影响本次结果一致性。
      */
     fun visibleChannels(group: String, query: String = ""): List<Pair<Int, Channel>> {
-        val indexed = channels.withIndex().map { it.index to it.value }
+        val snapshot = channels
+        val hidden = hiddenChannels.toSet()
+        val favoriteSnapshot = favorites.toList()
+        val favoriteSet = favoriteSnapshot.toSet()
+        val indexed = snapshot.withIndex().map { it.index to it.value }
+        val index = channelIndexByKey()
+        fun byKeys(keys: List<String>): List<Pair<Int, Channel>> =
+            keys.mapNotNull { k -> index[k]?.let { i ->
+                snapshot.getOrNull(i)?.let { i to it } } }
+                .filter { it.second.key !in hidden }
         val base = when {
             query.isNotBlank() -> indexed.filter {
-                !isHidden(it.second) && (
+                it.second.key !in hidden && (
                     it.second.name.contains(query, ignoreCase = true) ||
                         it.second.group.contains(query, ignoreCase = true)
                     )
             }
-            group == "全部" -> indexed.filter { !isHidden(it.second) }
-            group == "收藏" -> favorites.mapNotNull { key ->
-                indexed.firstOrNull { it.second.key == key }
-            }.filter { !isHidden(it.second) }
-            group == "最近" -> recent.mapNotNull { key ->
-                indexed.firstOrNull { it.second.key == key }
-            }.filter { !isHidden(it.second) }
-            group == "已隐藏" -> indexed.filter { isHidden(it.second) }
+            group == "全部" -> indexed.filter { it.second.key !in hidden }
+            group == "收藏" -> byKeys(favoriteSnapshot)
+            group == "最近" -> byKeys(recent.toList())
+            group == "已隐藏" -> indexed.filter { it.second.key in hidden }
             group.startsWith("地区·") -> indexed.filter {
-                regionOf(it.second) == group.removePrefix("地区·") && !isHidden(it.second)
+                regionOf(it.second) == group.removePrefix("地区·") &&
+                    it.second.key !in hidden
             }
-            else -> indexed.filter { it.second.group == group && !isHidden(it.second) }
+            else -> indexed.filter { it.second.group == group && it.second.key !in hidden }
         }
         return when (channelSortMode) {
             // 名称排序；收藏组保持手动顺序
             1 -> if (group == "收藏" && query.isBlank()) base
             else base.sortedBy { it.second.name.lowercase() }
             // 收藏优先，其余保持原序（稳定排序）
-            2 -> base.sortedByDescending { favorites.contains(it.second.key) }
+            2 -> base.sortedByDescending { it.second.key in favoriteSet }
             else -> base
         }
     }
 
-    /** 进行中的订阅加载任务；新刷新取消旧任务，防止旧结果覆盖新列表 */
+    /** 进行中的订阅加载任务；新刷新取消旧任务 + generation 双保险防旧结果覆盖 */
     private var loadJob: Job? = null
+    private val loadGeneration = AtomicInteger(0)
+
+    /** 该 generation 是否仍是最新一次刷新（旧刷新结果一律丢弃） */
+    private fun isCurrentGeneration(generation: Int): Boolean =
+        generation == loadGeneration.get()
 
     /**
      * 刷新订阅：取消上一次未完成的加载，只保留最新一次结果。
      * 订阅增删改/启用开关/扫码/导入/备份恢复后都走这里，频道立即刷新，无需重启。
      */
     fun refresh() {
+        val generation = loadGeneration.incrementAndGet()
         loadJob?.cancel()
         loading = true
         status = "正在刷新订阅源…"
-        loadJob = scope.launch { loadAll(refreshNetwork = true) }
+        loadJob = scope.launch { loadAll(refreshNetwork = true, generation = generation) }
+    }
+
+    /** 订阅地址归一化（去重比较用）：去空白、scheme/host 小写 */
+    private fun normalizeSourceUrl(url: String): String {
+        val trimmed = url.trim()
+        val uri = runCatching { android.net.Uri.parse(trimmed) }.getOrNull()
+            ?: return trimmed.lowercase()
+        val scheme = uri.scheme?.lowercase() ?: return trimmed.lowercase()
+        val host = uri.host?.lowercase() ?: return trimmed.lowercase()
+        val port = if (uri.port > 0) ":${uri.port}" else ""
+        val path = uri.path.orEmpty().trimEnd('/')
+        val query = uri.query?.let { "?$it" } ?: ""
+        return "$scheme://$host$port$path$query"
+    }
+
+    /** 该订阅地址是否已存在（UI 添加前查重，防重复 key/重复拉取） */
+    fun isDuplicateSource(url: String): Boolean {
+        val target = normalizeSourceUrl(url)
+        return store.loadSources().any { normalizeSourceUrl(it.url) == target }
+    }
+
+    /** 是否还能添加订阅（未达上限且不重复）；UI 添加前调用并据此提示 */
+    fun canAddSource(url: String): Boolean =
+        store.loadSources().size < MAX_SOURCES && !isDuplicateSource(url)
+
+    /**
+     * 订阅增删改后的统一入口（UI 删除/停用/新增后调这个，替代直接 refresh）：
+     * 清理与被删源相关的顺序敏感状态——待解锁频道只来自被删源则取消待解锁、
+     * 自动 EPG 来自被删源则作废重选、已试线路记录清空（线路顺序已变）——再刷新。
+     * deletedSourceNames 传被删/停用的源名（与 StreamLine.sourceName 对应）。
+     */
+    fun onSourcesChanged(deletedSourceNames: Collection<String> = emptyList()) {
+        if (deletedSourceNames.isNotEmpty()) {
+            val deleted = deletedSourceNames.toSet()
+            pendingLockChannel?.let { pending ->
+                if (pending.lines.isNotEmpty() &&
+                    pending.lines.all { it.sourceName in deleted }
+                ) {
+                    cancelPendingUnlock()
+                }
+            }
+            if (store.epgAutoSource in deleted) {
+                store.epgAutoUrl = ""
+                store.epgAutoSource = ""
+                lastEpgUrl = ""
+            }
+            // 线路集合/顺序可能已变，旧的已试记录不再对应新线路
+            triedLines.clear()
+            reconnectTried = false
+        }
+        refresh()
+    }
+
+    /**
+     * 同名频道合并（线性时间版）：用 key->频道 与 key->已见线路 URL 集两张表，
+     * 避免逐个频道重建 known 集的 O(k²)；调用方在后台线程执行。
+     * 保留先出现频道的分组/台标，线路按 URL 去重保序。
+     */
+    private fun mergeChannelsFast(all: List<Channel>): List<Channel> {
+        val byKey = LinkedHashMap<String, Channel>()
+        val seenUrls = HashMap<String, HashSet<String>>()
+        for (ch in all) {
+            val existing = byKey[ch.key]
+            if (existing == null) {
+                val copy = Channel(
+                    name = ch.name, group = ch.group, logo = ch.logo,
+                    tvgId = ch.tvgId, lines = mutableListOf()
+                )
+                val seen = HashSet<String>()
+                for (line in ch.lines) {
+                    if (seen.add(line.url)) copy.lines += line
+                }
+                byKey[ch.key] = copy
+                seenUrls[ch.key] = seen
+            } else {
+                val seen = seenUrls.getValue(ch.key)
+                for (line in ch.lines) {
+                    if (seen.add(line.url)) existing.lines += line
+                }
+            }
+        }
+        return byKey.values.toList()
     }
 
     /**
@@ -1231,7 +1946,7 @@ class AppState(
             val auto = autoCandidate ?: store.epgAutoUrl.trim()
                 .takeIf { it.isNotBlank() }?.let { it to store.epgAutoSource }
             if (auto != null) {
-                epgUrlInUse = auto.first
+                epgUrlInUse = auto.first.substringBefore(",")
                 epgUrlOrigin = "自动采用自订阅「${auto.second}」"
                 return auto.first
             }
@@ -1244,7 +1959,12 @@ class AppState(
     /** EPG 缓存先行：先解析本地缓存出节目单，再后台拉新版写回缓存；断网保留缓存。 */
     private var lastEpgUrl: String = ""
 
-    private suspend fun loadEpg(autoCandidate: Pair<String, String>?, refreshNetwork: Boolean) {
+    private suspend fun loadEpg(
+        autoCandidate: Pair<String, String>?,
+        refreshNetwork: Boolean,
+        generation: Int
+    ) {
+        if (!isCurrentGeneration(generation)) return
         val url = resolveEpgUrl(autoCandidate)
         if (url.isBlank()) {
             epg = null
@@ -1259,18 +1979,51 @@ class AppState(
         val cached = runCatching {
             withContext(Dispatchers.IO) { store.readEpgCache(url) }
         }.getOrNull()
-        if (cached != null) {
+        if (cached != null && isCurrentGeneration(generation)) {
             runCatching {
-                epg = withContext(Dispatchers.Default) { Fetcher.parseEpgText(cached) }
+                val parsed = withContext(Dispatchers.Default) { Fetcher.parseEpgText(cached) }
+                if (isCurrentGeneration(generation)) epg = parsed
             }
         }
         if (!refreshNetwork) return
         try {
-            val text = withContext(Dispatchers.IO) {
-                Fetcher.fetchEpgText(url, store.globalUserAgent)
+            // 多地址轮试（自动采用可声明多个），原始字节喂解析器按 XML 声明解码；
+            // 手动填写的地址允许私有网络，自动采用的拒绝私有 IP
+            val isManual = store.epgUrl.trim().isNotBlank()
+            val candidates = url.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            var parsed: EpgData? = null
+            for (candidateUrl in candidates) {
+                try {
+                    val bytes = withContext(Dispatchers.IO) {
+                        Fetcher.fetchEpgBytes(
+                            candidateUrl, store.globalUserAgent, allowPrivate = isManual
+                        )
+                    }
+                    val data = withContext(Dispatchers.Default) {
+                        Fetcher.parseEpgBytes(bytes)
+                    }
+                    if (data.programmeCount > 0) {
+                        withContext(Dispatchers.IO) {
+                            store.writeEpgCache(
+                                candidateUrl,
+                                Fetcher.decodeTextBytes(bytes, null)
+                            )
+                        }
+                        if (candidateUrl != url) {
+                            epgUrlInUse = candidateUrl
+                            lastEpgUrl = candidateUrl
+                        }
+                        parsed = data
+                        break
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 单个地址失败继续试下一个
+                }
             }
-            withContext(Dispatchers.IO) { store.writeEpgCache(url, text) }
-            epg = withContext(Dispatchers.Default) { Fetcher.parseEpgText(text) }
+            // 旧刷新的 EPG 不覆盖新刷新的节目单
+            if (parsed != null && isCurrentGeneration(generation)) epg = parsed
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1279,29 +2032,45 @@ class AppState(
     }
 
     suspend fun loadAll(refreshNetwork: Boolean) {
+        loadAll(refreshNetwork, loadGeneration.incrementAndGet())
+    }
+
+    private suspend fun loadAll(refreshNetwork: Boolean, generation: Int) {
         try {
-            loadAllInner(refreshNetwork)
+            loadAllInner(refreshNetwork, generation)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (!isCurrentGeneration(generation)) return
             // 缓存损坏/解析异常等兜底：不崩溃、不让 loading 永久转圈
             status = "订阅加载出错：${e.message ?: e.javaClass.simpleName}，请重试或检查订阅源"
             if (channels.isEmpty()) loadFailed = true
         } finally {
-            loading = false
+            // 只有最新一次刷新才关 loading，旧任务结束不误关新任务的转圈
+            if (isCurrentGeneration(generation)) loading = false
         }
     }
 
-    private suspend fun loadAllInner(refreshNetwork: Boolean) {
+    private suspend fun loadAllInner(refreshNetwork: Boolean, generation: Int) {
         val allSources = store.loadSources()
         val droppedLegacy = store.droppedLegacySources
-        val sources = allSources.filter { it.enabled && it.url.isNotBlank() }
+        // 去重（同地址只拉一次，防重复 key）+ 启用源上限 50
+        val enabledSources = allSources
+            .filter { it.enabled && it.url.isNotBlank() }
+            .distinctBy { normalizeSourceUrl(it.url) }
+        val sources = enabledSources.take(MAX_SOURCES)
+        val truncatedSources = enabledSources.size - sources.size
         if (sources.isEmpty()) {
-            // 无启用源：清掉旧频道/EPG，避免删光订阅后还显示旧列表（播放不中断）
-            val wasPlaying = currentChannel?.name
+            if (!isCurrentGeneration(generation)) return
+            // 无启用源：清掉旧频道/EPG，避免删光订阅后还显示旧列表（播放不中断；
+            // 正在播快照保留，重新加源后按 key 恢复下标）
+            val wasPlaying = (nowPlayingSnapshot ?: currentChannel)?.name
             channels = emptyList()
             epg = null
             currentIndex = -1
+            triedLines.clear()
+            reconnectTried = false
+            cancelPendingUnlock()
             skippedScriptTotal = 0
             epgUrlInUse = ""
             epgUrlOrigin = "未设置"
@@ -1320,13 +2089,15 @@ class AppState(
         }
         noSources = false
         loadFailed = false
-        var merged: List<Channel> = emptyList()
         var skipped = 0
         var autoEpg: Pair<String, String>? = null
-        val errors = mutableListOf<String>()
+        val errors = java.util.Collections.synchronizedList(mutableListOf<String>())
 
-        // 先用缓存（本地文件源直接读文件）快速出画面；单源缓存损坏只跳过该源
+        // 先用缓存（本地文件源直接读文件）快速出画面；单源缓存损坏只跳过该源。
+        // 解析结果先收集、最后在后台一次性线性合并，不在主线程逐源合并。
+        val cachedResults = mutableListOf<Pair<SourceConfig, ParseResult>>()
         for (src in sources) {
+            if (!isCurrentGeneration(generation)) return
             runCatching {
                 val cached = withContext(Dispatchers.IO) {
                     if (store.isLocalSource(src.url)) store.readLocalSource(src.url)
@@ -1336,24 +2107,37 @@ class AppState(
                     val result = withContext(Dispatchers.Default) {
                         PlaylistParser.parse(cached, src.name)
                     }
-                    merged = PlaylistParser.merge(merged + result.channels)
-                    skipped += result.skippedScript
-                    if (autoEpg == null) {
-                        result.epgUrl?.takeIf { it.isNotBlank() }
-                            ?.let { autoEpg = it to src.name }
-                    }
+                    cachedResults += src to result
                 }
             }.onFailure {
                 if (it is kotlinx.coroutines.CancellationException) throw it
             }
         }
-        if (merged.isNotEmpty()) {
-            val playingKeyBeforeCache = currentChannel?.key
+        var merged: List<Channel> = emptyList()
+        if (cachedResults.isNotEmpty()) {
+            skipped = cachedResults.sumOf { it.second.skippedScript }
+            autoEpg = cachedResults.firstNotNullOfOrNull { (src, result) ->
+                result.epgUrls.filter { it.isNotBlank() }
+                    .takeIf { it.isNotEmpty() }?.let { it.joinToString(",") to src.name }
+            }
+            merged = withContext(Dispatchers.Default) {
+                mergeChannelsFast(cachedResults.flatMap { it.second.channels })
+            }
+        }
+        if (merged.isNotEmpty() && isCurrentGeneration(generation)) {
+            // 快照恢复：按正在播频道 key 重映射下标（频道曾被移除又回来也能恢复），
+            // 线路下标按正在播线路 URL 对齐，顺序变化不指错线
+            val playingKeyBeforeCache = playingChannelKey ?: currentChannel?.key
             channels = merged
-            // 缓存列表赋入后按频道 key 重映射下标，避免 currentIndex 指向错频道
-            if (playingKeyBeforeCache != null) {
+            if (playingKeyBeforeCache != null && player.currentMediaItem != null) {
                 val remapped = merged.indexOfFirst { it.key == playingKeyBeforeCache }
-                if (remapped >= 0) currentIndex = remapped
+                if (remapped >= 0) {
+                    currentIndex = remapped
+                    nowPlayingSnapshot = merged[remapped]
+                    val lineIdx = merged[remapped].lines
+                        .indexOfFirst { it.url == playingLineUrl }
+                    if (lineIdx >= 0) currentLine = lineIdx
+                }
             }
             if (!refreshNetwork) loading = false
             status = "已从缓存加载 ${merged.size} 个频道，正在后台更新…"
@@ -1364,66 +2148,87 @@ class AppState(
             }
         }
         // EPG 先用缓存出节目单（自动采用的地址在解析订阅时已收集）
-        loadEpg(autoEpg, refreshNetwork = false)
+        loadEpg(autoEpg, refreshNetwork = false, generation = generation)
 
         if (!refreshNetwork) return
+        if (!isCurrentGeneration(generation)) return
 
-        var fresh: List<Channel> = emptyList()
-        var freshSkipped = 0
-        var freshAutoEpg: Pair<String, String>? = null
-        // 多源并行拉取：串行时后一个源要等前面全部完成（慢源/镜像重试可达数十秒），
-        // 期间界面只有缓存里第一个源的频道，看起来像只有第一个源生效。
-        val perSourceCounts = mutableListOf<String>()
+        // 多源并行拉取但限流（最多 4 路并发）：串行太慢、无限并发会打爆
+        // 弱网与源站；信号量排队，取消时排队中的直接放弃。
+        val fetchSemaphore = Semaphore(MAX_CONCURRENT_FETCH)
         val results = coroutineScope {
             sources.map { src ->
                 async {
-                    try {
-                        val text = withContext(Dispatchers.IO) {
-                            if (store.isLocalSource(src.url)) {
-                                store.readLocalSource(src.url)
-                                    ?: throw IllegalStateException("本地文件不存在")
-                            } else {
-                                Fetcher.fetchText(src.url, store.globalUserAgent).also {
-                                    store.writeCache(src.url, it)
+                    fetchSemaphore.withPermit {
+                        try {
+                            val text = withContext(Dispatchers.IO) {
+                                if (store.isLocalSource(src.url)) {
+                                    store.readLocalSource(src.url)
+                                        ?: throw IllegalStateException("本地文件不存在")
+                                } else {
+                                    Fetcher.fetchText(src.url, store.globalUserAgent).also {
+                                        store.writeCache(src.url, it)
+                                    }
                                 }
                             }
-                        }
-                        src to withContext(Dispatchers.Default) {
-                            PlaylistParser.parse(text, src.name)
-                        }
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        synchronized(errors) {
+                            src to withContext(Dispatchers.Default) {
+                                PlaylistParser.parse(text, src.name)
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
                             errors += "${src.name}：${e.message ?: e.javaClass.simpleName}"
+                            null
                         }
-                        null
                     }
                 }
             }.awaitAll()
         }
-        for ((src, result) in results.filterNotNull()) {
-            fresh = PlaylistParser.merge(fresh + result.channels)
-            freshSkipped += result.skippedScript
-            perSourceCounts += "${src.name} ${result.channels.size} 个"
-            if (freshAutoEpg == null) {
-                result.epgUrl?.takeIf { it.isNotBlank() }
-                    ?.let { freshAutoEpg = it to src.name }
-            }
+        // 旧刷新结果丢弃，不覆盖新列表/状态
+        if (!isCurrentGeneration(generation)) return
+        val freshResults = results.filterNotNull()
+        val freshSkipped = freshResults.sumOf { it.second.skippedScript }
+        val perSourceCounts = freshResults.map { (src, result) ->
+            "${src.name} ${result.channels.size} 个"
         }
+        val freshAutoEpg = freshResults.firstNotNullOfOrNull { (src, result) ->
+            result.epgUrls.filter { it.isNotBlank() }
+                .takeIf { it.isNotEmpty() }?.let { it.joinToString(",") to src.name }
+        }
+        val fresh = if (freshResults.isEmpty()) emptyList()
+        else withContext(Dispatchers.Default) {
+            mergeChannelsFast(freshResults.flatMap { it.second.channels })
+        }
+        if (!isCurrentGeneration(generation)) return
         if (fresh.isNotEmpty()) {
-            val playingKey = currentChannel?.key
-            val playingName = currentChannel?.name
+            // 快照 key 优先：当前下标已失效（频道曾被移除）时也能恢复正在播频道
+            val playingKey = if (player.currentMediaItem != null)
+                (playingChannelKey ?: currentChannel?.key) else currentChannel?.key
+            val playingName = (nowPlayingSnapshot ?: currentChannel)?.name
             channels = fresh
             skipped = freshSkipped
             val decision = RefreshPolicy.decide(
                 playingKey, fresh.map { it.key }, player.currentMediaItem != null
             )
             currentIndex = decision.index
+            if (decision.index >= 0) {
+                nowPlayingSnapshot = fresh[decision.index]
+                // 线路下标按正在播 URL 对齐（删源/源顺序变化后不指错线）
+                val lineIdx = fresh[decision.index].lines
+                    .indexOfFirst { it.url == playingLineUrl }
+                if (lineIdx >= 0) currentLine = lineIdx
+                else if (currentLine > fresh[decision.index].lines.lastIndex) {
+                    currentLine = 0
+                }
+            }
             if (decision.autoplay && decision.index >= 0) {
                 playChannelAt(decision.index)
             }
             if (decision.playingRemoved) {
+                // 正在播频道被移除：清顺序相关状态（已试线路/待解锁），播放不中断
+                triedLines.clear()
+                reconnectTried = false
+                if (pendingLockChannel?.key == playingKey) cancelPendingUnlock()
                 switchNotice =
                     "当前播放的「${playingName ?: "频道"}」已不在新订阅中，继续播放，换台后按新列表"
                 noticeEvent++
@@ -1431,6 +2236,9 @@ class AppState(
             status = buildString {
                 append("已加载 ${fresh.size} 个频道（${perSourceCounts.joinToString("、")}，同名频道合并为多线路）")
                 if (decision.playingRemoved) append("；原播放频道已不在新订阅中，继续播放不中断")
+                if (truncatedSources > 0) {
+                    append("；启用订阅超过 $MAX_SOURCES 个，仅加载前 $MAX_SOURCES 个")
+                }
                 if (skipped > 0) append("，跳过 $skipped 条脚本频道（javascript://）")
                 if (errors.isNotEmpty()) append("；部分源失败：${errors.joinToString("；")}")
                 if (droppedLegacy > 0) append("；旧版账号登录订阅已不支持，请改用 m3u 地址重新添加")
@@ -1450,13 +2258,13 @@ class AppState(
         // 记住自动采用的 EPG 地址，下次打开（哪怕订阅缓存未解析出）也能先用
         val candidate = freshAutoEpg ?: autoEpg
         if (candidate != null) {
-            store.epgAutoUrl = candidate.first
+            store.epgAutoUrl = candidate.first.substringBefore(",")
             store.epgAutoSource = candidate.second
         } else if (fresh.isNotEmpty()) {
             // 新订阅不带 EPG 地址：清掉旧源记住的自动 EPG，避免节目单还是旧源的
             store.epgAutoUrl = ""
             store.epgAutoSource = ""
         }
-        loadEpg(candidate, refreshNetwork = true)
+        loadEpg(candidate, refreshNetwork = true, generation = generation)
     }
 }

@@ -61,25 +61,58 @@ object AutoSwitchPolicy {
 object PlaybackUrls {
     const val MIME_HLS = "application/x-mpegURL"
     const val MIME_DASH = "application/dash+xml"
+    const val MIME_SMOOTH_STREAMING = "application/vnd.ms-sstr+xml"
 
-    fun mimeType(url: String): String? {
+    /** 地址 scheme（小写，无 scheme 返回空串） */
+    fun schemeOf(url: String): String =
+        url.trim().substringBefore("://", "").lowercase()
+
+    fun isRtsp(url: String): Boolean = schemeOf(url) in setOf("rtsp", "rtsps")
+
+    fun isRtmp(url: String): Boolean = schemeOf(url) in setOf("rtmp", "rtmps")
+
+    /** 是否需要 RTSP 数据源（rtsp/rtsps，含 TLS 的 rtsps） */
+    fun needsRtspDataSource(url: String): Boolean = isRtsp(url)
+
+    /** 是否需要 RTMP 数据源（rtmp/rtmps） */
+    fun needsRtmpDataSource(url: String): Boolean = isRtmp(url)
+
+    /** 是否为 http(s) 地址 */
+    fun isHttp(url: String): Boolean = schemeOf(url) in setOf("http", "https")
+
+    fun mimeType(url: String): String? = mimeCandidates(url).firstOrNull()
+
+    /**
+     * mime 候选链：按可能性排序的 mimeType 尝试顺序（null = 不指定、交给播放器推断/普通流）。
+     * 调用方起播失败时依次换下一个候选重试，而不是只试一个：
+     * - 明确后缀（.m3u8/.mpd/.ism）：该格式在前，普通流兜底；
+     * - 普通流后缀（.ts/.mp4 等）：普通流在前，不再误试 HLS；
+     * - http(s) 无后缀：HLS 在前（IPTV 多数如此），普通流兜底；
+     * - rtsp/rtsps/rtmp/rtmps/udp/rtp：只给 null（走对应数据源，不设 mime）。
+     */
+    fun mimeCandidates(url: String): List<String?> {
         val lower = url.trim().lowercase()
         val path = lower.substringBefore('?').substringBefore('#')
         return when {
-            path.endsWith(".m3u8") || path.endsWith(".m3u") || path.contains(".m3u8/") -> MIME_HLS
-            path.endsWith(".mpd") -> MIME_DASH
+            isRtsp(url) || isRtmp(url) ||
+                lower.startsWith("udp://") || lower.startsWith("rtp://") -> listOf(null)
+            path.endsWith(".m3u8") || path.endsWith(".m3u") ||
+                path.contains(".m3u8/") -> listOf(MIME_HLS, null)
+            path.endsWith(".mpd") || path.contains(".mpd/") -> listOf(MIME_DASH, null)
             path.endsWith(".ism") || path.endsWith(".isml") ||
                 path.contains(".ism/") || path.contains(".isml/") ||
-                path.endsWith("/manifest") -> "application/vnd.ms-sstr+xml"
+                path.endsWith("/manifest") -> listOf(MIME_SMOOTH_STREAMING, MIME_HLS, null)
             path.endsWith(".ts") || path.endsWith(".mp4") || path.endsWith(".mkv") ||
                 path.endsWith(".flv") || path.endsWith(".mov") || path.endsWith(".mp3") ||
-                path.endsWith(".aac") -> null
-            lower.startsWith("rtsp://") || lower.startsWith("rtmp://") ||
-                lower.startsWith("udp://") || lower.startsWith("rtp://") -> null
-            lower.startsWith("http://") || lower.startsWith("https://") -> MIME_HLS
-            else -> null
+                path.endsWith(".aac") || path.endsWith(".webm") ||
+                path.endsWith(".avi") -> listOf(null)
+            isHttp(url) -> listOf(MIME_HLS, null)
+            else -> listOf(null)
         }
     }
+
+    /** 播放前编码地址中的中文/空格等字符（与订阅拉取同一套编码规则） */
+    fun encodedUrl(url: String): String = Fetcher.encodeUrlForFetch(url.trim())
 
     /** 地址的域名（失败提示/日志用，不带路径与参数） */
     fun hostOf(url: String): String =

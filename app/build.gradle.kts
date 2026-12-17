@@ -17,23 +17,23 @@ android {
             dimension = "device"
             applicationId = "com.yunmu.tv"
             // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 0.5.4 / 20）
-            versionCode = 34
-            versionName = "0.5.18"
+            versionCode = 35
+            versionName = "0.5.19"
         }
         create("phone") {
             dimension = "device"
             applicationId = "com.yunmu.app"
             // 约定：TV / 手机双端版本号同步升版，两 flavor 的 versionCode/versionName 保持一致
-            versionCode = 34
-            versionName = "0.5.18"
+            versionCode = 35
+            versionName = "0.5.19"
         }
     }
 
     defaultConfig {
         minSdk = 23
         targetSdk = 35
-        versionCode = 34
-        versionName = "0.5.18"
+        versionCode = 35
+        versionName = "0.5.19"
         // 通用包：同时包含 32 位与 64 位 ARM native 库（Media3 等）
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")

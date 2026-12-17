@@ -5,17 +5,25 @@ import android.util.Xml
 import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 import java.net.ConnectException
 import java.net.HttpURLConnection
+import java.net.IDN
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 
 /** 一条播放线路 */
 data class StreamLine(
@@ -28,8 +36,31 @@ data class StreamLine(
     /** 回看 URL 模板（catchup-source），含 {utc}/{lutc} 等占位符 */
     val catchupSource: String? = null,
     /** 回看类型（catchup 属性值，如 default/flussonic/append 等） */
-    val catchupType: String? = null
-)
+    val catchupType: String? = null,
+    /** 通用请求头（pipe 头 / #EXTHTTP / http-* 属性里的 Cookie、Origin 等），键为规范化头名 */
+    val headers: Map<String, String> = emptyMap()
+) {
+    /**
+     * 组装实际请求头：线路自带头优先；全局 Referer 只在与播放地址同站时才带，
+     * 避免把用户填的全局 Referer 泄露给无关的第三方流服务器（跨域限制）。
+     * 线路自带 Referer 是订阅作者为该线路显式声明的，跨域也保留（但只留 origin，见 UrlSafety）。
+     */
+    fun requestHeaders(globalReferer: String? = null): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        headers.forEach { (k, v) -> if (v.isNotBlank()) out[k] = v }
+        userAgent?.takeIf { it.isNotBlank() }?.let { out["User-Agent"] = it }
+        val ownReferer = referer?.takeIf { it.isNotBlank() }
+            ?: out.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+        if (ownReferer != null) {
+            out["Referer"] = UrlSafety.sanitizeRefererForTarget(ownReferer, url)
+        } else {
+            globalReferer?.takeIf { it.isNotBlank() }
+                ?.takeIf { UrlSafety.isSameSite(it, url) }
+                ?.let { out["Referer"] = it }
+        }
+        return out
+    }
+}
 
 /** 一个频道（同名频道的多条线路合并） */
 data class Channel(
@@ -46,8 +77,109 @@ data class ParseResult(
     val channels: List<Channel>,
     val skippedScript: Int,
     val skippedOther: Int,
-    val epgUrl: String? = null
+    val epgUrl: String? = null,
+    /** 自动 EPG 全部候选地址（x-tvg-url 可逗号/分号分隔多个，已过滤私有地址）；epgUrl 为首个 */
+    val epgUrls: List<String> = emptyList()
 )
+
+/**
+ * URL 安全校验：自动采用的 EPG 地址与台标来自订阅文件（不可信输入），
+ * 拒绝指向私有/保留地址的 http(s) 地址，防订阅把电视当跳板扫内网（SSRF）。
+ * 只校验字面主机名/IP，不做 DNS 解析（解析有 TOCTOU 且会拖慢解析）；
+ * 域名解析到内网的 rebinding 无法在此层完全防住，属已知限制。
+ * 用户手动填写的地址不走此校验（家里 NAS 上的 EPG/源是合法用法）。
+ */
+object UrlSafety {
+
+    /** 是否为可自动采用的公网 http(s) 地址 */
+    fun isPublicHttpUrl(url: String?): Boolean {
+        val u = url?.trim().orEmpty()
+        if (!u.startsWith("http://", true) && !u.startsWith("https://", true)) return false
+        val host = runCatching { URL(u).host }.getOrNull()?.lowercase(Locale.ROOT)
+            ?.trim('[', ']')?.trimEnd('.') ?: return false
+        return host.isNotEmpty() && !isPrivateHost(host)
+    }
+
+    /** 主机是否为私有/保留/本地地址（字面判断，不查 DNS） */
+    fun isPrivateHost(rawHost: String): Boolean {
+        val host = rawHost.trim().lowercase(Locale.ROOT).trim('[', ']').trimEnd('.')
+        if (host.isEmpty()) return true
+        if (host == "localhost" || host.endsWith(".localhost") ||
+            host.endsWith(".local") || host.endsWith(".lan") ||
+            host.endsWith(".internal") || host.endsWith(".home") ||
+            host.endsWith(".intranet") || host.endsWith(".corp")
+        ) return true
+        // 无点主机名（如 nas、router）只可能是内网名
+        if (!host.contains('.') && !host.contains(':')) return true
+        // IPv6 字面量
+        if (host.contains(':')) {
+            return host == "::1" || host == "::" ||
+                host.startsWith("fe8") || host.startsWith("fe9") ||
+                host.startsWith("fea") || host.startsWith("feb") || // fe80::/10 链路本地
+                host.startsWith("fc") || host.startsWith("fd") ||   // fc00::/7 唯一本地
+                host.startsWith("ff") ||                            // 组播
+                host.startsWith("::ffff:") && isPrivateHost(host.removePrefix("::ffff:"))
+        }
+        val ip = parseIpv4Loose(host) ?: return false // 普通域名放行
+        val (a, b) = ip[0] to ip[1]
+        return a == 0 || a == 10 || a == 127 ||                      // 本网/私有/回环
+            (a == 172 && b in 16..31) ||                              // 172.16/12 私有
+            (a == 192 && b == 168) ||                                 // 192.168/16 私有
+            (a == 169 && b == 254) ||                                 // 链路本地
+            (a == 100 && b in 64..127) ||                             // CGNAT 共享地址
+            (a == 192 && b == 0) || (a == 198 && b == 18) ||          // 保留/基准测试
+            a >= 224                                                  // 组播/保留
+    }
+
+    /**
+     * 宽松解析 IPv4 字面量：点分十进制外，也认单整数、十六进制、八进制写法
+     * （2130706433 / 0x7f000001 / 0177.0.0.1 都是 127.0.0.1，浏览器与系统解析器会认）。
+     * 不是 IP 字面量返回 null。
+     */
+    private fun parseIpv4Loose(host: String): IntArray? {
+        fun partValue(s: String): Long? = when {
+            s.startsWith("0x") -> s.removePrefix("0x").toLongOrNull(16)
+            s.length > 1 && s.startsWith("0") && s.all { it in '0'..'7' } -> s.toLongOrNull(8)
+            s.isNotEmpty() && s.all { it.isDigit() } -> s.toLongOrNull()
+            else -> null
+        }
+        val parts = host.split('.')
+        if (parts.size == 1) {
+            val v = partValue(parts[0]) ?: return null
+            if (v !in 0..0xFFFFFFFFL) return null
+            return intArrayOf(
+                (v shr 24).toInt() and 0xFF, (v shr 16).toInt() and 0xFF,
+                (v shr 8).toInt() and 0xFF, v.toInt() and 0xFF
+            )
+        }
+        if (parts.size != 4) return null
+        val values = parts.map { partValue(it) ?: return null }
+        if (values.any { it !in 0..255 }) return null
+        return IntArray(4) { values[it].toInt() }
+    }
+
+    /** 两地址是否同站（同主机或互为子域，按末两段近似注册域） */
+    fun isSameSite(a: String, b: String): Boolean {
+        val ha = runCatching { URL(a.trim()).host }.getOrNull()?.lowercase(Locale.ROOT)
+        val hb = runCatching { URL(b.trim()).host }.getOrNull()?.lowercase(Locale.ROOT)
+        if (ha.isNullOrBlank() || hb.isNullOrBlank()) return false
+        if (ha == hb) return true
+        fun registrable(h: String) = h.split('.').takeLast(2).joinToString(".")
+        return registrable(ha) == registrable(hb)
+    }
+
+    /**
+     * Referer 跨域限制（strict-origin-when-cross-origin）：
+     * 同站原样保留；跨站只留 scheme://host[:port]/，不把路径与查询串（可能带 token）带给第三方。
+     */
+    fun sanitizeRefererForTarget(referer: String, targetUrl: String): String {
+        val ref = referer.trim()
+        if (isSameSite(ref, targetUrl)) return ref
+        val parsed = runCatching { URL(ref) }.getOrNull() ?: return ref
+        val port = if (parsed.port > 0) ":${parsed.port}" else ""
+        return "${parsed.protocol}://${parsed.host}$port/"
+    }
+}
 
 // 规范化正则预编译：normalizeName 在频道/EPG 匹配中高频调用，不再每次编译
 private val normalizeRegex = Regex("[\\s\\-_/()（）\\[\\]]")
@@ -64,9 +196,137 @@ fun normalizeName(name: String): String {
 
 object PlaylistParser {
 
-    private val attrRegex = Regex("""([\w-]+)="([^"]*)"""")
+    // 属性值兼容双引号、单引号与无引号三种写法（部分源用单引号）
+    private val attrRegex = Regex("""([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))""")
     // udp/rtp 组播播放器不支持，解析时直接跳过（计入 skippedOther），不浪费切线次数
-    private val allowedSchemes = setOf("http", "https", "rtsp", "rtmp")
+    private val allowedSchemes = setOf("http", "https", "rtsp", "rtsps", "rtmp", "rtmps")
+
+    /** pipe 头完整解析结果：纯地址 + 通用请求头表 */
+    data class PipeHeaders(val url: String, val headers: Map<String, String>)
+
+    // pipe 头里认的通用请求头（另加任意 X-* 自定义头）
+    private val knownPipeHeaders = mapOf(
+        "user-agent" to "User-Agent", "referer" to "Referer", "referrer" to "Referer",
+        "cookie" to "Cookie", "origin" to "Origin", "authorization" to "Authorization",
+        "accept" to "Accept", "accept-language" to "Accept-Language",
+        "accept-encoding" to "Accept-Encoding", "host" to "Host",
+        "connection" to "Connection", "cache-control" to "Cache-Control",
+        "pragma" to "Pragma", "range" to "Range", "if-modified-since" to "If-Modified-Since",
+        "if-none-match" to "If-None-Match", "dnt" to "DNT"
+    )
+
+    private fun canonicalHeaderName(raw: String): String? {
+        val key = raw.trim().lowercase(Locale.ROOT)
+        knownPipeHeaders[key]?.let { return it }
+        if (key.startsWith("x-") && key.all { it.isLetterOrDigit() || it == '-' }) {
+            return key.split('-').joinToString("-") { seg ->
+                seg.replaceFirstChar { it.uppercase(Locale.ROOT) }
+            }
+        }
+        return null
+    }
+
+    /**
+     * 解析 pipe 头全部请求头：url|User-Agent=..&Referer=..&Cookie=..&Origin=..&X-Foo=..
+     * pipe 后全是未知参数时不当请求头（避免截断合法地址），原样返回。
+     * Cookie 值可含 &（如 a=1&b=2）：后续不像已知头的片段拼回上一个 Cookie。
+     */
+    fun splitPipeHeadersFull(raw: String): PipeHeaders {
+        val pipe = raw.indexOf('|')
+        if (pipe <= 0) return PipeHeaders(raw, emptyMap())
+        val tail = raw.substring(pipe + 1)
+        if (!tail.contains('=')) return PipeHeaders(raw, emptyMap())
+        val headers = LinkedHashMap<String, String>()
+        for (part in tail.split('&')) {
+            val eq = part.indexOf('=')
+            val name = if (eq > 0) canonicalHeaderName(part.substring(0, eq)) else null
+            if (name == null) {
+                // Cookie 值里的 & 片段拼回；其他未知片段忽略
+                val cookie = headers["Cookie"]
+                if (cookie != null && part.isNotBlank()) headers["Cookie"] = "$cookie&$part"
+                continue
+            }
+            val value = runCatching {
+                java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+            }.getOrDefault(part.substring(eq + 1)).trim()
+            if (value.isNotBlank()) headers[name] = value
+        }
+        return if (headers.isEmpty()) PipeHeaders(raw, emptyMap())
+        else PipeHeaders(raw.substring(0, pipe), headers)
+    }
+
+    /**
+     * 剥离地址尾部的 $备注 后缀（国内源常见：http://.../live.m3u8$央视高清）。
+     * $ 后是中文/空格备注或不含 =、&、? 的短尾巴时剥离；
+     * 查询串里 legit 的 $（如 token=a$b&x=1）保留。
+     */
+    fun stripDollarRemark(url: String): String {
+        val dollar = url.indexOf('$')
+        if (dollar <= 0) return url
+        val tail = url.substring(dollar + 1)
+        if (tail.isBlank()) return url.substring(0, dollar)
+        val looksRemark = tail.any { it.code > 127 || it == ' ' } ||
+            (!tail.contains('=') && !tail.contains('&') && !tail.contains('?') &&
+                !tail.contains('/') && !tail.contains('{'))
+        return if (looksRemark) url.substring(0, dollar).trimEnd() else url
+    }
+
+    /**
+     * 地址规范化：协议相对 //host/path 补 https:，缺斜杠 http:host 补 //，
+     * 无 scheme 的域名式地址（www.x.com/live、a.b.com:8080/live）补 http://。
+     * 认不出的原样返回（后续 scheme 校验会跳过）。
+     */
+    fun normalizeStreamUrl(raw: String): String {
+        var url = stripDollarRemark(raw.trim().trim('"', '\''))
+        if (url.startsWith("//")) return "https:$url"
+        val schemeSep = url.indexOf("://")
+        if (schemeSep > 0) {
+            val scheme = url.substring(0, schemeSep).lowercase(Locale.ROOT)
+            return scheme + url.substring(schemeSep)
+        }
+        // http:host/path、https:/host/path 等缺斜杠写法
+        val colon = url.indexOf(':')
+        if (colon > 0) {
+            val scheme = url.substring(0, colon).lowercase(Locale.ROOT)
+            if (scheme in allowedSchemes || scheme == "javascript") {
+                return "$scheme://" + url.substring(colon + 1).trimStart('/')
+            }
+            // host:port/path 形式（冒号前是域名、后是端口数字）按无 scheme 处理
+            val afterColon = url.substring(colon + 1)
+            if (!afterColon.takeWhile { it.isDigit() }.let { it.isNotEmpty() } ||
+                !url.substring(0, colon).contains('.')
+            ) return url
+        }
+        // 无 scheme：首段像域名（含点、无空格）才补 http://
+        val firstSeg = url.substringBefore('/').substringBefore('?')
+        val hostPart = firstSeg.substringBefore(':')
+        return if (hostPart.contains('.') && hostPart.none { it.isWhitespace() } &&
+            hostPart.substringAfterLast('.').let { tld ->
+                tld.length >= 2 && tld.all { it.isLetter() }
+            }
+        ) "http://$url" else url
+    }
+
+    /** 一行里多条地址：以 # 分隔且后续段像地址时拆开（地址自身 fragment 不拆） */
+    fun splitMultiUrls(line: String): List<String> {
+        val parts = line.split('#')
+        if (parts.size == 1) return listOf(line.trim())
+        val urls = mutableListOf<String>()
+        var current = parts[0].trim()
+        for (part in parts.drop(1)) {
+            val seg = part.trim()
+            val looksUrl = seg.startsWith("//") ||
+                allowedSchemes.any { seg.startsWith("$it://", true) || seg.startsWith("$it:", true) }
+            if (looksUrl) {
+                if (current.isNotEmpty()) urls += current
+                current = seg
+            } else {
+                current = if (current.isEmpty()) seg else "$current#$seg"
+            }
+        }
+        if (current.isNotEmpty()) urls += current
+        return urls
+    }
 
     /**
      * 解析 m3u pipe 头：url|User-Agent=xxx&Referer=yyy（部分源把请求头拼在地址后）。
@@ -74,27 +334,8 @@ object PlaylistParser {
      * 值可含 = 号，按首个 = 切分；% 编码尝试解码，失败保留原值。
      */
     fun splitPipeHeaders(raw: String): Triple<String, String?, String?> {
-        val pipe = raw.indexOf('|')
-        if (pipe <= 0) return Triple(raw, null, null)
-        val tail = raw.substring(pipe + 1)
-        if (!tail.contains('=')) return Triple(raw, null, null)
-        var ua: String? = null
-        var referer: String? = null
-        var recognized = false
-        tail.split('&').forEach { part ->
-            val kv = part.split('=', limit = 2)
-            if (kv.size != 2) return@forEach
-            val value = runCatching {
-                java.net.URLDecoder.decode(kv[1], "UTF-8")
-            }.getOrDefault(kv[1]).takeIf { it.isNotBlank() }
-            when (kv[0].trim().lowercase(Locale.ROOT)) {
-                "user-agent" -> { ua = value; recognized = true }
-                "referer", "referrer" -> { referer = value; recognized = true }
-            }
-        }
-        // pipe 后全是未知参数时不当请求头，避免截断合法地址
-        return if (recognized) Triple(raw.substring(0, pipe), ua, referer)
-        else Triple(raw, null, null)
+        val full = splitPipeHeadersFull(raw)
+        return Triple(full.url, full.headers["User-Agent"], full.headers["Referer"])
     }
 
     fun parse(text: String, sourceName: String = ""): ParseResult {
@@ -111,6 +352,7 @@ object PlaylistParser {
         var skippedScript = 0
         var skippedOther = 0
         var epgUrl: String? = null
+        var epgUrls: List<String> = emptyList()
 
         var pendingName: String? = null
         var pendingGroup = "未分组"
@@ -118,6 +360,7 @@ object PlaylistParser {
         var pendingTvgId: String? = null
         var pendingUa: String? = null
         var pendingReferer: String? = null
+        var pendingHeaders: MutableMap<String, String> = mutableMapOf()
         // 回看属性：#EXTM3U 头可声明全局值，频道级优先、全局兜底
         var globalCatchupType: String? = null
         var globalCatchupSource: String? = null
@@ -132,7 +375,18 @@ object PlaylistParser {
             when {
                 line.startsWith("#EXTM3U") -> {
                     val attrs = parseAttrs(line)
-                    epgUrl = attrs["x-tvg-url"] ?: attrs["url-tvg"] ?: epgUrl
+                    // 自动 EPG 可声明多个地址（逗号/分号/空白分隔），逐个校验：
+                    // 只收公网 http(s)，私有地址拒绝自动采用（防订阅 SSRF 内网）
+                    val declared = listOfNotNull(
+                        attrs["x-tvg-url"], attrs["url-tvg"], attrs["tvg-url"]
+                    ).flatMap { it.split(',', ';', ' ', '\t') }
+                        .map { normalizeStreamUrl(it) }
+                        .filter { UrlSafety.isPublicHttpUrl(it) }
+                        .distinct()
+                    if (declared.isNotEmpty()) {
+                        epgUrls = declared
+                        epgUrl = declared.first()
+                    }
                     globalCatchupType = catchupTypeOf(attrs) ?: globalCatchupType
                     globalCatchupSource = attrs["catchup-source"]?.takeIf { it.isNotBlank() }
                         ?: globalCatchupSource
@@ -140,81 +394,115 @@ object PlaylistParser {
                 }
                 line.startsWith("#EXTINF") -> {
                     val attrs = parseAttrs(line)
-                    // 频道名在属性区之后：属性值可含逗号，取最后一个 '",' 后的逗号；
-                    // 无属性时取第一个逗号后（频道名本身可含逗号）
-                    val attrEnd = line.lastIndexOf("\",")
-                    val comma = if (attrEnd >= 0) attrEnd + 1 else line.indexOf(',')
+                    // 频道名在属性区之后：找引号（单/双）外的第一个逗号，
+                    // 属性值内的逗号不误切；无逗号时退回 tvg-name
+                    var comma = -1
+                    var quote: Char? = null
+                    for (i in line.indices) {
+                        val c = line[i]
+                        when {
+                            quote != null -> if (c == quote) quote = null
+                            c == '"' || c == '\'' -> quote = c
+                            c == ',' -> { comma = i; break }
+                        }
+                    }
                     pendingName = if (comma >= 0) line.substring(comma + 1).trim() else null
                     if (pendingName.isNullOrEmpty()) {
                         pendingName = attrs["tvg-name"] ?: "未知频道"
                     }
                     pendingGroup = attrs["group-title"]?.takeIf { it.isNotBlank() } ?: "未分组"
-                    pendingLogo = attrs["tvg-logo"]
+                    // 台标来自订阅（不可信）：私有地址台标直接丢弃，不让图片加载器打内网
+                    pendingLogo = attrs["tvg-logo"]?.trim()?.takeIf { it.isNotBlank() }
+                        ?.let { normalizeStreamUrl(it) }
+                        ?.takeIf { UrlSafety.isPublicHttpUrl(it) }
                     pendingTvgId = attrs["tvg-id"] ?: attrs["tvg-name"]
                     pendingUa = attrs["http-user-agent"]
                     pendingReferer = attrs["http-referrer"] ?: attrs["http-referer"]
+                    // http-* 属性通用收集：http-cookie / http-origin 等一并带上
+                    pendingHeaders = mutableMapOf()
+                    attrs.forEach { (key, value) ->
+                        if (key.startsWith("http-") && value.isNotBlank()) {
+                            canonicalHeaderName(key.removePrefix("http-"))
+                                ?.let { pendingHeaders[it] = value }
+                        }
+                    }
                     pendingCatchupType = catchupTypeOf(attrs)
                     pendingCatchupSource = attrs["catchup-source"]?.takeIf { it.isNotBlank() }
                     pendingCatchupDays = catchupDaysOf(attrs)
                 }
                 line.startsWith("#EXTVLCOPT:") -> {
+                    // http-user-agent= / http-referrer= / http-cookie= 等通用收集
                     val opt = line.removePrefix("#EXTVLCOPT:")
-                    when {
-                        opt.startsWith("http-user-agent=") ->
-                            pendingUa = opt.removePrefix("http-user-agent=").trim()
-                        opt.startsWith("http-referrer=") ->
-                            pendingReferer = opt.removePrefix("http-referrer=").trim()
-                        opt.startsWith("http-referer=") ->
-                            pendingReferer = opt.removePrefix("http-referer=").trim()
+                    val eq = opt.indexOf('=')
+                    if (eq > 0) {
+                        val key = opt.substring(0, eq).trim().lowercase(Locale.ROOT)
+                        val value = opt.substring(eq + 1).trim()
+                        if (key.startsWith("http-") && value.isNotBlank()) {
+                            canonicalHeaderName(key.removePrefix("http-"))?.let { name ->
+                                pendingHeaders[name] = value
+                                if (name == "User-Agent") pendingUa = value
+                                if (name == "Referer") pendingReferer = value
+                            }
+                        }
                     }
                 }
                 line.startsWith("#EXTHTTP:") -> {
-                    // 形如 #EXTHTTP:{"User-Agent":"...","Referer":"..."}
+                    // 形如 #EXTHTTP:{"User-Agent":"...","Referer":"...","Cookie":"..."}
                     runCatching {
                         val json = JSONObject(line.removePrefix("#EXTHTTP:"))
-                        if (pendingUa == null) pendingUa = json.optString("User-Agent").ifBlank { null }
-                        if (pendingReferer == null) pendingReferer =
-                            json.optString("Referer").ifBlank { null }
+                        json.keys().forEach { rawKey ->
+                            val value = json.optString(rawKey).trim()
+                            if (value.isBlank()) return@forEach
+                            canonicalHeaderName(rawKey)?.let { name ->
+                                if (name !in pendingHeaders) pendingHeaders[name] = value
+                                if (name == "User-Agent" && pendingUa == null) pendingUa = value
+                                if (name == "Referer" && pendingReferer == null) {
+                                    pendingReferer = value
+                                }
+                            }
+                        }
                     }
                 }
                 line.startsWith("#") -> Unit
                 else -> {
-                    // pipe 头先剥离：纯地址播放，UA/Referer 存频道级头（EXTINF 声明优先）
-                    val (url, pipeUa, pipeReferer) = splitPipeHeaders(line)
-                    val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
-                    when {
-                        scheme == "javascript" -> skippedScript++
-                        scheme !in allowedSchemes -> skippedOther++
-                        pendingName == null -> skippedOther++
-                        else -> {
-                            val ch = Channel(
-                                name = pendingName!!,
-                                group = pendingGroup,
-                                logo = pendingLogo,
-                                tvgId = pendingTvgId
-                            )
-                            ch.lines += StreamLine(
-                                url, pendingUa ?: pipeUa, pendingReferer ?: pipeReferer, sourceName,
-                                catchupDays = pendingCatchupDays ?: globalCatchupDays ?: 0,
-                                catchupSource = pendingCatchupSource ?: globalCatchupSource,
-                                catchupType = pendingCatchupType ?: globalCatchupType
-                            )
-                            raw += ch
+                    // 一行可含多条地址（# 分隔）；EXTINF 后连续多行地址同属一频道多线路，
+                    // 故消费后不清空 pending，下一个 #EXTINF 才覆盖
+                    for (segment in splitMultiUrls(line)) {
+                        // pipe 头先剥离：纯地址播放，通用头合并（EXTINF 声明优先）
+                        val pipe = splitPipeHeadersFull(segment)
+                        val url = normalizeStreamUrl(pipe.url)
+                        val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
+                        when {
+                            scheme == "javascript" -> skippedScript++
+                            scheme !in allowedSchemes -> skippedOther++
+                            pendingName == null -> skippedOther++
+                            else -> {
+                                val headers = LinkedHashMap(pipe.headers)
+                                pendingHeaders.forEach { (k, v) -> headers[k] = v }
+                                val ch = Channel(
+                                    name = pendingName!!,
+                                    group = pendingGroup,
+                                    logo = pendingLogo,
+                                    tvgId = pendingTvgId
+                                )
+                                ch.lines += StreamLine(
+                                    url,
+                                    pendingUa ?: pipe.headers["User-Agent"],
+                                    pendingReferer ?: pipe.headers["Referer"],
+                                    sourceName,
+                                    catchupDays = pendingCatchupDays ?: globalCatchupDays ?: 0,
+                                    catchupSource = pendingCatchupSource ?: globalCatchupSource,
+                                    catchupType = pendingCatchupType ?: globalCatchupType,
+                                    headers = headers
+                                )
+                                raw += ch
+                            }
                         }
                     }
-                    pendingName = null
-                    pendingUa = null
-                    pendingReferer = null
-                    pendingLogo = null
-                    pendingTvgId = null
-                    pendingGroup = "未分组"
-                    pendingCatchupType = null
-                    pendingCatchupSource = null
-                    pendingCatchupDays = null
                 }
             }
         }
-        return ParseResult(merge(raw), skippedScript, skippedOther, epgUrl)
+        return ParseResult(merge(raw), skippedScript, skippedOther, epgUrl, epgUrls)
     }
 
     /** catchup 类型值：catchup 属性（个别源写 catchup-type）；纯数字值视为天数而非类型 */
@@ -243,33 +531,45 @@ object PlaylistParser {
         var skippedOther = 0
         var group = "未分组"
         for (rawLine in text.lineSequence()) {
-            val line = rawLine.trim()
+            val line = rawLine.trim().trimStart('\uFEFF')
             if (line.isEmpty()) continue
-            if (line.contains(",#genre#")) {
-                group = line.substringBefore(",#genre#").trim().ifBlank { "未分组" }
+            // # 开头：分组声明（分组名,#genre# 或 #genre#分组名）或注释行，不当频道
+            if (line.contains("#genre#")) {
+                group = line.substringBefore(",#genre#").substringBefore("#genre#")
+                    .trim().trim(',').ifBlank {
+                        line.substringAfter("#genre#").trim().trim(',')
+                    }.ifBlank { "未分组" }
                 continue
             }
+            if (line.startsWith("#") || line.startsWith("//")) continue
             val idx = line.indexOf(',')
             if (idx <= 0) {
                 skippedOther++
                 continue
             }
             val name = line.substring(0, idx).trim()
-            // txt 格式里同一频道可能用 # 分隔多条线路
-            val urls = line.substring(idx + 1).split('#').map { it.trim() }.filter { it.isNotEmpty() }
+            // txt 同频道多线路以 # 分隔；地址自身 fragment（#后不像地址）不拆，
+            // $备注后缀在 normalizeStreamUrl 里剥离
+            val urls = splitMultiUrls(line.substring(idx + 1))
+                .map { it.trim() }.filter { it.isNotEmpty() }
             if (name.isEmpty() || urls.isEmpty()) {
                 skippedOther++
                 continue
             }
             val ch = Channel(name = name, group = group)
             for (rawUrl in urls) {
-                val (url, pipeUa, pipeReferer) = splitPipeHeaders(rawUrl)
+                val pipe = splitPipeHeadersFull(rawUrl)
+                val url = normalizeStreamUrl(pipe.url)
                 val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
                 when {
                     scheme == "javascript" -> skippedScript++
                     scheme !in allowedSchemes -> skippedOther++
                     else -> ch.lines += StreamLine(
-                        url, pipeUa, pipeReferer, sourceName = sourceName
+                        url,
+                        pipe.headers["User-Agent"],
+                        pipe.headers["Referer"],
+                        sourceName = sourceName,
+                        headers = pipe.headers
                     )
                 }
             }
@@ -279,18 +579,58 @@ object PlaylistParser {
     }
 
     private fun parseAttrs(line: String): Map<String, String> =
-        attrRegex.findAll(line).associate { it.groupValues[1].lowercase(Locale.ROOT) to it.groupValues[2] }
+        attrRegex.findAll(line).associate { m ->
+            // 双引号/单引号/无引号三组捕获取非空者
+            m.groupValues[1].lowercase(Locale.ROOT) to
+                m.groupValues.drop(2).firstOrNull { it.isNotEmpty() }.orEmpty()
+        }
 
-    /** 同名频道合并线路；保留先出现的分组/台标 */
+    /**
+     * 同名频道合并线路：分组/台标/tvg-id 取先出现的非空值（后到频道补齐缺失项，
+     * 不再因首个频道缺 tvg-id/台标就丢掉后续的）；同 URL 线路合并请求头与回看信息，
+     * 不简单丢弃带头的那条。
+     */
     fun merge(channels: List<Channel>): List<Channel> {
         val map = LinkedHashMap<String, Channel>()
         for (ch in channels) {
             val existing = map[ch.key]
             if (existing == null) {
                 map[ch.key] = ch
-            } else {
-                val known = existing.lines.map { it.url }.toSet()
-                existing.lines += ch.lines.filter { it.url !in known }
+                continue
+            }
+            var mergedChannel = existing
+            if (mergedChannel.group.isBlank() || mergedChannel.group == "未分组") {
+                if (ch.group.isNotBlank() && ch.group != "未分组") {
+                    mergedChannel = mergedChannel.copy(group = ch.group)
+                }
+            }
+            if (mergedChannel.logo.isNullOrBlank() && !ch.logo.isNullOrBlank()) {
+                mergedChannel = mergedChannel.copy(logo = ch.logo)
+            }
+            if (mergedChannel.tvgId.isNullOrBlank() && !ch.tvgId.isNullOrBlank()) {
+                mergedChannel = mergedChannel.copy(tvgId = ch.tvgId)
+            }
+            if (mergedChannel !== existing) {
+                // copy 后 lines 是新列表引用需带上原线路（copy 默认共享同一 MutableList，
+                // 这里显式复制避免与原频道共享被外部改动）
+                mergedChannel = mergedChannel.copy(lines = existing.lines.toMutableList())
+                map[ch.key] = mergedChannel
+            }
+            for (line in ch.lines) {
+                val dupIndex = mergedChannel.lines.indexOfFirst { it.url == line.url }
+                if (dupIndex < 0) {
+                    mergedChannel.lines += line
+                } else {
+                    val old = mergedChannel.lines[dupIndex]
+                    mergedChannel.lines[dupIndex] = old.copy(
+                        userAgent = old.userAgent ?: line.userAgent,
+                        referer = old.referer ?: line.referer,
+                        catchupDays = if (old.catchupDays > 0) old.catchupDays else line.catchupDays,
+                        catchupSource = old.catchupSource ?: line.catchupSource,
+                        catchupType = old.catchupType ?: line.catchupType,
+                        headers = line.headers + old.headers
+                    )
+                }
             }
         }
         return map.values.toList()
@@ -301,14 +641,27 @@ object PlaylistParser {
 data class Programme(val title: String, val startMs: Long, val stopMs: Long)
 
 class EpgData(
-    private val byChannelId: Map<String, List<Programme>>,
+    byChannelId: Map<String, List<Programme>>,
     private val idToNames: Map<String, List<String>>
 ) {
+    // 构造时统一按开始时间排序并去重，保证 nowNext 二分查找的前提成立
+    private val sortedByChannelId: Map<String, List<Programme>> =
+        byChannelId.mapValues { (_, list) ->
+            list.filter { it.stopMs > it.startMs }
+                .distinctBy { Triple(it.title, it.startMs, it.stopMs) }
+                .sortedBy { it.startMs }
+        }.filterValues { it.isNotEmpty() }
+
+    /** 节目总数（缓存校验/毒化防护用：为 0 说明拉到的不是有效 EPG） */
+    val programmeCount: Int get() = sortedByChannelId.values.sumOf { it.size }
+
+    /** 有节目单的频道数 */
+    val channelCount: Int get() = sortedByChannelId.size
     // 预建 normalizedName -> 节目单索引：findList 不再每次全遍历+逐个 normalize（大 EPG 卡顿）
     private val byNormalizedName: Map<String, List<Programme>> = run {
         val map = LinkedHashMap<String, List<Programme>>()
         for ((id, names) in idToNames) {
-            val list = byChannelId[id] ?: continue
+            val list = sortedByChannelId[id] ?: continue
             // 先到者优先，与旧全遍历顺序一致（不用 putIfAbsent，minSdk 23 无此 API）
             val idKey = normalizeName(id)
             if (idKey !in map) map[idKey] = list
@@ -322,11 +675,30 @@ class EpgData(
 
     fun nowNext(channel: Channel, nowMs: Long = System.currentTimeMillis()): Pair<Programme?, Programme?> {
         val list = findList(channel) ?: return null to null
+        if (list.isEmpty()) return null to null
+        // 二分找最后一个 startMs <= nowMs 的节目（列表构造时已排序）
+        var lo = 0
+        var hi = list.lastIndex
+        var idx = -1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (list[mid].startMs <= nowMs) {
+                idx = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        val next = list.getOrNull(idx + 1)
+        // 当前节目通常就是 idx 处；若已结束，向前回看少量重叠节目（长节目跨多档）
         var current: Programme? = null
-        var next: Programme? = null
-        for (p in list) {
-            if (nowMs in p.startMs until p.stopMs) current = p
-            if (p.startMs > nowMs && (next == null || p.startMs < next.startMs)) next = p
+        var i = idx
+        while (i >= 0 && idx - i < 16 && list[i].startMs > nowMs - 24L * 3600_000L) {
+            if (nowMs in list[i].startMs until list[i].stopMs) {
+                current = list[i]
+                break
+            }
+            i--
         }
         return current to next
     }
@@ -354,7 +726,7 @@ class EpgData(
     /** 该日（dayOffset 相对今天）是否有任一频道的节目数据 */
     fun hasDataOn(dayOffset: Int, nowMs: Long = System.currentTimeMillis()): Boolean {
         val (dayStart, dayEnd) = dayRange(dayOffset, nowMs)
-        return byChannelId.values.any { list ->
+        return sortedByChannelId.values.any { list ->
             list.any { it.stopMs > dayStart && it.startMs < dayEnd }
         }
     }
@@ -384,33 +756,68 @@ class EpgData(
 
     private fun findList(channel: Channel): List<Programme>? {
         channel.tvgId?.let { id ->
-            byChannelId[id]?.let { return it }
+            sortedByChannelId[id]?.let { return it }
             // tvg-id 本身已入 normalized 索引：大小写/符号差异也能直查
             byNormalizedName[normalizeName(id)]?.let { return it }
         }
-        byChannelId[channel.name]?.let { return it }
+        sortedByChannelId[channel.name]?.let { return it }
         return byNormalizedName[normalizeName(channel.name)]
     }
 }
 
 object EpgParser {
+    // 时间窗：只保留 now 前后 8 天内节目（覆盖节目单 -1..7 天与搜索 ±7 天），
+    // 超窗节目直接丢弃，防超大 EPG 撑爆内存；单频道与总量再设硬上限
+    private const val WINDOW_MS = 8L * 24 * 3600_000L
+    private const val MAX_PER_CHANNEL = 5_000
+    private const val MAX_TOTAL = 300_000
+
     private val formats = listOf(
-        "yyyyMMddHHmmss Z", "yyyyMMddHHmmss", "yyyyMMddHHmm Z", "yyyyMMddHHmm"
+        "yyyyMMddHHmmss Z", "yyyyMMddHHmmss", "yyyyMMddHHmm Z", "yyyyMMddHHmm",
+        "yyyy-MM-dd HH:mm:ss Z", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm",
+        "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm",
+        "yyyyMMdd HH:mm:ss", "yyyyMMdd HH:mm"
     )
 
-    private fun parseTime(value: String?): Long? {
+    /**
+     * EPG 时间格式扩展：XMLTV 标准外兼容 ISO8601（2026-12-18T20:00:00+08:00 / Z）、
+     * 带冒号时区（+08:00）、小数秒、日期分隔符写法与纯 epoch 秒/毫秒。
+     */
+    fun parseTime(value: String?): Long? {
         if (value.isNullOrBlank()) return null
+        var v = value.trim()
+        // 纯数字 epoch：13 位毫秒、10 位秒
+        if (v.all { it.isDigit() } && (v.length == 13 || v.length == 10)) {
+            val n = v.toLongOrNull() ?: return null
+            return if (v.length == 13) n else n * 1000L
+        }
+        // ISO8601 归一化：T 换空格、Z 换 +0000、+08:00 去冒号、小数秒去掉
+        v = Regex("""(\d)[Tt](\d)""").replace(v) { "${it.groupValues[1]} ${it.groupValues[2]}" }
+        if (v.endsWith("Z", true)) v = v.dropLast(1).trim() + " +0000"
+        v = Regex("""([+-]\d{2}):(\d{2})$""").replace(v) { " ${it.groupValues[1]}${it.groupValues[2]}" }
+        v = Regex("""(\d{2}:\d{2}:\d{2})\.\d+""").replace(v) { it.groupValues[1] }
+        v = Regex("""(\d{14})\.\d+""").replace(v) { it.groupValues[1] }
+        // 时区与时间粘连（20261218200000+0800）补空格供 Z 模式解析
+        v = Regex("""^(\d{12,14})([+-]\d{4})$""").replace(v) {
+            "${it.groupValues[1]} ${it.groupValues[2]}"
+        }
+        v = v.replace(Regex("""\s+"""), " ").trim()
         for (f in formats) {
             runCatching {
                 val sdf = SimpleDateFormat(f, Locale.ROOT)
                 sdf.isLenient = false
-                return sdf.parse(value.trim())?.time
+                // 要求整串消费，避免前缀匹配出错误时间
+                val pos = java.text.ParsePosition(0)
+                val parsed = sdf.parse(v, pos)
+                if (parsed != null && pos.index == v.length) return parsed.time
             }
         }
         return null
     }
 
-    fun parse(input: InputStream): EpgData {
+    fun parse(input: InputStream): EpgData = parse(input, System.currentTimeMillis())
+
+    fun parse(input: InputStream, nowMs: Long): EpgData {
         val byId = mutableMapOf<String, MutableList<Programme>>()
         val idToNames = mutableMapOf<String, MutableList<String>>()
         val parser = Xml.newPullParser()
@@ -427,6 +834,7 @@ object EpgParser {
         var progTitle: String? = null
         var inTitle = false
         var inDisplayName = false
+        var totalProgrammes = 0
         while (event != XmlPullParser.END_DOCUMENT) {
           // 单条节目/频道异常只跳过该条，不让整份 EPG 解析失败
           try {
@@ -462,8 +870,16 @@ object EpgParser {
                         val start = progStart
                         if (ch != null && start != null && !progTitle.isNullOrBlank()) {
                             val stop = progStop ?: (start + 2 * 3600_000L)
-                            byId.getOrPut(ch) { mutableListOf() } +=
-                                Programme(progTitle!!, start, stop)
+                            // 时间窗 + 数量上限：超窗/超量节目不入内存
+                            val inWindow = stop > nowMs - WINDOW_MS &&
+                                start < nowMs + WINDOW_MS && stop > start
+                            val list = byId.getOrPut(ch) { mutableListOf() }
+                            if (inWindow && list.size < MAX_PER_CHANNEL &&
+                                totalProgrammes < MAX_TOTAL
+                            ) {
+                                list += Programme(progTitle!!.take(200), start, stop)
+                                totalProgrammes++
+                            }
                         }
                         progChannel = null; progStart = null; progStop = null; progTitle = null
                     }
@@ -510,40 +926,80 @@ class Store(context: Context) {
     var droppedLegacySources = 0
         private set
 
+    /** 本次读取时逐条跳过的损坏订阅条目数量 */
+    var skippedBadSources = 0
+        private set
+
     companion object {
         // 公开版不内置任何订阅源与 EPG 地址：首次打开为空，
         // 由用户在设置「订阅源」里自行添加自己的 M3U/TXT 地址。
         const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 11; TV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
         const val LOCAL_PREFIX = "local:"
+        // 记忆限量：防长期使用/异常订阅把 prefs 撑大，超限淘汰最旧条目
+        const val MAX_PREFERRED_LINES = 500
+        const val MAX_TRACK_PREFS = 500
+        const val MAX_RECENT = 50
+        const val MAX_FAVORITE_ORDER = 1_000
+        const val MAX_STRING_SET = 2_000
+        const val MAX_REMINDERS = 200
+    }
+
+    /** JSON 对象限量：保留最后写入的 cap 条（JSONObject 按插入序），keepKey 必留 */
+    private fun trimJsonObject(obj: JSONObject, cap: Int, keepKey: String? = null): JSONObject {
+        val keys = obj.keys().asSequence().toList()
+        if (keys.size <= cap) return obj
+        val keep = keys.takeLast(cap).toMutableSet()
+        if (keepKey != null && keepKey in keys && keepKey !in keep) {
+            keep.remove(keep.first())
+            keep += keepKey
+        }
+        val out = JSONObject()
+        keys.filter { it in keep }.forEach { out.put(it, obj.opt(it)) }
+        return out
     }
 
     fun loadSources(): MutableList<SourceConfig> {
+        droppedLegacySources = 0
+        skippedBadSources = 0
         val raw = prefs.getString("sources", null)
         // 新装默认无订阅源；已保存过的订阅（含旧版本地数据）原样保留
         if (raw == null) return mutableListOf()
         val list = mutableListOf<SourceConfig>()
-        runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return list
+        for (i in 0 until arr.length()) {
+            // 逐条容错：一条损坏只跳过该条，不让全部订阅消失
+            runCatching {
+                val o = arr.optJSONObject(i)
+                if (o == null) {
+                    skippedBadSources++
+                    return@runCatching
+                }
                 // 非 m3u 类型为旧版账号登录订阅，已不支持：跳过不加载
                 val legacyType = o.optString("type")
-                if (legacyType.isBlank() || legacyType == "m3u") {
-                    list += SourceConfig(
-                        o.optString("name", "订阅源"),
-                        o.optString("url"),
-                        o.optBoolean("enabled", true)
-                    )
-                } else {
+                if (legacyType.isNotBlank() && legacyType != "m3u") {
                     droppedLegacySources++
+                    return@runCatching
                 }
-            }
+                val url = o.optString("url").trim()
+                if (url.isBlank()) {
+                    skippedBadSources++
+                    return@runCatching
+                }
+                list += SourceConfig(
+                    o.optString("name", "订阅源").ifBlank { "订阅源" },
+                    url,
+                    o.optBoolean("enabled", true)
+                )
+            }.onFailure { skippedBadSources++ }
         }
         return list
     }
 
-    fun saveSources(sources: List<SourceConfig>) {
+    fun saveSources(sources: List<SourceConfig>, deleteRemovedCaches: Boolean = true) {
+        // 删源删缓存：保存前先记旧地址，保存后清掉已移除源的订阅缓存（本地文件由调用方删）；
+        // 备份恢复等需要原子性的场景可先关掉，全部成功后再统一清理
+        val oldUrls = loadSources().map { it.url }.toSet()
         val arr = JSONArray()
         sources.forEach {
             arr.put(
@@ -551,6 +1007,10 @@ class Store(context: Context) {
             )
         }
         prefs.edit().putString("sources", arr.toString()).apply()
+        if (deleteRemovedCaches) {
+            val newUrls = sources.map { it.url }.toSet()
+            (oldUrls - newUrls).forEach { deleteCache(it) }
+        }
     }
 
     /** 用户手动填写的 EPG 地址（优先于自动采用；清空则回到自动） */
@@ -566,7 +1026,10 @@ class Store(context: Context) {
     /** 最近一次从订阅自动采用的 EPG 地址及其来源订阅名（设置里可见） */
     var epgAutoUrl: String
         get() = prefs.getString("epg_auto_url", "") ?: ""
-        set(v) = prefs.edit().putString("epg_auto_url", v).apply()
+        // 自动采用的 EPG 来自订阅（不可信）：私有地址拒绝落盘，清空放行
+        set(v) = prefs.edit()
+            .putString("epg_auto_url", v.trim().takeIf { it.isEmpty() || UrlSafety.isPublicHttpUrl(it) } ?: "")
+            .apply()
 
     var epgAutoSource: String
         get() = prefs.getString("epg_auto_source", "") ?: ""
@@ -648,7 +1111,12 @@ class Store(context: Context) {
 
     fun saveReminders(records: List<ReminderRecord>) {
         val arr = JSONArray()
-        records.forEach { r ->
+        // 限量淘汰：已过期的（结束超过 1 天）先清，再按开始时间保留最近 MAX_REMINDERS 条
+        val cutoff = System.currentTimeMillis() - 24L * 3600_000L
+        records.filter { it.startMs > cutoff }
+            .sortedBy { it.startMs }
+            .take(MAX_REMINDERS)
+            .forEach { r ->
             arr.put(
                 JSONObject()
                     .put("channelKey", r.channelKey)
@@ -674,8 +1142,11 @@ class Store(context: Context) {
         val obj = runCatching {
             JSONObject(prefs.getString("preferred_lines", null) ?: "{}")
         }.getOrDefault(JSONObject())
+        obj.remove(channelKey) // 重新插入到末尾，标记为最近使用
         obj.put(channelKey, url)
-        prefs.edit().putString("preferred_lines", obj.toString()).apply()
+        prefs.edit().putString(
+            "preferred_lines", trimJsonObject(obj, MAX_PREFERRED_LINES, channelKey).toString()
+        ).apply()
     }
 
     fun loadPreferredLines(): Map<String, String> {
@@ -688,7 +1159,8 @@ class Store(context: Context) {
     }
 
     fun savePreferredLines(map: Map<String, String>) {
-        prefs.edit().putString("preferred_lines", JSONObject(map).toString()).apply()
+        val trimmed = trimJsonObject(JSONObject(map), MAX_PREFERRED_LINES)
+        prefs.edit().putString("preferred_lines", trimmed.toString()).apply()
     }
 
     /** 每频道记住的音轨/字幕选择：频道 key -> "音轨标识\t字幕标识"（标识为语言+标签） */
@@ -705,8 +1177,11 @@ class Store(context: Context) {
         val obj = runCatching {
             JSONObject(prefs.getString("track_prefs", null) ?: "{}")
         }.getOrDefault(JSONObject())
+        obj.remove(channelKey)
         obj.put(channelKey, "${audioId.orEmpty()}\t${subtitleId.orEmpty()}")
-        prefs.edit().putString("track_prefs", obj.toString()).apply()
+        prefs.edit().putString(
+            "track_prefs", trimJsonObject(obj, MAX_TRACK_PREFS, channelKey).toString()
+        ).apply()
     }
 
     fun loadTrackPrefs(): Map<String, String> {
@@ -718,7 +1193,8 @@ class Store(context: Context) {
     }
 
     fun saveTrackPrefs(map: Map<String, String>) {
-        prefs.edit().putString("track_prefs", JSONObject(map).toString()).apply()
+        val trimmed = trimJsonObject(JSONObject(map), MAX_TRACK_PREFS)
+        prefs.edit().putString("track_prefs", trimmed.toString()).apply()
     }
 
     // ---- 本地文件导入的订阅：内容存 filesDir/imports，url 形如 local:<文件名> ----
@@ -737,7 +1213,22 @@ class Store(context: Context) {
         val file = File(importsDir, url.removePrefix(LOCAL_PREFIX))
         // 防目录穿越：只允许 imports 目录内的普通文件
         if (file.canonicalFile.parentFile != importsDir.canonicalFile) return null
-        return file.takeIf { it.exists() && it.length() > 0 }?.readText(Charsets.UTF_8)
+        // 本地文件同样可能是 GBK 编码：走统一解码（BOM→UTF-8 严格→GBK 回退）
+        return file.takeIf { it.exists() && it.length() > 0 }
+            ?.let { runCatching { Fetcher.decodeTextBytes(it.readBytes(), null) }.getOrNull() }
+    }
+
+    /** 清理 imports 里不被任何订阅引用的孤儿本地文件，返回删除数（备份恢复后用） */
+    fun pruneOrphanLocalSources(keepUrls: Collection<String>): Int {
+        val keep = keepUrls.filter { isLocalSource(it) }
+            .map { it.removePrefix(LOCAL_PREFIX) }.toSet()
+        var deleted = 0
+        importsDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name !in keep && runCatching { file.delete() }.getOrDefault(false)) {
+                deleted++
+            }
+        }
+        return deleted
     }
 
     fun deleteLocalSourceFile(url: String) {
@@ -767,7 +1258,8 @@ class Store(context: Context) {
     }
 
     fun saveFavoriteOrder(order: List<String>) {
-        prefs.edit().putString("favorite_order", JSONArray(order).toString()).apply()
+        val trimmed = order.distinct().take(MAX_FAVORITE_ORDER)
+        prefs.edit().putString("favorite_order", JSONArray(trimmed).toString()).apply()
     }
 
     /** 频道排序模式：0 默认（订阅顺序）/ 1 名称 / 2 收藏优先 */
@@ -778,30 +1270,34 @@ class Store(context: Context) {
     // ---- 家长锁：PIN 只存加盐哈希（pin_salt/pin_hash），不存明文；hash 为空 = 未设置 ----
     var pinSalt: String
         get() = prefs.getString("pin_salt", "") ?: ""
-        set(v) = prefs.edit().putString("pin_salt", v).apply()
+        set(v) { prefs.edit().putString("pin_salt", v).commit() }
 
     var pinHash: String
         get() = prefs.getString("pin_hash", "") ?: ""
-        set(v) = prefs.edit().putString("pin_hash", v).apply()
+        set(v) { prefs.edit().putString("pin_hash", v).commit() }
 
-    /** salt+hash 同一次 apply 原子写入，避免进程被杀时只落一半导致 PIN 永远验不过 */
+    /**
+     * salt+hash 同一次 commit 同步落盘：apply 是异步的，进程被杀可能丢，
+     * 导致 PIN 设了却验不过或清了又回来。
+     */
     fun savePin(salt: String, hash: String) {
-        prefs.edit().putString("pin_salt", salt).putString("pin_hash", hash).apply()
+        prefs.edit().putString("pin_salt", salt).putString("pin_hash", hash).commit()
     }
 
-    /** 清除 PIN 同样原子写入 */
+    /** 清除 PIN 同样 commit 同步落盘 */
     fun clearPin() {
-        prefs.edit().putString("pin_salt", "").putString("pin_hash", "").apply()
+        prefs.edit().putString("pin_salt", "").putString("pin_hash", "").commit()
     }
 
     /** PIN 连续输错次数与锁定截止时间（错 5 次锁 60 秒，防暴力尝试） */
     var pinFailCount: Int
         get() = prefs.getInt("pin_fail_count", 0)
-        set(v) = prefs.edit().putInt("pin_fail_count", v).apply()
+        // 失败计数/锁定时间 commit 落盘，防杀进程清零绕过锁定
+        set(v) { prefs.edit().putInt("pin_fail_count", v).commit() }
 
     var pinLockUntilMs: Long
         get() = prefs.getLong("pin_lock_until_ms", 0L)
-        set(v) = prefs.edit().putLong("pin_lock_until_ms", v).apply()
+        set(v) { prefs.edit().putLong("pin_lock_until_ms", v).commit() }
 
     /** 进入设置页是否需要 PIN（默认关；仅在已设置 PIN 时生效） */
     var lockSettings: Boolean
@@ -827,7 +1323,11 @@ class Store(context: Context) {
         (prefs.getStringSet(key, emptySet()) ?: emptySet()).toMutableSet()
 
     fun saveStringSet(key: String, value: Set<String>) {
-        prefs.edit().putStringSet(key, value).apply()
+        // 集合限量：超限保留靠后的条目（收藏/隐藏/锁定集合防无限膨胀）
+        val trimmed = if (value.size > MAX_STRING_SET) {
+            value.toList().takeLast(MAX_STRING_SET).toSet()
+        } else value
+        prefs.edit().putStringSet(key, trimmed).apply()
     }
 
     fun loadRecent(): MutableList<String> {
@@ -841,19 +1341,47 @@ class Store(context: Context) {
     }
 
     fun saveRecent(recent: List<String>) {
-        prefs.edit().putString("recent", JSONArray(recent).toString()).apply()
+        val trimmed = recent.distinct().take(MAX_RECENT)
+        prefs.edit().putString("recent", JSONArray(trimmed).toString()).apply()
     }
 
+    /**
+     * 缓存文件名用地址的 SHA-256（旧版 32 位 hashCode 易碰撞，两源可能串缓存）。
+     * readCache 兼容读旧命名文件，writeCache 写新命名并删旧文件，逐步迁移。
+     */
     fun cacheFile(url: String): File =
+        File(cacheDir, sha256Hex(url) + ".cache")
+
+    private fun legacyCacheFile(url: String): File =
         File(cacheDir, url.hashCode().toUInt().toString(16) + ".cache")
+
+    private fun sha256Hex(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xFF) }
 
     fun readCache(url: String): String? =
         cacheFile(url).takeIf { it.exists() && it.length() > 0 }?.readText(Charsets.UTF_8)
+            ?: legacyCacheFile(url).takeIf { it.exists() && it.length() > 0 }
+                ?.readText(Charsets.UTF_8)
 
-    fun writeCache(url: String, text: String) {
-        // 原子写：先写临时文件再 rename，进程被杀/断电不留半截缓存
-        runCatching {
+    /**
+     * 写缓存前先解析校验防毒化：订阅文本解析出频道数 >0、EPG 解析出节目数 >0 才落盘。
+     * 服务器返回验证码页/错误页（HTTP 200 但内容不是订阅）时不覆盖好缓存。
+     * 返回是否已写入。
+     */
+    fun writeCache(url: String, text: String): Boolean {
+        if (text.isBlank()) return false
+        val valid = runCatching {
+            if (url.startsWith("epg:")) {
+                Fetcher.parseEpgText(text).programmeCount > 0
+            } else {
+                PlaylistParser.parse(text).channels.isNotEmpty()
+            }
+        }.getOrDefault(false)
+        if (!valid) return false
+        return runCatching {
             val target = cacheFile(url)
+            // 原子写：先写临时文件再 rename，进程被杀/断电不留半截缓存
             val tmp = File(cacheDir, target.name + ".tmp")
             tmp.writeText(text, Charsets.UTF_8)
             if (!tmp.renameTo(target)) {
@@ -861,7 +1389,33 @@ class Store(context: Context) {
                 target.writeText(text, Charsets.UTF_8)
                 tmp.delete()
             }
+            legacyCacheFile(url).delete()
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 删除某地址的缓存（新旧命名都删）；删源时调用 */
+    fun deleteCache(url: String) {
+        runCatching { cacheFile(url).delete() }
+        runCatching { legacyCacheFile(url).delete() }
+        runCatching { File(cacheDir, cacheFile(url).name + ".tmp").delete() }
+    }
+
+    /** 删源连带删缓存的显式入口（saveSources 已自动处理，这里供删除流程直接调用） */
+    fun deleteSourceCache(url: String) = deleteCache(url)
+
+    /** 清理不被现存订阅/EPG 引用的孤儿缓存文件，返回删除数 */
+    fun pruneOrphanCaches(keepUrls: Collection<String>): Int {
+        val keepNames = keepUrls.flatMap {
+            listOf(cacheFile(it).name, legacyCacheFile(it).name)
+        }.toSet()
+        var deleted = 0
+        cacheDir.listFiles()?.forEach { file ->
+            if (file.isFile && file.name !in keepNames &&
+                runCatching { file.delete() }.getOrDefault(false)
+            ) deleted++
         }
+        return deleted
     }
 }
 
@@ -878,9 +1432,13 @@ object MirrorUrls {
     fun candidates(url: String): List<String> {
         val trimmed = url.trim()
         val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return listOf(trimmed)
-        // 地址带 query（可能含 token/签名）时不走 jsDelivr 镜像，
-        // 避免把凭证泄露给第三方 CDN，只直连原地址
-        if (!parsed.query.isNullOrBlank()) return listOf(trimmed)
+        // 地址 query 含 token/签名等敏感参数时不走 jsDelivr 镜像，
+        // 避免把凭证泄露给第三方 CDN，只直连原地址；普通参数保留并带到镜像
+        val sensitiveQuery = parsed.query?.lowercase(Locale.ROOT)?.let { q ->
+            listOf("token", "sign", "auth", "key=", "password", "secret", "session")
+                .any { it in q }
+        } == true
+        if (sensitiveQuery) return listOf(trimmed)
         val host = parsed.host.lowercase(Locale.ROOT)
         val segments = parsed.path.split('/').filter { it.isNotEmpty() }
         val query = parsed.query?.let { "?$it" } ?: ""
@@ -931,12 +1489,19 @@ object Fetcher {
     private const val READ_TIMEOUT_MS = 15_000
     // 整体总时限：镜像逐个试+重定向+慢读也不能无限拖（单次超时只是分段上限）
     private const val TOTAL_DEADLINE_MS = 30_000L
+    // 每候选子预算下限：第一个候选（常为被墙的原地址）不能吃掉全部总时限，
+    // 必须给后续镜像留时间
+    private const val MIN_CANDIDATE_BUDGET_MS = 6_000L
+    private const val MAX_BYTES = 30 * 1024 * 1024
 
     fun fetchText(
         url: String,
         userAgent: String,
         headers: Map<String, String> = emptyMap()
-    ): String = fetchWithFallback(url, userAgent, headers)
+    ): String {
+        val result = fetchBytesWithFallback(url, userAgent, headers)
+        return decodeTextBytes(result.bytes, result.contentType)
+    }
 
     /** 带自定义请求头的拉取（如更新检查的 Accept: application/vnd.github+json） */
     fun fetchTextWithHeaders(
@@ -946,28 +1511,103 @@ object Fetcher {
     ): String = fetchText(url, userAgent, headers)
 
     /** 拉取 EPG 原文（解压后文本），供解析与本地缓存共用；同样走镜像兜底 */
-    fun fetchEpgText(url: String, userAgent: String): String =
-        fetchWithFallback(url, userAgent, emptyMap())
+    fun fetchEpgText(url: String, userAgent: String): String {
+        val result = fetchBytesWithFallback(url, userAgent, emptyMap())
+        return decodeTextBytes(result.bytes, result.contentType)
+    }
 
-    private fun fetchWithFallback(
+    /**
+     * 拉取 EPG 原始字节（已解压、未转码）：直接喂 XML 解析器，
+     * 由解析器按 XML 声明的 encoding 解码，GBK 声明的 EPG 不会乱码。
+     * allowPrivate=false 时拒绝私有地址（自动采用的 EPG 用）；手动地址默认放行。
+     */
+    fun fetchEpgBytes(
+        url: String,
+        userAgent: String,
+        allowPrivate: Boolean = true
+    ): ByteArray {
+        if (!allowPrivate && !UrlSafety.isPublicHttpUrl(url)) {
+            throw IllegalStateException("EPG 地址指向私有网络，已拒绝自动拉取")
+        }
+        return fetchBytesWithFallback(url, userAgent, emptyMap()).bytes
+    }
+
+    /** 拉取并直接解析 EPG（原始字节喂解析器） */
+    fun fetchEpgData(url: String, userAgent: String, allowPrivate: Boolean = true): EpgData =
+        EpgParser.parse(ByteArrayInputStream(fetchEpgBytes(url, userAgent, allowPrivate)))
+
+    /**
+     * 自动 EPG 多地址轮试：按声明顺序逐个拉取，首个解析出节目（>0）的胜出，
+     * 私有地址直接跳过。返回 (胜出地址, EPG 数据)；全部失败抛最后一个错误。
+     */
+    fun fetchEpgFromCandidates(
+        urls: List<String>,
+        userAgent: String
+    ): Pair<String, EpgData> {
+        var lastError: Exception? = null
+        for (url in urls) {
+            if (!UrlSafety.isPublicHttpUrl(url)) continue
+            try {
+                val data = fetchEpgData(url, userAgent, allowPrivate = false)
+                if (data.programmeCount > 0) return url to data
+                lastError = IllegalStateException("EPG 无节目数据：$url")
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw IllegalStateException(
+            "自动 EPG 全部地址失败：${lastError?.let { FetchErrors.describe(it) } ?: "无可用地址"}",
+            lastError
+        )
+    }
+
+    /** 解析已缓存的 EPG 文本：文本已是解码后的 Unicode，声明里的旧 encoding 改为 UTF-8 防误读 */
+    fun parseEpgText(text: String): EpgData {
+        val normalized = Regex(
+            """(<\?xml[^>]*encoding\s*=\s*["'])[^"']*(["'])""", RegexOption.IGNORE_CASE
+        ).replace(text) { "${it.groupValues[1]}UTF-8${it.groupValues[2]}" }
+        return EpgParser.parse(normalized.byteInputStream(Charsets.UTF_8))
+    }
+
+    /** 解析 EPG 原始字节（解析器按 XML 声明解码） */
+    fun parseEpgBytes(bytes: ByteArray): EpgData =
+        EpgParser.parse(ByteArrayInputStream(bytes))
+
+    private data class FetchResult(val bytes: ByteArray, val contentType: String?)
+
+    private fun fetchBytesWithFallback(
         url: String,
         userAgent: String,
         headers: Map<String, String>
-    ): String {
-        val candidates = MirrorUrls.candidates(url)
-        val attempts = if (candidates.size > 1) candidates else listOf(url, url)
+    ): FetchResult {
+        val trimmed = url.trim()
+        val scheme = trimmed.substringBefore("://", "").lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") {
+            throw IllegalStateException("只支持 http/https 地址")
+        }
+        val candidates = MirrorUrls.candidates(trimmed)
+        val attempts = if (candidates.size > 1) candidates else listOf(trimmed, trimmed)
         var lastError: Exception? = null
         val triedHosts = mutableListOf<String>()
         val deadline = System.currentTimeMillis() + TOTAL_DEADLINE_MS
         for ((index, candidate) in attempts.withIndex()) {
-            if (System.currentTimeMillis() >= deadline) {
+            val now = System.currentTimeMillis()
+            if (now >= deadline) {
                 lastError = SocketTimeoutException("拉取超过总时限")
                 break
             }
+            // 每候选子预算：剩余总时限按剩余候选均分（不低于下限、不超过总截止），
+            // 原地址挂死时到点切镜像，不把镜像的时间吃光
+            val remainingAttempts = attempts.size - index
+            val fairShare = (deadline - now) / remainingAttempts
+            val candidateDeadline = minOf(
+                deadline,
+                now + maxOf(MIN_CANDIDATE_BUDGET_MS, fairShare)
+            )
             val host = runCatching { URL(candidate).host }.getOrDefault(candidate)
             if (host !in triedHosts) triedHosts += host
             try {
-                return fetchOnce(candidate, userAgent, headers, deadline)
+                return fetchOnce(candidate, userAgent, headers, candidateDeadline)
             } catch (e: HttpStatusException) {
                 // HTTP 状态错误：镜像可能仍有缓存，继续试下一个；无镜像不重试 4xx/5xx
                 lastError = e
@@ -994,17 +1634,18 @@ object Fetcher {
         userAgent: String,
         headers: Map<String, String>,
         deadline: Long = Long.MAX_VALUE
-    ): String {
+    ): FetchResult {
         fun checkDeadline() {
             if (System.currentTimeMillis() >= deadline) {
                 throw SocketTimeoutException("拉取超过总时限")
             }
         }
         // 手动跟随重定向（最多 5 次）：HttpURLConnection 不跟 http↔https 跨协议跳转
-        var current = url
-        var currentHeaders = headers
-        var conn = open(current, userAgent, currentHeaders)
+        var current = encodeUrlForFetch(url)
+        var currentHeaders = sanitizeHeadersForTarget(headers, current)
+        var conn = open(current, userAgent, currentHeaders, deadline)
         var redirects = 0
+        val visited = mutableSetOf(current)
         while (true) {
             checkDeadline()
             val code = conn.responseCode
@@ -1014,13 +1655,21 @@ object Fetcher {
                 if (location.isNullOrBlank() || ++redirects > 5) {
                     throw HttpStatusException(code)
                 }
-                val next = URL(URL(current), location)
-                // 跨 host 跳转只保留 UA，不把 Referer 等自定义头带给第三方
+                val next = URL(URL(current), encodeUrlForFetch(location.trim()))
+                // 重定向只许 http/https，防跳到 file 等协议
+                if (next.protocol != "http" && next.protocol != "https") {
+                    throw IllegalStateException("重定向到不支持的协议：${next.protocol}")
+                }
+                val nextUrl = next.toString()
+                if (!visited.add(nextUrl)) {
+                    throw IllegalStateException("重定向循环")
+                }
+                // 跨 host 跳转只保留 UA，不把 Referer/Cookie 等自定义头带给第三方
                 if (!next.host.equals(URL(current).host, ignoreCase = true)) {
                     currentHeaders = emptyMap()
                 }
-                current = next.toString()
-                conn = open(current, userAgent, currentHeaders)
+                current = nextUrl
+                conn = open(current, userAgent, currentHeaders, deadline)
                 continue
             }
             break
@@ -1028,54 +1677,236 @@ object Fetcher {
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw HttpStatusException(code)
-            val stream = maybeGzip(conn.inputStream, conn.contentEncoding, current)
-            // 限长读取：误填大文件/直播流地址时不 OOM（订阅/EPG 上限 30MB）
-            val out = java.io.ByteArrayOutputStream()
-            val buf = ByteArray(64 * 1024)
-            var total = 0
-            while (true) {
-                checkDeadline()
-                val n = stream.read(buf)
-                if (n < 0) break
-                total += n
-                if (total > 30 * 1024 * 1024) {
-                    throw IllegalStateException("内容过大（超过 30MB），请检查地址是否正确")
-                }
-                out.write(buf, 0, n)
-            }
-            return out.toString("UTF-8")
+            val raw = readCapped(conn.inputStream, deadline)
+            if (raw.isEmpty()) throw IllegalStateException("服务器返回空内容")
+            val bytes = decompress(raw, conn.contentEncoding, current)
+            if (bytes.isEmpty()) throw IllegalStateException("服务器返回空内容")
+            return FetchResult(bytes, conn.contentType)
         } finally {
             conn.disconnect()
         }
     }
 
-    fun parseEpgText(text: String): EpgData =
-        EpgParser.parse(text.byteInputStream(Charsets.UTF_8))
+    /** 限长读取：误填大文件/直播流地址时不 OOM（订阅/EPG 上限 30MB） */
+    private fun readCapped(stream: InputStream, deadline: Long): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0
+        stream.use { input ->
+            while (true) {
+                if (System.currentTimeMillis() >= deadline) {
+                    throw SocketTimeoutException("拉取超过总时限")
+                }
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > MAX_BYTES) {
+                    throw IllegalStateException("内容过大（超过 30MB），请检查地址是否正确")
+                }
+                out.write(buf, 0, n)
+            }
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * gzip/deflate 容错解压：按魔数识别（不只信 Content-Encoding），
+     * 服务器声明了压缩却发了明文、或 .gz 地址实际是明文时原样返回明文；
+     * 解压后同样限长防 zip 炸弹。全部解压方式失败才抛错（明文兜底优先）。
+     */
+    fun decompress(raw: ByteArray, encoding: String?, url: String): ByteArray {
+        val isGzipMagic = raw.size >= 2 && raw[0] == 0x1F.toByte() && raw[1] == 0x8B.toByte()
+        val isZlibMagic = raw.size >= 2 && raw[0] == 0x78.toByte()
+        val declared = encoding?.lowercase(Locale.ROOT).orEmpty()
+        val looksCompressed = isGzipMagic || isZlibMagic ||
+            declared.contains("gzip") || declared.contains("deflate") ||
+            url.substringBefore('?').endsWith(".gz", true)
+        if (!looksCompressed) return raw
+        val attempts: List<() -> InputStream> = when {
+            isGzipMagic -> listOf({ GZIPInputStream(ByteArrayInputStream(raw)) })
+            isZlibMagic -> listOf(
+                { InflaterInputStream(ByteArrayInputStream(raw)) },
+                { InflaterInputStream(ByteArrayInputStream(raw), Inflater(true)) }
+            )
+            else -> listOf(
+                { GZIPInputStream(ByteArrayInputStream(raw)) },
+                { InflaterInputStream(ByteArrayInputStream(raw)) },
+                { InflaterInputStream(ByteArrayInputStream(raw), Inflater(true)) }
+            )
+        }
+        for (openStream in attempts) {
+            val decoded = runCatching {
+                openStream().use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_BYTES) {
+                            throw IllegalStateException("内容过大（超过 30MB），请检查地址是否正确")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            }.getOrNull()
+            if (decoded != null && decoded.isNotEmpty()) return decoded
+        }
+        // 声明压缩但实际是明文（或压缩损坏）：明文兜底，交给上层解析校验
+        return raw
+    }
+
+    /**
+     * 文本解码顺序：BOM → Content-Type charset → XML 声明 encoding →
+     * UTF-8 严格解码 → 失败回退 GBK（国内源/EPG 常见 GBK 编码）。
+     */
+    fun decodeTextBytes(bytes: ByteArray, contentType: String?): String {
+        if (bytes.isEmpty()) return ""
+        // BOM 优先
+        when {
+            bytes.size >= 3 && bytes[0] == 0xEF.toByte() &&
+                bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() ->
+                return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+            bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() ->
+                return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE)
+            bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte() ->
+                return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        }
+        // Content-Type 声明的 charset（GBK/GB2312 统一按 GB18030 解，兼容超集）
+        val declared = contentType?.let {
+            Regex("""charset\s*=\s*"?([^";\s]+)""", RegexOption.IGNORE_CASE)
+                .find(it)?.groupValues?.get(1)
+        } ?: xmlDeclaredEncoding(bytes)
+        if (!declared.isNullOrBlank()) {
+            charsetFor(declared)?.let { charset ->
+                decodeStrict(bytes, charset)?.let { return it }
+                // 声明与实际不符时不硬套，继续走 UTF-8/GBK 探测
+            }
+        }
+        decodeStrict(bytes, Charsets.UTF_8)?.let { return it }
+        // UTF-8 严格失败：GBK 回退（GB18030 为超集，Android 自带）
+        return runCatching { String(bytes, Charset.forName("GB18030")) }
+            .getOrElse { String(bytes, Charsets.UTF_8) }
+    }
+
+    private fun charsetFor(name: String): Charset? {
+        val normalized = name.trim().lowercase(Locale.ROOT)
+        val mapped = when (normalized) {
+            "gbk", "gb2312", "gb_2312", "gb-2312", "x-gbk", "cp936", "ms936" -> "GB18030"
+            "utf8" -> "UTF-8"
+            else -> name
+        }
+        return runCatching { Charset.forName(mapped) }.getOrNull()
+    }
+
+    private fun decodeStrict(bytes: ByteArray, charset: Charset): String? = runCatching {
+        charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+            .decode(ByteBuffer.wrap(bytes)).toString()
+    }.getOrNull()
+
+    /** 从 XML 声明里取 encoding（只看头部 256 字节的 ASCII 部分） */
+    private fun xmlDeclaredEncoding(bytes: ByteArray): String? {
+        val head = String(bytes, 0, minOf(bytes.size, 256), Charsets.US_ASCII)
+        if (!head.trimStart().startsWith("<?xml")) return null
+        return Regex("""encoding\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(head)?.groupValues?.get(1)
+    }
+
+    /**
+     * URL 中文/特殊字符编码：路径与查询串里的非 ASCII、空格等百分号编码，
+     * 已有 %XX 不重复编码；主机名中文走 IDN 转 punycode。
+     * 订阅地址常含中文路径，不编码 HttpURLConnection 会直接抛错或发乱码。
+     */
+    fun encodeUrlForFetch(url: String): String {
+        val trimmed = url.trim()
+        val schemeEnd = trimmed.indexOf("://")
+        if (schemeEnd <= 0) return encodeUrlPart(trimmed)
+        val rest = trimmed.substring(schemeEnd + 3)
+        val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+            .let { if (it < 0) rest.length else it }
+        val authority = rest.substring(0, authorityEnd)
+        val tail = rest.substring(authorityEnd)
+        // authority 可能是 user:pass@host:port，只对 host 做 IDN
+        val atIndex = authority.lastIndexOf('@')
+        val userInfo = if (atIndex >= 0) authority.substring(0, atIndex + 1) else ""
+        val hostPort = authority.substring(atIndex + 1)
+        val colonIndex = hostPort.lastIndexOf(':')
+        val host = if (colonIndex > 0 && hostPort.substring(colonIndex + 1)
+                .all { it.isDigit() }
+        ) hostPort.substring(0, colonIndex) else hostPort
+        val port = if (host.length < hostPort.length) hostPort.substring(host.length) else ""
+        val asciiHost = if (host.any { it.code > 127 }) {
+            runCatching { IDN.toASCII(host) }.getOrDefault(host)
+        } else host
+        return trimmed.substring(0, schemeEnd + 3) + userInfo + asciiHost + port +
+            encodeUrlPart(tail)
+    }
+
+    private fun encodeUrlPart(part: String): String {
+        val sb = StringBuilder(part.length)
+        var i = 0
+        while (i < part.length) {
+            val c = part[i]
+            when {
+                // 已有合法 %XX 保留，不双重编码
+                c == '%' && i + 2 < part.length &&
+                    part[i + 1].isHexDigit() && part[i + 2].isHexDigit() -> {
+                    sb.append(part, i, i + 3)
+                    i += 3
+                }
+                c.code in 33..126 && c !in "<>\"{}|\\^`" -> {
+                    sb.append(c)
+                    i++
+                }
+                else -> {
+                    // 按 UTF-8 字节百分号编码（空格、中文、控制字符等）
+                    for (b in c.toString().toByteArray(Charsets.UTF_8)) {
+                        sb.append('%')
+                        sb.append("%02X".format(Locale.ROOT, b.toInt() and 0xFF))
+                    }
+                    i++
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun Char.isHexDigit(): Boolean =
+        this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
+
+    /** 请求头按目标地址收敛：Referer 跨域只留 origin（防路径/query 泄露） */
+    private fun sanitizeHeadersForTarget(
+        headers: Map<String, String>,
+        targetUrl: String
+    ): Map<String, String> {
+        if (headers.isEmpty()) return headers
+        return headers.mapValues { (name, value) ->
+            if (name.equals("Referer", true) || name.equals("Referrer", true)) {
+                UrlSafety.sanitizeRefererForTarget(value, targetUrl)
+            } else value
+        }
+    }
 
     private fun open(
         url: String,
         userAgent: String,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        deadline: Long = Long.MAX_VALUE
     ): HttpURLConnection {
         val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = CONNECT_TIMEOUT_MS
-        conn.readTimeout = READ_TIMEOUT_MS
+        // 连接/读取超时不超过本候选子预算剩余时间
+        val remaining = (deadline - System.currentTimeMillis())
+            .coerceIn(1_000L, Int.MAX_VALUE.toLong()).toInt()
+        conn.connectTimeout = minOf(CONNECT_TIMEOUT_MS, remaining)
+        conn.readTimeout = minOf(READ_TIMEOUT_MS, remaining)
         conn.instanceFollowRedirects = false // 重定向在 fetchOnce 手动跟随（支持跨协议）
         conn.setRequestProperty("User-Agent", userAgent)
-        conn.setRequestProperty("Accept-Encoding", "gzip")
+        conn.setRequestProperty("Accept-Encoding", "gzip, deflate")
         headers.forEach { (name, value) -> conn.setRequestProperty(name, value) }
         return conn
-    }
-
-    private fun maybeGzip(stream: InputStream, encoding: String?, url: String): InputStream {
-        val buffered = stream.buffered()
-        buffered.mark(2)
-        val b1 = buffered.read()
-        val b2 = buffered.read()
-        buffered.reset()
-        val isGzip = (b1 == 0x1f && b2 == 0x8b) ||
-            encoding?.contains("gzip", true) == true ||
-            url.endsWith(".gz", true)
-        return if (isGzip) GZIPInputStream(buffered) else buffered
     }
 }

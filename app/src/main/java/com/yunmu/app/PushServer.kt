@@ -30,6 +30,9 @@ class PushServer(
     @Volatile
     private var running = false
     private var serverSocket: ServerSocket? = null
+    // 当前正在处理的连接：取消时一并关闭，避免慢连接拖住服务线程
+    @Volatile
+    private var clientSocket: Socket? = null
     private var thread: Thread? = null
 
     var url: String = ""
@@ -68,8 +71,13 @@ class PushServer(
                     val connDeadline = minOf(
                         deadline, System.currentTimeMillis() + CONNECTION_TIMEOUT_MS
                     )
-                    val done = runCatching { handle(client, token, connDeadline) }
-                        .getOrDefault(false)
+                    clientSocket = client
+                    val done = try {
+                        runCatching { handle(client, token, connDeadline) }
+                            .getOrDefault(false)
+                    } finally {
+                        if (clientSocket === client) clientSocket = null
+                    }
                     if (done) {
                         closeReason = "已收到订阅"
                         break
@@ -88,10 +96,13 @@ class PushServer(
         return url
     }
 
+    /** 立即停止：关监听 socket 让 accept 退出，并关当前连接 socket 让读请求立即中断。 */
     fun stop() {
-        if (!running) return
         running = false
+        runCatching { clientSocket?.close() }
+        clientSocket = null
         runCatching { serverSocket?.close() }
+        serverSocket = null
         thread?.interrupt()
     }
 
@@ -257,8 +268,8 @@ class PushServer(
                 val addrs = ni.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
-                    // 私有网段 + CGNAT(100.64/10) 等家庭/局域网地址；
-                    // isSiteLocalAddress 不覆盖 CGNAT，手动判定
+                    // 只选 RFC1918 私有网段；CGNAT(100.64.0.0/10) 是运营商级
+                    // NAT 地址，手机扫码通常连不通且不应绑，明确排除
                     if (addr is Inet4Address && !addr.isLoopbackAddress &&
                         !addr.isLinkLocalAddress && isPrivateIpv4(addr.address)
                     ) {
@@ -270,6 +281,7 @@ class PushServer(
         // 优先常见家庭网段
         return candidates.firstOrNull { it.startsWith("192.168.") }
             ?: candidates.firstOrNull { it.startsWith("10.") }
+            ?: candidates.firstOrNull { it.startsWith("172.") }
             ?: candidates.firstOrNull()
     }
 
@@ -277,9 +289,9 @@ class PushServer(
         if (b.size != 4) return false
         val a = b[0].toInt() and 0xFF
         val c = b[1].toInt() and 0xFF
+        // 不含 100.64.0.0/10（CGNAT）：绑上也扫不通，宁可提示无局域网地址
         return a == 10 || a == 192 && c == 168 ||
             a == 172 && c in 16..31 ||
-            a == 100 && c in 64..127 ||
             a == 198 && c in 18..19 // 基准测试网段，个别网络环境下作为兜底
     }
 

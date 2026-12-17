@@ -2,7 +2,11 @@ package com.yunmu.app
 
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.media.AudioManager
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -24,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -48,6 +53,18 @@ class MainActivity : ComponentActivity() {
 
     /** 是否因退后台被我们暂停（回前台据此恢复，用户手动暂停不误恢复） */
     private var pausedByBackground = false
+
+    /** 当前 AppState（组合创建后登记）：退后台计时/媒体键/耳机广播都走它 */
+    private var appState: AppState? = null
+
+    /** 耳机拔出/蓝牙断开（音频变嘈杂）时暂停，避免外放扰民 */
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                appState?.onAudioBecomingNoisy()
+            }
+        }
+    }
 
     var isTvDevice: Boolean = false
         private set
@@ -84,6 +101,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        // 退后台记录时刻（家长锁超时重新上锁用）；画中画小窗仍在看，不计超时
+        appState?.onAppBackground(recordRelockTimer = !isInPictureInPictureMode)
         // 退后台暂停（画中画小窗中除外）；TV 同样暂停，不在后台继续出声/耗流量
         if (!isInPictureInPictureMode && isPlayingProvider?.invoke() == true) {
             pausedByBackground = true
@@ -94,15 +113,30 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         suppressPip = false // 回到前台清标记，下次离开恢复画中画判断
+        // 回前台检查：退后台超 5 分钟家长锁重新上锁（正在播被锁频道会暂停弹 PIN）；
+        // 发生了重新上锁时不自动恢复播放，等用户解锁
+        val relocked = appState?.onAppForeground() ?: false
         if (pausedByBackground && !isInPictureInPictureMode) {
             pausedByBackground = false
-            resumeProvider?.invoke()
+            if (!relocked) resumeProvider?.invoke()
         }
+    }
+
+    override fun onDestroy() {
+        runCatching { unregisterReceiver(noisyReceiver) }
+        super.onDestroy()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // 耳机拔出广播（系统保护广播，NOT_EXPORTED 仍可收到系统发送）
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
         // TV 版 / 手机版是两个独立 App，界面由 flavor 决定（AppFlavor.IS_TV）
         isTvDevice = AppFlavor.IS_TV
@@ -117,11 +151,13 @@ class MainActivity : ComponentActivity() {
                 val scope = rememberCoroutineScope()
                 val state = remember { AppState(applicationContext, scope) }
                 DisposableEffect(Unit) {
+                    appState = state
                     // playWhenReady：缓冲中 isPlaying=false 但用户意图是播放，应进 PiP/退后台暂停
                     isPlayingProvider = { state.player.playWhenReady }
                     pauseProvider = { state.player.pause() }
                     resumeProvider = { state.player.play() }
                     onDispose {
+                        if (appState === state) appState = null
                         isPlayingProvider = null
                         pauseProvider = null
                         resumeProvider = null
@@ -158,9 +194,38 @@ class MainActivity : ComponentActivity() {
             return super.dispatchKeyEvent(event)
         }
         if (event.action == KeyEvent.ACTION_DOWN) {
+            // 媒体键优先转播放器（遥控器/耳机/键盘媒体键），不依赖 UI 焦点
+            if (handleMediaKey(event)) return true
             val handled = keyHandler?.invoke(event) ?: false
             if (handled) return true
         }
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        // dispatchKeyEvent 已先处理媒体键，这里兜底（理论上不会重复触发）
+        if (event != null && handleMediaKey(event)) return true
+        return super.onKeyDown(keyCode, event)
+    }
+
+    /** 媒体键处理：播放/暂停/停止/上下台/快进快退；返回 true 表示已消费 */
+    private fun handleMediaKey(event: KeyEvent): Boolean {
+        val state = appState ?: return false
+        val player = state.player
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_HEADSETHOOK -> {
+                state.togglePlayPause(); true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> { player.play(); true }
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_STOP -> { player.pause(); true }
+            KeyEvent.KEYCODE_MEDIA_NEXT -> { state.stepChannel(1); true }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { state.stepChannel(-1); true }
+            // 快进/快退主要服务回看（直播 seek 能力由播放器决定，无效时无操作）
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { player.seekForward(); true }
+            KeyEvent.KEYCODE_MEDIA_REWIND -> { player.seekBack(); true }
+            else -> false
+        }
     }
 }

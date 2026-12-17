@@ -1,8 +1,10 @@
 package com.yunmu.app
 
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
@@ -18,6 +20,8 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -49,6 +53,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -80,6 +85,8 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -90,6 +97,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -99,6 +107,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -106,13 +120,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.Player
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.compose.runtime.DisposableEffect
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -282,15 +300,216 @@ private object PhoneIcons {
     }
 }
 
+
+/** 长频道名跑马灯（信息条/全屏等单处展示用；列表行改两行换行，避免整表动画耗电） */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MarqueeChannelName(
+    text: String,
+    color: Color,
+    fontSize: Int,
+    modifier: Modifier = Modifier,
+    fontWeight: FontWeight = FontWeight.Bold
+) {
+    Text(
+        text, color = color, fontSize = fontSize.sp, fontWeight = fontWeight,
+        maxLines = 1, softWrap = false, overflow = TextOverflow.Visible,
+        modifier = modifier.basicMarquee(iterations = Int.MAX_VALUE)
+    )
+}
+
+/**
+ * 手机 PIN 输入弹窗：打开即自动聚焦并弹数字键盘，输满 4 位自动校验。
+ * onPin 返回 null 表示成功（调用方关弹窗），返回文案则显示并清空重输。
+ */
+@Composable
+private fun PhonePinDialog(
+    title: String,
+    subtitle: String,
+    onCancel: () -> Unit,
+    onPin: (String) -> String?
+) {
+    var entered by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val pinFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) {
+        // 等弹窗完成首帧再请求焦点，否则请求会落空
+        delay(80)
+        runCatching { pinFocus.requestFocus() }
+        keyboard?.show()
+    }
+    BackHandler { onCancel() }
+    androidx.compose.ui.window.Dialog(onDismissRequest = onCancel) {
+        Column(
+            Modifier.fillMaxWidth().widthIn(max = 340.dp)
+                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(Icons.Filled.Lock, contentDescription = null, tint = Yt.Accent,
+                modifier = Modifier.size(34.dp))
+            Text(title, color = Yt.TextMain, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+            Text(subtitle, color = Yt.TextSub, fontSize = 14.sp, lineHeight = 20.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                repeat(4) { i ->
+                    Box(
+                        Modifier.size(20.dp).clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (i < entered.length) Yt.Accent
+                                else Yt.Outline.copy(alpha = 0.45f)
+                            )
+                    )
+                }
+            }
+            error?.let {
+                Text(it, color = Yt.Error, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedTextField(
+                value = entered,
+                onValueChange = { value ->
+                    val digits = value.filter { it.isDigit() }.take(4)
+                    error = null
+                    entered = digits
+                    if (digits.length == 4) {
+                        val err = onPin(digits)
+                        if (err != null) { error = err; entered = "" }
+                    }
+                },
+                label = { Text("4 位数字 PIN") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Yt.Accent,
+                    unfocusedBorderColor = Yt.Outline,
+                    focusedTextColor = Yt.TextMain,
+                    unfocusedTextColor = Yt.TextMain,
+                    cursorColor = Yt.Accent,
+                    focusedContainerColor = Yt.Card,
+                    unfocusedContainerColor = Yt.Card
+                ),
+                modifier = Modifier.fillMaxWidth().focusRequester(pinFocus)
+            )
+            Row(
+                Modifier.clip(RoundedCornerShape(12.dp)).background(Yt.BtnBg)
+                    .border(1.dp, Yt.BtnBorder, RoundedCornerShape(12.dp))
+                    .clickable { onCancel() }
+                    .padding(horizontal = 22.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Filled.Close, contentDescription = null, tint = Yt.BtnText)
+                Text("取消", color = Yt.BtnText, fontSize = 16.sp)
+            }
+        }
+    }
+}
+
+/** 毫秒格式化为 分:秒 / 时:分:秒（回看进度用） */
+private fun fmtDurationMs(ms: Long): String {
+    val totalSec = (ms.coerceAtLeast(0L) / 1000L).toInt()
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val sec = totalSec % 60
+    return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+}
+
+/**
+ * 回看拖动条：轮询播放位置，拖动时本地预览、松手才 seek；
+ * 源不可 seek 时拖完明说不支持，不假装能拖。
+ */
+@Composable
+private fun CatchupSeekBar(
+    state: AppState,
+    onToast: (String) -> Unit = {},
+    modifier: Modifier = Modifier,
+    dark: Boolean = false
+) {
+    // hooks 全部在条件返回之前，避免回看开关时槽位错位
+    val programme = state.catchupProgramme
+    var positionMs by remember(programme?.startMs) { mutableLongStateOf(0L) }
+    var durationMs by remember(programme?.startMs) {
+        mutableLongStateOf(
+            programme?.let { (it.stopMs - it.startMs).coerceAtLeast(0L) } ?: 0L
+        )
+    }
+    var seekable by remember(programme?.startMs) { mutableStateOf(false) }
+    var dragFraction by remember(programme?.startMs) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(programme?.startMs, state.playEvent) {
+        if (programme == null) return@LaunchedEffect
+        while (state.isCatchup) {
+            runCatching {
+                positionMs = state.player.currentPosition.coerceAtLeast(0L)
+                val d = state.player.duration
+                if (d > 0L) durationMs = d
+                seekable = state.player.isCurrentMediaItemSeekable && durationMs > 0L
+            }
+            delay(500)
+        }
+    }
+    if (programme == null) return
+    val fraction = dragFraction
+        ?: if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
+    val labelColor = if (dark) Yt.OnDark else Yt.TextSub
+    Column(modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(fmtDurationMs((fraction * durationMs).toLong()),
+                color = labelColor, fontSize = 12.sp)
+            Slider(
+                value = fraction,
+                onValueChange = { dragFraction = it },
+                onValueChangeFinished = {
+                    val target = dragFraction
+                    dragFraction = null
+                    if (target != null && durationMs > 0L) {
+                        if (seekable) {
+                            runCatching {
+                                state.player.seekTo((target * durationMs).toLong())
+                                if (!state.player.playWhenReady) state.player.play()
+                            }.onFailure { onToast("拖动失败，此回看源可能不支持定位") }
+                        } else {
+                            onToast("此回看源不支持拖动定位")
+                        }
+                    }
+                },
+                enabled = durationMs > 0L,
+                colors = SliderDefaults.colors(
+                    thumbColor = Yt.Accent,
+                    activeTrackColor = Yt.Accent,
+                    inactiveTrackColor = Yt.Outline.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+            )
+            Text(fmtDurationMs(durationMs), color = labelColor, fontSize = 12.sp)
+        }
+        if (!seekable && durationMs > 0L) {
+            Text("此回看源不支持拖动定位", color = labelColor, fontSize = 11.sp)
+        }
+    }
+}
+
 @Composable
 fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    var tab by remember { mutableStateOf(PhoneTab.Channels) }
-    var group by remember { mutableStateOf("全部") }
-    var query by remember { mutableStateOf("") }
-    var searchOpen by remember { mutableStateOf(false) }
+    // 关键 UI 状态用 rememberSaveable：旋转/进程重建后标签、分组、搜索不丢
+    var tab by rememberSaveable { mutableStateOf(PhoneTab.Channels) }
+    var group by rememberSaveable { mutableStateOf("全部") }
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    // 焦点恢复锚点：覆盖层/列表/菜单关闭后把焦点还给触发按钮（键盘/无障碍）
+    val searchButtonFocus = remember { FocusRequester() }
+    val fsListButtonFocus = remember { FocusRequester() }
+    val sleepButtonFocus = remember { FocusRequester() }
+    val aspectButtonFocus = remember { FocusRequester() }
+    val tracksButtonFocus = remember { FocusRequester() }
+    val lineButtonFocus = remember { FocusRequester() }
+    val settingsTabFocus = remember { FocusRequester() }
 
     var fullscreen by remember { mutableStateOf(false) }
     var autoFullscreenSuppressed by remember { mutableStateOf(false) }
@@ -300,7 +519,7 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     var locked by remember { mutableStateOf(false) }
     var showUnlock by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf<PhoneMenu?>(null) }
-    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    var resizeMode by rememberSaveable { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
 
     var showLockPin by remember { mutableStateOf(false) }
     var showSettingsPin by remember { mutableStateOf(false) }
@@ -328,10 +547,87 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     LaunchedEffect(state.noticeEvent) {
         if (state.noticeEvent > 0) state.switchNotice?.let { showToast(it) }
     }
+    // 焦点恢复：搜索/全屏列表/菜单由开到关时，焦点回到各自触发按钮
+    var wasSearchOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(searchOpen) {
+        if (wasSearchOpen && !searchOpen && !fullscreen) {
+            delay(60)
+            runCatching { searchButtonFocus.requestFocus() }
+        }
+        wasSearchOpen = searchOpen
+    }
+    var wasFsListOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(fsListOpen) {
+        if (wasFsListOpen && !fsListOpen && fullscreen) {
+            delay(60)
+            runCatching { fsListButtonFocus.requestFocus() }
+        }
+        wasFsListOpen = fsListOpen
+    }
+    var lastMenu by remember { mutableStateOf<PhoneMenu?>(null) }
+    LaunchedEffect(menu) {
+        val closed = lastMenu
+        if (closed != null && menu == null && fullscreen) {
+            delay(60)
+            runCatching {
+                when (closed) {
+                    PhoneMenu.Sleep -> sleepButtonFocus
+                    PhoneMenu.Aspect -> aspectButtonFocus
+                    PhoneMenu.Tracks -> tracksButtonFocus
+                    PhoneMenu.Line -> lineButtonFocus
+                }.requestFocus()
+            }
+        }
+        if (menu != null) lastMenu = menu
+    }
+    var wasSettingsPin by remember { mutableStateOf(false) }
+    LaunchedEffect(showSettingsPin) {
+        if (wasSettingsPin && !showSettingsPin && !fullscreen) {
+            delay(60)
+            runCatching { settingsTabFocus.requestFocus() }
+        }
+        wasSettingsPin = showSettingsPin
+    }
+    // 耳机拔出/蓝牙断开自动暂停（UI 侧注册系统广播；播放器未开 handleAudioBecomingNoisy）
+    DisposableEffect(activity) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
+                    state.player.playWhenReady
+                ) {
+                    state.player.pause()
+                    showToast("耳机已断开，已暂停播放")
+                }
+            }
+        }
+        runCatching {
+            ContextCompat.registerReceiver(
+                activity, receiver,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+        onDispose { runCatching { activity.unregisterReceiver(receiver) } }
+    }
+    // 回看播完提示：监听 STATE_ENDED，仅回看时弹（直播结束不打扰）
+    var catchupEnded by remember { mutableStateOf(false) }
+    DisposableEffect(state.player) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED && state.isCatchup) {
+                    catchupEnded = true
+                    showToast("回看已播完")
+                }
+            }
+        }
+        state.player.addListener(listener)
+        onDispose { state.player.removeListener(listener) }
+    }
+    LaunchedEffect(state.isCatchup) { if (!state.isCatchup) catchupEnded = false }
 
     // 静音 / 截图 / 分享（信息条实用按钮）
     val scope = rememberCoroutineScope()
-    var muted by remember { mutableStateOf(false) }
+    var muted by rememberSaveable { mutableStateOf(false) }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     fun toggleMute() {
         muted = !muted
@@ -378,6 +674,11 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
         capturingScreenshot = true
         val bitmap = try {
             Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        } catch (_: OutOfMemoryError) {
+            // OOM 是 Error 不是 Exception，漏捕会直接崩；提示后放弃本次截图
+            capturingScreenshot = false
+            showToast("内存不足，截图失败")
+            return
         } catch (_: Exception) {
             capturingScreenshot = false
             showToast("截图失败")
@@ -397,7 +698,7 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
             // 压缩+写相册走 IO 线程，不卡主线程；失败删掉半成品 uri 并清 IS_PENDING
             scope.launch {
                 var uri: android.net.Uri? = null
-                runCatching {
+                try {
                     withContext(Dispatchers.IO) {
                         val values = ContentValues().apply {
                             put(MediaStore.Images.Media.DISPLAY_NAME,
@@ -418,28 +719,38 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                         values.put(MediaStore.Images.Media.IS_PENDING, 0)
                         activity.contentResolver.update(uri!!, values, null, null)
                     }
-                }.onSuccess {
                     showToast("截图已保存到相册 Pictures/YunmuLive")
-                }.onFailure {
+                } catch (_: OutOfMemoryError) {
+                    uri?.let { u ->
+                        runCatching { activity.contentResolver.delete(u, null, null) }
+                    }
+                    showToast("内存不足，截图保存失败")
+                } catch (_: Exception) {
                     uri?.let { u ->
                         runCatching { activity.contentResolver.delete(u, null, null) }
                     }
                     showToast("截图保存失败")
+                } finally {
+                    // 无论成败/OOM 都回收大图并解除防重入
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                    capturingScreenshot = false
                 }
-                bitmap.recycle()
-                capturingScreenshot = false
             }
         }, Handler(Looper.getMainLooper()))
+        } catch (_: OutOfMemoryError) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            capturingScreenshot = false
+            showToast("内存不足，截图失败")
         } catch (_: Exception) {
-            bitmap.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
             capturingScreenshot = false
             showToast("截图失败")
         }
     }
 
     // 回切上一频道：记频道 key 不记下标，刷新重排后按 key 重新找位置
-    var previousChannelKey by remember { mutableStateOf<String?>(null) }
-    var lastChannelKey by remember { mutableStateOf<String?>(null) }
+    var previousChannelKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var lastChannelKey by rememberSaveable { mutableStateOf<String?>(null) }
     LaunchedEffect(state.currentChannel?.key) {
         val curKey = state.currentChannel?.key
         if (curKey != null && curKey != lastChannelKey) {
@@ -462,7 +773,7 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     }
 
     // 睡眠定时
-    var sleepDeadline by remember { mutableLongStateOf(0L) }
+    var sleepDeadline by rememberSaveable { mutableLongStateOf(0L) }
     var sleepTick by remember { mutableIntStateOf(0) }
     LaunchedEffect(sleepDeadline) {
         if (sleepDeadline > 0L) {
@@ -596,12 +907,17 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                 onExit = { exitFullscreen() },
                 onSwapBack = { swapBack() },
                 onOpenList = { fsListOpen = true },
-                onCloseList = { fsListOpen = false },
+                onCloseList = { fsListOpen = false; showFsControls = true; controlsTick++ },
                 onToast = { showToast(it) },
                 onLock = { locked = true; showUnlock = false; showFsControls = false },
                 onUnlock = { locked = false; showUnlock = false; showFsControls = true; controlsTick++ },
                 onMenu = { menu = it },
-                onVolumeGesture = { unmuteForVolumeGesture() }
+                onVolumeGesture = { unmuteForVolumeGesture() },
+                listButtonFocus = fsListButtonFocus,
+                sleepButtonFocus = sleepButtonFocus,
+                aspectButtonFocus = aspectButtonFocus,
+                tracksButtonFocus = tracksButtonFocus,
+                lineButtonFocus = lineButtonFocus
             )
         } else {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -633,10 +949,13 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                     }
                     Spacer(Modifier.weight(1f))
                     Text(rememberClockText(withDate = false), color = Yt.TextSub, fontSize = 15.sp)
-                    YtIconButton(onClick = {
-                        tab = PhoneTab.Channels
-                        searchOpen = true
-                    }) {
+                    YtIconButton(
+                        onClick = {
+                            tab = PhoneTab.Channels
+                            searchOpen = true
+                        },
+                        modifier = Modifier.focusRequester(searchButtonFocus)
+                    ) {
                         Icon(Icons.Filled.Search, contentDescription = "搜索频道", tint = Yt.TextSub)
                     }
                 }
@@ -666,11 +985,12 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                             )
                             PhoneInfoBar(
                                 state, muted, { toggleMute() }, { shareChannel() },
-                                { captureScreenshot() }, compact = true
+                                { captureScreenshot() }, compact = true,
+                                onToast = { showToast(it) }
                             )
                         }
                         Column(Modifier.weight(1f).fillMaxHeight()) {
-                            PhoneTabBar(tab) { requestTab(it) }
+                            PhoneTabBar(tab, settingsTabFocus) { requestTab(it) }
                             Box(Modifier.weight(1f)) {
                                 PhoneTabContent(
                                     state, tab, group, query, searchOpen,
@@ -693,8 +1013,9 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                         onVolumeGesture = { unmuteForVolumeGesture() },
                         modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                     )
-                    PhoneInfoBar(state, muted, { toggleMute() }, { shareChannel() }, { captureScreenshot() })
-                    PhoneTabBar(tab) { requestTab(it) }
+                    PhoneInfoBar(state, muted, { toggleMute() }, { shareChannel() }, { captureScreenshot() },
+                        onToast = { showToast(it) })
+                    PhoneTabBar(tab, settingsTabFocus) { requestTab(it) }
                     Box(Modifier.weight(1f).navigationBarsPadding()) {
                         PhoneTabContent(
                             state, tab, group, query, searchOpen,
@@ -717,6 +1038,7 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                 resizeMode = resizeMode,
                 sleepRemainMin = sleepRemainMin,
                 onDismiss = { menu = null },
+                onToast = { showToast(it) },
                 onResizeMode = { resizeMode = it; menu = null; controlsTick++ },
                 onSleep = { minutes ->
                     sleepDeadline = if (minutes <= 0) 0L
@@ -729,6 +1051,13 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                     )
                 },
                 onLine = { line ->
+                    // 点击前校验线路仍存在（菜单打开期间源可能已刷新）
+                    val lines = state.currentChannel?.lines
+                    if (lines == null || line !in lines.indices) {
+                        showToast("线路已变化，请重新打开选择")
+                        menu = null
+                        return@PhoneMenuSheet
+                    }
                     state.playLine(state.currentIndex, line)
                     menu = null
                     controlsTick++
@@ -738,13 +1067,12 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
 
         // 家长锁 PIN：锁定频道拦截
         if (showLockPin) {
-            PinEntryDialog(
+            PhonePinDialog(
                 title = "家长锁",
                 subtitle = state.pendingLockChannel?.let {
                     "「${it.name}」已锁定，请输入 PIN 解锁播放。"
                 } ?: "请输入 PIN 解锁播放。",
-                big = false,
-                onCancel = { showLockPin = false },
+                onCancel = { showLockPin = false; state.cancelPendingLock() },
                 onPin = { pin ->
                     if (state.verifyPin(pin)) {
                         showLockPin = false
@@ -758,10 +1086,9 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
         }
         // 家长锁 PIN：设置标签门控
         if (showSettingsPin) {
-            PinEntryDialog(
+            PhonePinDialog(
                 title = "家长锁",
                 subtitle = "设置页已锁定，请输入 PIN 进入设置。",
-                big = false,
                 onCancel = { showSettingsPin = false },
                 onPin = { pin ->
                     if (state.verifyPin(pin)) {
@@ -773,6 +1100,65 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                     }
                 }
             )
+        }
+
+        // 回看播完：重播或返回直播，不自动切台打扰
+        if (catchupEnded && state.isCatchup) {
+            Box(
+                Modifier.fillMaxSize().background(Yt.ScrimMedium)
+                    .clickable { catchupEnded = false },
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    Modifier.widthIn(max = 340.dp).padding(20.dp)
+                        .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
+                        .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { }
+                        .padding(horizontal = 22.dp, vertical = 20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("回看已播完", color = Yt.TextMain, fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold)
+                    Text(
+                        state.catchupProgramme?.title ?: "",
+                        color = Yt.TextSub, fontSize = 14.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            Modifier.clip(RoundedCornerShape(12.dp)).background(Yt.BtnBg)
+                                .border(1.dp, Yt.BtnBorder, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    catchupEnded = false
+                                    runCatching {
+                                        state.player.seekTo(0L)
+                                        state.player.play()
+                                    }
+                                }
+                                .padding(horizontal = 18.dp, vertical = 12.dp)
+                        ) {
+                            Text("重新播放", color = Yt.BtnText, fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold)
+                        }
+                        Row(
+                            Modifier.clip(RoundedCornerShape(12.dp)).background(Yt.Accent)
+                                .border(2.dp, Yt.Cream, RoundedCornerShape(12.dp))
+                                .clickable {
+                                    catchupEnded = false
+                                    state.backToLive()
+                                }
+                                .padding(horizontal = 18.dp, vertical = 12.dp)
+                        ) {
+                            Text("返回直播", color = Yt.OnAccent, fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
         }
 
         // 轻提示
@@ -869,7 +1255,8 @@ private fun PhoneInfoBar(
     onToggleMute: () -> Unit,
     onShare: () -> Unit,
     onScreenshot: () -> Unit,
-    compact: Boolean = false
+    compact: Boolean = false,
+    onToast: (String) -> Unit = {}
 ) {
     val ch = state.currentChannel
     if (ch == null) {
@@ -906,10 +1293,10 @@ private fun PhoneInfoBar(
                         .background(if (state.isPlaying) Yt.Live else Yt.TextSub)
                 )
                 Spacer(Modifier.width(7.dp))
-                Text(
+                // 长频道名跑马灯，不截断看不全
+                MarqueeChannelName(
                     "${state.currentIndex + 1}  ${ch.name}",
-                    color = Yt.TextMain, fontSize = 18.sp, fontWeight = FontWeight.Bold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = Yt.TextMain, fontSize = 18,
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(Modifier.width(8.dp))
@@ -951,6 +1338,8 @@ private fun PhoneInfoBar(
                     fontWeight = FontWeight.Bold)
             }
         }
+        // 回看拖动定位
+        CatchupSeekBar(state, onToast, Modifier.fillMaxWidth())
     }
     Spacer(Modifier.height(if (compact) 6.dp else 8.dp))
     // 实用按钮行：刷新频道 / 静音 / 分享 / 截图（收藏在频道行与全屏，回切在全屏，不重复）
@@ -1001,7 +1390,11 @@ private fun InfoAction(
 }
 
 @Composable
-private fun PhoneTabBar(tab: PhoneTab, onTabChange: (PhoneTab) -> Unit) {
+private fun PhoneTabBar(
+    tab: PhoneTab,
+    settingsTabFocus: FocusRequester = FocusRequester(),
+    onTabChange: (PhoneTab) -> Unit
+) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(16.dp)).background(Yt.Surface)
@@ -1013,6 +1406,11 @@ private fun PhoneTabBar(tab: PhoneTab, onTabChange: (PhoneTab) -> Unit) {
             val selected = item == tab
             Row(
                 Modifier.weight(1f).height(56.dp)
+                    .then(
+                        if (item == PhoneTab.Settings) {
+                            Modifier.focusRequester(settingsTabFocus)
+                        } else Modifier
+                    )
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (selected) Yt.Selected else Yt.BtnBg)
                     .border(if (selected) 2.dp else 1.dp, if (selected) Yt.Cream else Yt.BtnBorder, RoundedCornerShape(12.dp))
@@ -1060,6 +1458,13 @@ private fun PhoneTabContent(
         // imePadding：软键盘弹出时整列上抬收缩，搜索框与结果不被键盘遮住
         PhoneTab.Channels -> Column(Modifier.fillMaxSize().imePadding()) {
             if (searchOpen) {
+                val searchFocus = remember { FocusRequester() }
+                val keyboard = LocalSoftwareKeyboardController.current
+                LaunchedEffect(Unit) {
+                    delay(80)
+                    runCatching { searchFocus.requestFocus() }
+                    keyboard?.show()
+                }
                 OutlinedTextField(
                     value = query,
                     onValueChange = onQueryChange,
@@ -1085,6 +1490,7 @@ private fun PhoneTabContent(
                         unfocusedContainerColor = Yt.Card
                     ),
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+                        .focusRequester(searchFocus)
                 )
             }
             if (searchOpen && query.isNotBlank()) {
@@ -1138,24 +1544,84 @@ private fun PhoneChannelList(
     val groups = remember(state.channels, state.hiddenChannels.toList()) {
         state.groups().filter { it != "收藏" && it != "最近" }
     }
-    var gridView by remember { mutableStateOf(false) }
+    var gridView by rememberSaveable { mutableStateOf(false) }
+    // 搜索防抖：逐字输入不逐字全量过滤大列表，停顿 200ms 才生效
+    var debouncedQuery by remember { mutableStateOf(query) }
+    LaunchedEffect(query) {
+        if (query.isBlank()) debouncedQuery = query
+        else {
+            delay(200)
+            debouncedQuery = query
+        }
+    }
     // 排序/隐藏/收藏顺序由数据层 visibleChannels 统一应用
     val visible = remember(
-        state.channels, group, query,
+        state.channels, group, debouncedQuery,
         state.favorites.toList(), state.recent.toList(),
         state.hiddenChannels.toList(), state.channelSortMode
     ) {
-        state.visibleChannels(group, query)
+        state.visibleChannels(group, debouncedQuery)
     }
     val listState = rememberLazyListState()
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
+    // 切分组/搜索词变化回顶部，不停在旧列表的滚动位置看错位内容
+    var lastGroup by remember { mutableStateOf(group) }
+    LaunchedEffect(group) {
+        if (group != lastGroup) {
+            lastGroup = group
+            runCatching { listState.scrollToItem(0) }
+            runCatching { gridState.scrollToItem(0) }
+        }
+    }
+    LaunchedEffect(debouncedQuery) {
+        if (debouncedQuery.isNotBlank()) {
+            runCatching { listState.scrollToItem(0) }
+            runCatching { gridState.scrollToItem(0) }
+        }
+    }
     LaunchedEffect(scrollToCurrentKey) {
         if (scrollToCurrentKey > 0) {
             val pos = visible.indexOfFirst { it.first == state.currentIndex }
-            if (pos > 2) listState.scrollToItem(pos - 2)
+            if (pos > 2) {
+                if (gridView) gridState.scrollToItem(pos - 2)
+                else listState.scrollToItem(pos - 2)
+            } else if (pos < 0 && state.currentIndex >= 0) {
+                onToast("当前频道不在「$group」分组中")
+            }
         }
     }
+    // 家长锁：锁定分组访问先验 PIN（未解锁时不切过去、不露频道列表）
+    var pendingLockedGroup by remember { mutableStateOf<String?>(null) }
+    fun requestGroup(g: String) {
+        if (state.pinEnabled && !state.sessionUnlocked &&
+            state.lockedGroups.contains(g)
+        ) {
+            pendingLockedGroup = g
+        } else {
+            onGroupChange(g)
+        }
+    }
+    pendingLockedGroup?.let { lockedGroup ->
+        PhonePinDialog(
+            title = "家长锁",
+            subtitle = "「$lockedGroup」分组已锁定，请输入 PIN 后查看。",
+            onCancel = { pendingLockedGroup = null },
+            onPin = { pin ->
+                if (state.verifyPin(pin)) {
+                    pendingLockedGroup = null
+                    onGroupChange(lockedGroup)
+                    null
+                } else {
+                    state.pinLockRemainingSec().takeIf { it > 0 }
+                        ?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
+                }
+            }
+        )
+    }
+    // 当前分组已被锁定且未解锁（如恢复状态/在设置里刚锁上）：只给解锁入口，不露列表
+    val groupLockedNow = query.isBlank() && state.pinEnabled &&
+        !state.sessionUnlocked && state.lockedGroups.contains(group)
 
     Column(modifier) {
         // 分组 chips 横滚（分组多时可滑），右侧频道数固定不被挤出屏幕
@@ -1164,15 +1630,16 @@ private fun PhoneChannelList(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-          Row(
-            Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+          // 分组再多也走 LazyRow，不一次性组合全部 chips
+          LazyRow(
+            Modifier.weight(1f),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
           ) {
-            groups.forEach { g ->
+            items(groups, key = { it }) { g ->
                 val selected = g == group && query.isBlank()
                 YtChip(
                     selected = selected,
-                    onClick = { onGroupChange(g) },
+                    onClick = { requestGroup(g) },
                     modifier = Modifier.height(48.dp).padding(horizontal = 15.dp)
                 ) {
                     if (state.lockedGroups.contains(g)) {
@@ -1201,9 +1668,18 @@ private fun PhoneChannelList(
         ) {
             ToolChip(PhoneIcons.Locate, "定位", modifier = Modifier.weight(0.85f)) {
                 val pos = visible.indexOfFirst { it.first == state.currentIndex }
-                if (pos >= 0) scope.launch {
-                    if (gridView) gridState.animateScrollToItem(pos)
-                    else listState.animateScrollToItem(pos)
+                when {
+                    state.currentIndex < 0 -> onToast("还没有正在播放的频道")
+                    pos < 0 && query.isNotBlank() ->
+                        onToast("当前频道不在搜索结果中，关闭搜索后再定位")
+                    pos < 0 -> onToast("当前频道不在「$group」分组中")
+                    else -> scope.launch {
+                        runCatching {
+                            if (gridView) gridState.animateScrollToItem(pos)
+                            else listState.animateScrollToItem(pos)
+                        }.onSuccess { onToast("已定位到当前频道") }
+                            .onFailure { onToast("定位失败，请稍后再试") }
+                    }
                 }
             }
             ToolChip(
@@ -1233,6 +1709,14 @@ private fun PhoneChannelList(
         }
 
         when {
+            groupLockedNow -> EmptyState(
+                icon = Icons.Filled.Lock,
+                title = "「$group」分组已锁定",
+                message = "家长锁已开启，输入 PIN 后才能查看这个分组的频道。",
+                actionLabel = "输入 PIN 解锁",
+                onAction = { pendingLockedGroup = group },
+                modifier = Modifier.fillMaxSize()
+            )
             state.loading && state.channels.isEmpty() -> Column(
                 Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1344,6 +1828,15 @@ private fun PhoneChannelCard(
     onPlay: () -> Unit
 ) {
     var showMenu by remember(channel.key) { mutableStateOf(false) }
+    val itemFocus = remember(channel.key) { FocusRequester() }
+    var wasMenuOpen by remember(channel.key) { mutableStateOf(false) }
+    LaunchedEffect(showMenu) {
+        if (wasMenuOpen && !showMenu) {
+            delay(60)
+            runCatching { itemFocus.requestFocus() }
+        }
+        wasMenuOpen = showMenu
+    }
     if (showMenu) {
         PhoneChannelMenuDialog(state, channel, onToast) { showMenu = false }
     }
@@ -1352,7 +1845,8 @@ private fun PhoneChannelCard(
         state.epg?.nowNext(channel) ?: (null to null)
     }
     Column(
-        Modifier.clip(RoundedCornerShape(18.dp))
+        Modifier.focusRequester(itemFocus)
+            .clip(RoundedCornerShape(18.dp))
             .background(Yt.BtnBg)
             .border(
                 1.dp,
@@ -1368,11 +1862,12 @@ private fun PhoneChannelCard(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         ChannelLogo(channel, 52.dp)
+        // 长频道名两行换行，不一律省略号
         Text(
             channel.name,
             color = Yt.BtnText,
             fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-            maxLines = 1, overflow = TextOverflow.Ellipsis
+            maxLines = 2, overflow = TextOverflow.Ellipsis
         )
         Text(
             now?.title ?: channel.group,
@@ -1404,6 +1899,15 @@ private fun PhoneChannelRow(
     onPlay: () -> Unit
 ) {
     var showMenu by remember(channel.key) { mutableStateOf(false) }
+    val itemFocus = remember(channel.key) { FocusRequester() }
+    var wasMenuOpen by remember(channel.key) { mutableStateOf(false) }
+    LaunchedEffect(showMenu) {
+        if (wasMenuOpen && !showMenu) {
+            delay(60)
+            runCatching { itemFocus.requestFocus() }
+        }
+        wasMenuOpen = showMenu
+    }
     if (showMenu) {
         PhoneChannelMenuDialog(state, channel, onToast) { showMenu = false }
     }
@@ -1413,6 +1917,7 @@ private fun PhoneChannelRow(
     }
     Row(
         Modifier.fillMaxWidth()
+            .focusRequester(itemFocus)
             .clip(RoundedCornerShape(16.dp))
             .background(Yt.BtnBg)
             .border(
@@ -1441,7 +1946,7 @@ private fun PhoneChannelRow(
                     channel.name,
                     color = Yt.BtnText,
                     fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(Modifier.width(6.dp))
@@ -1516,11 +2021,11 @@ private fun PhoneChannelRow(
 /** 节目单标签页：列表/网格切换 + 日期切换，正在播高亮，已播可回看 */
 @Composable
 private fun PhoneScheduleTab(state: AppState, onToast: (String) -> Unit) {
-    var gridMode by remember { mutableStateOf(false) }
+    var gridMode by rememberSaveable { mutableStateOf(false) }
     val offsets = remember(state.epg) {
         state.epg?.availableDayOffsets()?.takeIf { it.isNotEmpty() } ?: listOf(0)
     }
-    var selectedOffset by remember {
+    var selectedOffset by rememberSaveable {
         mutableIntStateOf(if (0 in offsets) 0 else offsets.first())
     }
     Column(Modifier.fillMaxSize()) {
@@ -1613,7 +2118,9 @@ private fun PhoneScheduleList(
             val currentPos = schedule.indexOfFirst { nowMs in it.startMs until it.stopMs }
             val listState = rememberLazyListState()
             LaunchedEffect(ch.key, schedule) {
+                // 有正在播定位到它附近，否则（切日期/频道）回顶部不留旧位置
                 if (currentPos > 2) listState.scrollToItem(currentPos - 2)
+                else listState.scrollToItem(0)
             }
             LazyColumn(
                 state = listState,
@@ -1800,7 +2307,7 @@ private fun PhoneEpgGrid(
                             Text(
                                 channel.name, color = Yt.TextMain, fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
                             if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
@@ -2090,7 +2597,13 @@ private fun PhoneFullscreen(
     onLock: () -> Unit,
     onUnlock: () -> Unit,
     onMenu: (PhoneMenu) -> Unit,
-    onVolumeGesture: () -> Unit = {}
+    onVolumeGesture: () -> Unit = {},
+    // 焦点恢复锚点（覆盖层/菜单关闭后焦点回触发按钮）
+    listButtonFocus: FocusRequester = FocusRequester(),
+    sleepButtonFocus: FocusRequester = FocusRequester(),
+    aspectButtonFocus: FocusRequester = FocusRequester(),
+    tracksButtonFocus: FocusRequester = FocusRequester(),
+    lineButtonFocus: FocusRequester = FocusRequester()
 ) {
     // 播放意图按 playWhenReady 判断，缓冲中也能暂停、图标不误显（同单屏）
     var playIntent by remember { mutableStateOf(state.player.playWhenReady) }
@@ -2144,10 +2657,10 @@ private fun PhoneFullscreen(
                     ChannelLogo(ch, 36.dp)
                     Spacer(Modifier.width(10.dp))
                     Column {
-                        Text(
+                        MarqueeChannelName(
                             "${state.currentIndex + 1}  ${ch.name}",
-                            color = Yt.TextMain, fontSize = 16.sp, fontWeight = FontWeight.Bold,
-                            maxLines = 1
+                            color = Yt.OnDark, fontSize = 16,
+                            modifier = Modifier.widthIn(max = 260.dp)
                         )
                         NowNextText(state.epg, ch, nowSize = 12, nextSize = 11,
                             showProgress = false)
@@ -2171,17 +2684,15 @@ private fun PhoneFullscreen(
                 ) {
                     YtIconButton(onClick = onExit, modifier = Modifier.size(52.dp)) {
                         Icon(Icons.Filled.ArrowBack, contentDescription = "退出全屏",
-                            tint = Yt.BtnText, modifier = Modifier.size(28.dp))
+                            tint = Yt.OnDark, modifier = Modifier.size(28.dp))
                     }
                     state.currentChannel?.let { ch ->
                         ChannelLogo(ch, 40.dp)
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(
+                            MarqueeChannelName(
                                 "${state.currentIndex + 1}  ${ch.name}",
-                                color = Yt.OnDark, fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                color = Yt.OnDark, fontSize = 18
                             )
                             if (state.isCatchup) {
                                 Text(
@@ -2202,12 +2713,19 @@ private fun PhoneFullscreen(
                     FsButton(
                         PhoneIcons.SleepTimer,
                         if (sleepRemainMin > 0) "${sleepRemainMin}分" else "睡眠",
-                        tint = if (sleepRemainMin > 0) Yt.Accent else Yt.OnDark
+                        tint = if (sleepRemainMin > 0) Yt.Accent else Yt.OnDark,
+                        modifier = Modifier.focusRequester(sleepButtonFocus)
                     ) { onInteract(); onMenu(PhoneMenu.Sleep) }
-                    FsButton(PhoneIcons.AspectRatio, "比例") {
+                    FsButton(
+                        PhoneIcons.AspectRatio, "比例",
+                        modifier = Modifier.focusRequester(aspectButtonFocus)
+                    ) {
                         onInteract(); onMenu(PhoneMenu.Aspect)
                     }
-                    FsButton(YtIcons.Tracks, "音轨/字幕") {
+                    FsButton(
+                        YtIcons.Tracks, "音轨/字幕",
+                        modifier = Modifier.focusRequester(tracksButtonFocus)
+                    ) {
                         onInteract(); onMenu(PhoneMenu.Tracks)
                     }
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -2224,7 +2742,8 @@ private fun PhoneFullscreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    FsButton(Icons.Filled.List, "频道", modifier = Modifier.weight(1f)) {
+                    FsButton(Icons.Filled.List, "频道",
+                        modifier = Modifier.weight(1f).focusRequester(listButtonFocus)) {
                         onInteract(); onOpenList()
                     }
                     Spacer(Modifier.weight(0.35f))
@@ -2242,7 +2761,8 @@ private fun PhoneFullscreen(
                         Icon(
                             if (playIntent) YtIcons.Pause else Icons.Filled.PlayArrow,
                             contentDescription = if (playIntent) "暂停" else "播放",
-                            tint = Yt.BtnText,
+                            // 全屏透明底必须白色图标，深棕 BtnText 压画面看不清
+                            tint = Yt.OnDark,
                             modifier = Modifier.size(34.dp)
                         )
                     }
@@ -2267,7 +2787,7 @@ private fun PhoneFullscreen(
                         FsButton(
                             YtIcons.Layers,
                             "线路 ${state.currentLine + 1}/${ch.lines.size}",
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f).focusRequester(lineButtonFocus)
                         ) { onInteract(); onMenu(PhoneMenu.Line) }
                         FsButton(
                             if (state.isFavorite(ch)) Icons.Filled.Favorite
@@ -2284,6 +2804,16 @@ private fun PhoneFullscreen(
             }
         }
 
+        // 全屏回看拖动条（与控制层同显隐，位于底部按钮上方）
+        if (state.isCatchup && showControls && !locked && !listOpen) {
+            CatchupSeekBar(
+                state, onToast,
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .padding(horizontal = 28.dp, vertical = 92.dp),
+                dark = true
+            )
+        }
+
         // 锁屏：只留解锁按钮，点按画面显隐
         if (locked && showUnlock) {
             Column(
@@ -2295,7 +2825,7 @@ private fun PhoneFullscreen(
                 Icon(PhoneIcons.LockOpen, contentDescription = "解锁",
                     tint = Yt.Accent, modifier = Modifier.size(40.dp))
                 Spacer(Modifier.height(8.dp))
-                Text("点按解锁", color = Yt.BtnText, fontSize = 16.sp,
+                Text("点按解锁", color = Yt.OnDark, fontSize = 16.sp,
                     fontWeight = FontWeight.Bold)
             }
         }
@@ -2333,7 +2863,17 @@ private fun PhoneFullscreen(
                             Text("频道", color = Yt.TextMain, fontSize = 19.sp,
                                 fontWeight = FontWeight.Bold)
                             Spacer(Modifier.weight(1f))
-                            YtIconButton(onClick = onCloseList) {
+                            val listCloseFocus = remember { FocusRequester() }
+                            LaunchedEffect(listOpen) {
+                                if (listOpen) {
+                                    delay(80)
+                                    runCatching { listCloseFocus.requestFocus() }
+                                }
+                            }
+                            YtIconButton(
+                                onClick = onCloseList,
+                                modifier = Modifier.focusRequester(listCloseFocus)
+                            ) {
                                 Icon(Icons.Filled.Close, contentDescription = "关闭频道列表",
                                     tint = Yt.TextSub)
                             }
@@ -2385,7 +2925,7 @@ private fun FsButton(
     }
 }
 
-/** 底部菜单卡：画面比例 / 睡眠定时 / 线路选择 */
+/** 底部菜单卡：画面比例 / 睡眠定时 / 线路选择 / 音轨字幕（选项走 LazyColumn，线路再多不卡） */
 @Composable
 private fun PhoneMenuSheet(
     menu: PhoneMenu,
@@ -2393,21 +2933,46 @@ private fun PhoneMenuSheet(
     resizeMode: Int,
     sleepRemainMin: Int,
     onDismiss: () -> Unit,
+    onToast: (String) -> Unit = {},
     onResizeMode: (Int) -> Unit,
     onSleep: (Int) -> Unit,
     onLine: (Int) -> Unit
 ) {
+    // 音轨/字幕点击前校验轨道仍存在：菜单打开期间换台/轨道刷新后旧选项已失效
+    fun selectTrackChecked(isAudio: Boolean, opt: AppState.TrackOption) {
+        val current = if (isAudio) state.audioTracks else state.subtitleTracks
+        val stillThere = current.any {
+            it.id == opt.id && it.groupIndex == opt.groupIndex &&
+                it.trackIndex == opt.trackIndex
+        }
+        val group = state.player.currentTracks.groups.getOrNull(opt.groupIndex)
+        val playable = group != null && opt.trackIndex in 0 until group.length &&
+            group.isTrackSupported(opt.trackIndex)
+        if (!stillThere || !playable) {
+            onToast("轨道已变化，请重新打开选择")
+            onDismiss()
+            return
+        }
+        state.selectTrack(isAudio = isAudio, option = opt)
+    }
     // 遮罩是父容器（点遮罩关闭），菜单卡子级消费点击，选项点击不会被遮罩抢走
     Box(
         Modifier.fillMaxSize().background(Yt.ScrimMedium)
             .clickable { onDismiss() }
     ) {
+        val sheetFocus = remember { FocusRequester() }
+        LaunchedEffect(menu) {
+            delay(80)
+            runCatching { sheetFocus.requestFocus() }
+        }
         Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .navigationBarsPadding()
                 .padding(horizontal = 14.dp, vertical = 14.dp)
                 .clip(RoundedCornerShape(22.dp)).background(Yt.Surface)
                 .border(1.dp, Yt.Outline.copy(alpha = 0.6f), RoundedCornerShape(22.dp))
+                .focusRequester(sheetFocus)
+                .focusable()
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
@@ -2415,11 +2980,6 @@ private fun PhoneMenuSheet(
                 .padding(horizontal = 18.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Column(
-                Modifier.heightIn(max = 520.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
             Text(
                 when (menu) {
                     PhoneMenu.Aspect -> "画面比例"
@@ -2429,76 +2989,109 @@ private fun PhoneMenuSheet(
                 },
                 color = Yt.TextMain, fontSize = 18.sp, fontWeight = FontWeight.Bold
             )
-            when (menu) {
-                PhoneMenu.Aspect -> {
-                    MenuOption("适应（完整画面，可能有黑边）",
-                        resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) {
-                        onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT)
-                    }
-                    MenuOption("铺满（拉伸填满屏幕）",
-                        resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
-                        onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FILL)
-                    }
-                    MenuOption("裁剪（等比放大，裁掉边缘）",
-                        resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
-                        onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM)
-                    }
-                }
-                PhoneMenu.Sleep -> {
-                    if (sleepRemainMin > 0) {
-                        Text("已设定：约 $sleepRemainMin 分钟后暂停",
-                            color = Yt.Accent, fontSize = 14.sp)
-                    }
-                    MenuOption("关闭", sleepRemainMin == 0) { onSleep(0) }
-                    listOf(15, 30, 60, 90).forEach { minutes ->
-                        MenuOption("$minutes 分钟后暂停", false) { onSleep(minutes) }
-                    }
-                }
-                PhoneMenu.Line -> {
-                    val ch = state.currentChannel
-                    if (ch == null || ch.lines.isEmpty()) {
-                        Text("当前没有可切换的线路", color = Yt.TextSub, fontSize = 15.sp)
-                    } else {
-                        ch.lines.forEachIndexed { i, line ->
-                            MenuOption(
-                                "线路 ${i + 1}" +
-                                    (line.sourceName.takeIf { it.isNotBlank() }
-                                        ?.let { " · $it" } ?: ""),
-                                i == state.currentLine
-                            ) { onLine(i) }
+            // 大列表（线路/轨道可能很多）必须 Lazy，不用 Column+verticalScroll 全量组合
+            LazyColumn(
+                Modifier.heightIn(max = 520.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                when (menu) {
+                    PhoneMenu.Aspect -> {
+                        item {
+                            MenuOption("适应（完整画面，可能有黑边）",
+                                resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+                                onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                            }
                         }
-                    }
-                }
-                PhoneMenu.Tracks -> {
-                    Text("音轨", color = Yt.Accent, fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold)
-                    if (state.audioTracks.isEmpty()) {
-                        Text("当前频道没有可选音轨（或还没加载出来）",
-                            color = Yt.TextSub, fontSize = 14.sp)
-                    } else {
-                        state.audioTracks.forEach { opt ->
-                            MenuOption(opt.label, opt.selected) {
-                                state.selectTrack(isAudio = true, option = opt)
+                        item {
+                            MenuOption("铺满（拉伸填满屏幕）",
+                                resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
+                                onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FILL)
+                            }
+                        }
+                        item {
+                            MenuOption("裁剪（等比放大，裁掉边缘）",
+                                resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
+                                onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM)
                             }
                         }
                     }
-                    Text("字幕", color = Yt.Accent, fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold)
-                    if (state.subtitleTracks.isEmpty()) {
-                        Text("当前频道没有字幕轨", color = Yt.TextSub, fontSize = 14.sp)
-                    } else {
-                        MenuOption("关闭字幕", state.subtitlesOff) {
-                            state.selectTrack(isAudio = false, option = null)
+                    PhoneMenu.Sleep -> {
+                        if (sleepRemainMin > 0) {
+                            item {
+                                Text("已设定：约 $sleepRemainMin 分钟后暂停",
+                                    color = Yt.Accent, fontSize = 14.sp)
+                            }
                         }
-                        state.subtitleTracks.forEach { opt ->
-                            MenuOption(opt.label, opt.selected && !state.subtitlesOff) {
-                                state.selectTrack(isAudio = false, option = opt)
+                        item { MenuOption("关闭", sleepRemainMin == 0) { onSleep(0) } }
+                        items(listOf(15, 30, 60, 90), key = { it }) { minutes ->
+                            MenuOption("$minutes 分钟后暂停", false) { onSleep(minutes) }
+                        }
+                    }
+                    PhoneMenu.Line -> {
+                        val ch = state.currentChannel
+                        if (ch == null || ch.lines.isEmpty()) {
+                            item {
+                                Text("当前没有可切换的线路", color = Yt.TextSub, fontSize = 15.sp)
+                            }
+                        } else {
+                            itemsIndexed(ch.lines, key = { i, _ -> i }) { i, line ->
+                                MenuOption(
+                                    "线路 ${i + 1}" +
+                                        (line.sourceName.takeIf { it.isNotBlank() }
+                                            ?.let { " · $it" } ?: ""),
+                                    i == state.currentLine
+                                ) { onLine(i) }
                             }
                         }
                     }
-                    Text("选择会按频道记住", color = Yt.TextSub, fontSize = 13.sp)
+                    PhoneMenu.Tracks -> {
+                        item {
+                            Text("音轨", color = Yt.Accent, fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold)
+                        }
+                        if (state.audioTracks.isEmpty()) {
+                            item {
+                                Text("当前频道没有可选音轨（或还没加载出来）",
+                                    color = Yt.TextSub, fontSize = 14.sp)
+                            }
+                        } else {
+                            items(
+                                state.audioTracks,
+                                key = { "a" + it.groupIndex + "#" + it.trackIndex + "#" + it.id }
+                            ) { opt ->
+                                MenuOption(opt.label, opt.selected) {
+                                    selectTrackChecked(isAudio = true, opt = opt)
+                                }
+                            }
+                        }
+                        item {
+                            Text("字幕", color = Yt.Accent, fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold)
+                        }
+                        if (state.subtitleTracks.isEmpty()) {
+                            item {
+                                Text("当前频道没有字幕轨", color = Yt.TextSub, fontSize = 14.sp)
+                            }
+                        } else {
+                            item {
+                                MenuOption("关闭字幕", state.subtitlesOff) {
+                                    state.selectTrack(isAudio = false, option = null)
+                                }
+                            }
+                            items(
+                                state.subtitleTracks,
+                                key = { "s" + it.groupIndex + "#" + it.trackIndex + "#" + it.id }
+                            ) { opt ->
+                                MenuOption(opt.label, opt.selected && !state.subtitlesOff) {
+                                    selectTrackChecked(isAudio = false, opt = opt)
+                                }
+                            }
+                        }
+                        item {
+                            Text("选择会按频道记住", color = Yt.TextSub, fontSize = 13.sp)
+                        }
+                    }
                 }
-            }
             }
         }
     }
@@ -2775,7 +3368,7 @@ private fun PhoneChannelMenuDialog(
                 Column(Modifier.weight(1f)) {
                     Text(channel.name, color = Yt.TextMain, fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(channel.group, color = Yt.TextSub, fontSize = 13.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
@@ -2812,10 +3405,8 @@ private fun PhoneChannelMenuDialog(
             }
             if (state.pinEnabled) {
                 val isLockedChannel = state.lockedChannels.contains(channel.key)
-                MenuOption(
-                    if (isLockedChannel) "解锁频道" else "锁定频道",
-                    selected = isLockedChannel
-                ) {
+                var showUnlockPin by remember(channel.key) { mutableStateOf(false) }
+                fun doToggleLocked() {
                     state.toggleLockedChannel(channel)
                     onToast(
                         if (state.lockedChannels.contains(channel.key)) {
@@ -2825,6 +3416,35 @@ private fun PhoneChannelMenuDialog(
                         }
                     )
                     onDismiss()
+                }
+                MenuOption(
+                    if (isLockedChannel) "解锁频道" else "锁定频道",
+                    selected = isLockedChannel
+                ) {
+                    // 解锁类操作必须验 PIN：未解锁会话里长按不能直接解开家长锁
+                    if (isLockedChannel && !state.sessionUnlocked) {
+                        showUnlockPin = true
+                    } else {
+                        doToggleLocked()
+                    }
+                }
+                if (showUnlockPin) {
+                    PhonePinDialog(
+                        title = "家长锁",
+                        subtitle = "解锁「${channel.name}」前请输入 PIN。",
+                        onCancel = { showUnlockPin = false },
+                        onPin = { pin ->
+                            if (state.verifyPin(pin)) {
+                                showUnlockPin = false
+                                doToggleLocked()
+                                null
+                            } else {
+                                state.pinLockRemainingSec().takeIf { it > 0 }
+                                    ?.let { "尝试次数过多，请 $it 秒后再试" }
+                                    ?: "PIN 不正确，请重试"
+                            }
+                        }
+                    )
                 }
             }
         }
@@ -2841,14 +3461,25 @@ private fun PhoneProgrammeResults(
 ) {
     var hits by remember { mutableStateOf<List<ProgrammeHit>>(emptyList()) }
     var searching by remember { mutableStateOf(true) }
+    // 代次计数：新查询使旧任务失效，即使旧搜索在后台跑完也不许回写结果
+    var searchGeneration by remember { mutableIntStateOf(0) }
     LaunchedEffect(query, state.epg) {
+        val generation = ++searchGeneration
+        val snapshot = query
         searching = true // 防抖期间显示搜索中，不误报没搜到
         hits = emptyList()
-        delay(300) // 防抖：逐字输入不逐字全量搜索
-        hits = withContext(Dispatchers.Default) {
-            runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(30)
+        delay(300) // 防抖：逐字输入不逐字全量搜索；新输入会取消本协程
+        currentCoroutineContext().ensureActive()
+        val result = withContext(Dispatchers.Default) {
+            // searchProgrammes 是同步 CPU 活不可中断，靠代次校验丢弃过期结果
+            runCatching { state.searchProgrammes(snapshot) }
+                .getOrDefault(emptyList()).take(30)
         }
-        searching = false
+        currentCoroutineContext().ensureActive()
+        if (generation == searchGeneration && snapshot == query) {
+            hits = result
+            searching = false
+        }
     }
     Text(
         "节目",

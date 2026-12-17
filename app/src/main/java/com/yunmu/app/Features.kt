@@ -9,8 +9,8 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 纯逻辑：回看（Catchup）、PIN 锁、节目搜索、版本更新检查。
- * 本文件不做网络请求、不写日志。
+ * 纯逻辑为主：回看（Catchup）、PIN 锁、节目搜索、版本更新检查。
+ * 除 UpdateCheck.checkParallel（并行拉端点，须 IO 线程调用）外不做网络请求、不写日志。
  */
 
 /** 回看地址构造：按 m3u 的 catchup / catchup-source / catchup-type 约定生成回看 URL */
@@ -120,8 +120,18 @@ object Catchup {
     }
 }
 
-/** 4 位 PIN 锁：只存加盐 SHA-256 哈希，不存明文 PIN */
+/**
+ * 4 位 PIN 锁：只存加盐慢哈希，不存明文 PIN。
+ * 慢哈希为多轮迭代 SHA-256（minSdk 23 无 PBKDF2WithHmacSHA256，故手写迭代；
+ * 4 位 PIN 空间只有 1 万，慢哈希主要抬高离线穷举成本，配合失败锁定）。
+ * 新哈希带 v2: 前缀与轮数；旧版单轮哈希仍可验证（verify 自动兼容），
+ * 用户下次改 PIN 时自动升级为新格式。
+ */
 object PinLock {
+
+    /** 迭代轮数：电视 CPU 上单次验证约几十毫秒量级，离线穷举成本放大同倍数 */
+    const val HASH_ROUNDS = 60_000
+    private const val HASH_PREFIX = "v2:"
 
     fun isValidPin(pin: String): Boolean =
         pin.length == 4 && pin.all { it in '0'..'9' }
@@ -134,16 +144,44 @@ object PinLock {
     }
 
     fun hash(pin: String, salt: String): String =
+        HASH_PREFIX + HASH_ROUNDS + ":" + iteratedHash(pin, salt, HASH_ROUNDS)
+
+    private fun iteratedHash(pin: String, salt: String, rounds: Int): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        var current = digest.digest("$salt:$pin".toByteArray(Charsets.UTF_8))
+        val saltBytes = salt.toByteArray(Charsets.UTF_8)
+        repeat((rounds - 1).coerceAtLeast(0)) {
+            digest.reset()
+            digest.update(current)
+            digest.update(saltBytes)
+            current = digest.digest()
+        }
+        return current.toHex()
+    }
+
+    /** 旧版单轮哈希（仅 verify 兼容旧存量，不再新写） */
+    private fun legacyHash(pin: String, salt: String): String =
         MessageDigest.getInstance("SHA-256")
             .digest("$salt:$pin".toByteArray(Charsets.UTF_8))
             .toHex()
 
-    /** 恒定时间比较，避免逐字符比较泄露匹配长度 */
+    /** 恒定时间比较，避免逐字符比较泄露匹配长度；兼容 v2 多轮与旧版单轮 */
     fun verify(pin: String, salt: String, expectedHash: String): Boolean {
         if (expectedHash.isBlank()) return false
-        val actual = hash(pin, salt).toByteArray(Charsets.UTF_8)
-        val expected = expectedHash.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8)
-        return MessageDigest.isEqual(actual, expected)
+        val expected = expectedHash.trim()
+        val actual = if (expected.startsWith(HASH_PREFIX)) {
+            // 格式 v2:<轮数>:<hex>，轮数以存储值为准（将来调轮数不影响旧哈希验证）
+            val rounds = expected.removePrefix(HASH_PREFIX)
+                .substringBefore(':').toIntOrNull()
+                ?.takeIf { it in 1..1_000_000 } ?: return false
+            HASH_PREFIX + rounds + ":" + iteratedHash(pin, salt, rounds)
+        } else {
+            legacyHash(pin, salt)
+        }
+        return MessageDigest.isEqual(
+            actual.toByteArray(Charsets.UTF_8),
+            expected.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8)
+        )
     }
 
     private fun ByteArray.toHex(): String =
@@ -210,15 +248,21 @@ object UpdateCheck {
         val isNewer: Boolean
     )
 
+    /** repo 只允许 owner/repo 形式，防拼出指向其他路径的地址 */
+    private fun safeRepo(repo: String): String {
+        val r = repo.trim().trim('/')
+        return if (Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").matches(r)) r else REPO
+    }
+
     fun latestReleaseUrl(repo: String = REPO): String =
-        "https://api.github.com/repos/${repo.trim().trim('/')}/releases/latest"
+        "https://api.github.com/repos/${safeRepo(repo)}/releases/latest"
 
     /**
      * 更新检查端点兜底链（v0.5.8）：api.github.com 国内常连不上，
      * 先试仓库 version.json 的 jsDelivr 镜像（国内可达），最后试 GitHub API。
      */
     fun endpoints(repo: String = REPO): List<String> {
-        val r = repo.trim().trim('/')
+        val r = safeRepo(repo)
         return listOf(
             "https://cdn.jsdelivr.net/gh/$r@main/version.json",
             "https://fastly.jsdelivr.net/gh/$r@main/version.json",
@@ -237,11 +281,11 @@ object UpdateCheck {
             tag = tag,
             name = root.optString("name").trim().ifBlank { "云幕直播 $tag" },
             notes = root.optString("notes"),
-            // 下载/发布页地址只允许 https，防 version.json 被篡改指向 http 钓鱼页
+            // 下载/发布页地址只允许 github 域 https，防 version.json 被篡改指向钓鱼页
             htmlUrl = listOf(
                 root.optString("url").trim(),
                 root.optString("downloadUrl").trim()
-            ).firstOrNull { it.startsWith("https://") }
+            ).firstOrNull { isAllowedReleaseUrl(it) }
                 ?: "https://github.com/$REPO/releases",
             isNewer = isNewerVersion(tag, currentVersion)
         )
@@ -287,10 +331,90 @@ object UpdateCheck {
             name = root.optString("name").trim().ifBlank { tag },
             notes = root.optString("body"),
             htmlUrl = root.optString("html_url").trim()
-                .takeIf { it.startsWith("https://") }
+                .takeIf { isAllowedReleaseUrl(it) }
                 ?: "https://github.com/$REPO/releases",
             isNewer = isNewerVersion(tag, currentVersion)
         )
+    }
+
+    /**
+     * 发布页/下载地址域名白名单：只允许 github.com 及其子域的 https 地址。
+     * version.json 在镜像 CDN 上，内容被篡改时也不能把用户引到第三方下载页。
+     */
+    fun isAllowedReleaseUrl(url: String): Boolean {
+        val parsed = runCatching { java.net.URL(url.trim()) }.getOrNull() ?: return false
+        if (parsed.protocol != "https") return false
+        val host = parsed.host.lowercase(Locale.ROOT)
+        return host == "github.com" || host.endsWith(".github.com") ||
+            host == "githubusercontent.com" || host.endsWith(".githubusercontent.com")
+    }
+
+    /** 是否为降级（目标版本低于当前）：更新检查永不提示/接受降级 */
+    fun isDowngrade(target: String, current: String): Boolean =
+        isNewerVersion(current, target)
+
+    /**
+     * 从多端点结果里挑可接受的最高版本：只接受严格高于当前版本的，
+     * 镜像返回旧版/降级一律忽略；无可接受返回 null。
+     */
+    fun pickAcceptable(releases: List<Release>, currentVersion: String): Release? =
+        releases.filter { isNewerVersion(it.tag, currentVersion) }
+            .maxWithOrNull { a, b ->
+                when {
+                    isNewerVersion(a.tag, b.tag) -> 1
+                    isNewerVersion(b.tag, a.tag) -> -1
+                    else -> 0
+                }
+            }
+
+    /** 并行检查结果：可接受的新版（无则 null）+ 各端点错误文案 */
+    data class CheckResult(val release: Release?, val errors: List<String>)
+
+    /**
+     * 并行查全部端点（镜像 + GitHub API 同时发），取可接受的最高版本。
+     * 串行逐个试时被墙端点要等满超时才轮到镜像；并行总时长≈最慢一个端点。
+     * 本函数做网络请求，调用方须在 IO 线程调用。降级结果不返回。
+     */
+    fun checkParallel(
+        currentVersion: String,
+        userAgent: String,
+        repo: String = REPO,
+        timeoutMs: Long = 35_000L
+    ): CheckResult {
+        val urls = endpoints(repo)
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(urls.size) { r ->
+            Thread(r, "update-check").apply { isDaemon = true }
+        }
+        try {
+            val futures = urls.map { url ->
+                executor.submit<Release?> {
+                    val json = Fetcher.fetchTextWithHeaders(
+                        url, userAgent,
+                        mapOf("Accept" to "application/vnd.github+json")
+                    )
+                    parseEndpoint(url, json, currentVersion)
+                        ?: throw IllegalStateException("HTTP 404（无版本信息）")
+                }
+            }
+            val releases = mutableListOf<Release>()
+            val errors = mutableListOf<String>()
+            val deadline = System.currentTimeMillis() + timeoutMs
+            for (future in futures) {
+                val remaining = deadline - System.currentTimeMillis()
+                try {
+                    if (remaining <= 0) throw java.util.concurrent.TimeoutException()
+                    future.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
+                        ?.let { releases += it }
+                } catch (e: Exception) {
+                    future.cancel(true)
+                    val cause = (e as? java.util.concurrent.ExecutionException)?.cause ?: e
+                    errors += FetchErrors.describe(cause)
+                }
+            }
+            return CheckResult(pickAcceptable(releases, currentVersion), errors)
+        } finally {
+            executor.shutdownNow()
+        }
     }
 
     private fun segments(version: String): List<Int> =
