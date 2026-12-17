@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+
 package com.yunmu.app
 
 import android.view.KeyEvent
@@ -15,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -116,8 +120,11 @@ fun TvApp(state: AppState, activity: MainActivity) {
     var muted by remember { mutableStateOf(false) }
     var aspectMode by remember { mutableIntStateOf(state.store.tvAspectMode) }
     var panelTimeoutSec by remember { mutableIntStateOf(state.store.tvPanelTimeoutSec) }
-    var prevIndex by remember { mutableIntStateOf(-1) }
-    var lastIndex by remember { mutableIntStateOf(-1) }
+    // 回切记频道 key 不记下标，刷新重排后按 key 重新找位置
+    var previousChannelKey by remember { mutableStateOf<String?>(null) }
+    var lastChannelKey by remember { mutableStateOf<String?>(null) }
+    val emptyStateFocus = remember { FocusRequester() }
+    val failureFocus = remember { FocusRequester() }
     var lastInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var panelDialogOpen by remember { mutableStateOf(false) }
     var panelDialogCloseTick by remember { mutableIntStateOf(0) }
@@ -144,10 +151,16 @@ fun TvApp(state: AppState, activity: MainActivity) {
         showToast(if (muted) "已静音" else "已恢复声音")
     }
     fun recallPrevious() {
-        if (prevIndex in state.channels.indices && prevIndex != state.currentIndex) {
-            state.playChannelAt(prevIndex)
-        } else {
+        val key = previousChannelKey
+        if (key == null) {
             showToast("还没有上一频道")
+            return
+        }
+        val idx = state.channels.indexOfFirst { it.key == key }
+        when {
+            idx < 0 -> showToast("上一频道已不在当前订阅源中")
+            idx == state.currentIndex -> showToast("还没有上一频道")
+            else -> state.playChannelAt(idx)
         }
     }
     // 设置页家长锁门控：锁定且本次未解锁时先输 PIN，成功才进设置
@@ -179,11 +192,28 @@ fun TvApp(state: AppState, activity: MainActivity) {
     val anyOverlay = showPanel || showToolbar || showSettings || showDetail ||
         showExit || showTracks || showGuide
 
-    // 记录上一频道（回切用）
-    LaunchedEffect(state.currentIndex) {
-        if (state.currentIndex >= 0 && state.currentIndex != lastIndex) {
-            if (lastIndex >= 0) prevIndex = lastIndex
-            lastIndex = state.currentIndex
+    // 记录上一频道（回切用，按 key 记录）
+    LaunchedEffect(state.currentChannel?.key) {
+        val curKey = state.currentChannel?.key
+        if (curKey != null && curKey != lastChannelKey) {
+            if (lastChannelKey != null) previousChannelKey = lastChannelKey
+            lastChannelKey = curKey
+        }
+    }
+    // 无订阅/加载失败卡出现时初始聚焦其按钮，遥控器确认键可直接操作
+    val showEmptyCard = (state.noSources || state.loadFailed) &&
+        state.channels.isEmpty() && !state.loading && !showSettings
+    LaunchedEffect(showEmptyCard) {
+        if (showEmptyCard) {
+            delay(80)
+            runCatching { emptyStateFocus.requestFocus() }
+        }
+    }
+    // 播放失败卡出现（且无覆盖层遮挡）时初始聚焦「重试本线路」
+    LaunchedEffect(state.playError, anyOverlay) {
+        if (state.playError != null && !anyOverlay) {
+            delay(80)
+            runCatching { failureFocus.requestFocus() }
         }
     }
     // Toast 自动消失
@@ -209,9 +239,10 @@ fun TvApp(state: AppState, activity: MainActivity) {
     LaunchedEffect(state.lockRequestEvent) {
         if (state.lockRequestEvent > 0) showLockPin = true
     }
-    // 面板无操作自动关闭（时长可在设置里调，0 = 不自动关闭；节目指南打开时暂停）
-    LaunchedEffect(showPanel, lastInteraction, panelTimeoutSec, showGuide) {
-        if (showPanel && !showGuide && panelTimeoutSec > 0) {
+    // 面板无操作自动关闭（时长可在设置里调，0 = 不自动关闭；
+    // 节目指南或搜索弹窗打开/有搜索词时暂停，搜索中不被自动关掉）
+    LaunchedEffect(showPanel, lastInteraction, panelTimeoutSec, showGuide, panelDialogOpen) {
+        if (showPanel && !showGuide && !panelDialogOpen && panelTimeoutSec > 0) {
             delay(panelTimeoutSec * 1000L)
             if (System.currentTimeMillis() - lastInteraction >= panelTimeoutSec * 1000L) {
                 showPanel = false
@@ -396,20 +427,50 @@ fun TvApp(state: AppState, activity: MainActivity) {
             }
         }
 
-        // 无订阅源引导 / 订阅加载失败
-        if ((state.noSources || state.loadFailed) && state.channels.isEmpty() && !state.loading && !showSettings) {
-            Box(Modifier.align(Alignment.Center).width(620.dp)) {
-                EmptyState(
-                    icon = if (state.noSources) YtIcons.Layers else Icons.Filled.Warning,
-                    title = if (state.noSources) "还没有订阅源" else "订阅源加载失败",
-                    message = if (state.noSources)
+        // 无订阅源引导 / 订阅加载失败（内联卡片：按钮可挂初始焦点请求器）
+        if (showEmptyCard) {
+            Column(
+                Modifier.align(Alignment.Center).width(620.dp)
+                    .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+                    .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
+                    .padding(32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Icon(
+                    if (state.noSources) YtIcons.Layers else Icons.Filled.Warning,
+                    contentDescription = null, tint = Yt.Accent,
+                    modifier = Modifier.size(54.dp)
+                )
+                Text(
+                    if (state.noSources) "还没有订阅源" else "订阅源加载失败",
+                    color = Yt.TextMain, fontSize = 27.sp, fontWeight = FontWeight.Bold
+                )
+                Text(
+                    if (state.noSources)
                         "本应用不提供内容。请点下方按钮进入设置「订阅源」，添加自己的 M3U/TXT 地址，" +
                             "例如 https://example.com/iptv.m3u，保存后即可观看。"
                     else state.status + "\n按 ↓ 打开工具条进「设置」修改订阅地址，或检查电视网络后重试。",
-                    actionLabel = if (state.noSources) "去添加订阅源" else "重试",
-                    onAction = { if (state.noSources) requestSettings() else state.refresh() },
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+                    color = Yt.TextSub, fontSize = 20.sp
                 )
+                Spacer(Modifier.height(6.dp))
+                YtPrimaryButton(
+                    onClick = { if (state.noSources) requestSettings() else state.refresh() },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.focusRequester(emptyStateFocus)
+                        .focusProperties {
+                            // 单按钮卡：四向不逃逸到画面其他可聚焦项
+                            left = FocusRequester.Cancel
+                            right = FocusRequester.Cancel
+                            up = FocusRequester.Cancel
+                            down = FocusRequester.Cancel
+                        }
+                ) {
+                    Text(
+                        if (state.noSources) "去添加订阅源" else "重试",
+                        fontSize = 21.sp, fontWeight = FontWeight.Bold
+                    )
+                }
             }
         }
 
@@ -454,19 +515,32 @@ fun TvApp(state: AppState, activity: MainActivity) {
                         color = Yt.TextSub, fontSize = 19.sp
                     )
                     Spacer(Modifier.height(24.dp))
+                    val hasMultiLines = (state.currentChannel?.lines?.size ?: 0) > 1
                     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                         YtPrimaryButton(
                             onClick = { state.retryCurrent() },
-                            shape = RoundedCornerShape(14.dp)
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.focusRequester(failureFocus)
+                                .focusProperties {
+                                    left = FocusRequester.Cancel
+                                    up = FocusRequester.Cancel
+                                    down = FocusRequester.Cancel
+                                    if (!hasMultiLines) right = FocusRequester.Cancel
+                                }
                         ) {
                             Icon(Icons.Filled.Refresh, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text("重试本线路", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                         }
-                        if ((state.currentChannel?.lines?.size ?: 0) > 1) {
+                        if (hasMultiLines) {
                             YtSecondaryButton(
                                 onClick = { state.nextLine() },
-                                shape = RoundedCornerShape(14.dp)
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.focusProperties {
+                                    right = FocusRequester.Cancel
+                                    up = FocusRequester.Cancel
+                                    down = FocusRequester.Cancel
+                                }
                             ) {
                                 Text("切换线路", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                             }
@@ -515,7 +589,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 state = state,
                 muted = muted,
                 aspectLabel = aspectLabel(aspectMode),
-                prevName = state.channels.getOrNull(prevIndex)?.name,
+                prevName = state.channels.firstOrNull { it.key == previousChannelKey }?.name,
                 showMore = showMoreTools,
                 onMoreChange = { showMoreTools = it },
                 onInteraction = { touch() },
@@ -595,7 +669,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                         state.unlockAndPlayPending()
                         null
                     } else {
-                        "PIN 不正确，请重试"
+                        state.pinLockRemainingSec().takeIf { it > 0 }?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
                     }
                 }
             )
@@ -617,7 +691,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                         showSettings = true
                         null
                     } else {
-                        "PIN 不正确，请重试"
+                        state.pinLockRemainingSec().takeIf { it > 0 }?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
                     }
                 }
             )
@@ -779,15 +853,26 @@ private fun DetailRow(label: String, value: String) {
 /** 音轨/字幕选择弹窗：方向键移动、确认选择、返回关闭，选择按频道记住 */
 @Composable
 private fun TvTrackDialog(state: AppState, onClose: () -> Unit) {
+    // 初始焦点：第一个音轨选项；无音轨则字幕首项，再无则关闭按钮
+    val initialFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { initialFocus.requestFocus() }
+    }
+    val hasAudio = state.audioTracks.isNotEmpty()
+    val hasSubtitles = state.subtitleTracks.isNotEmpty()
     Box(
         Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
         contentAlignment = Alignment.Center
     ) {
         Column(
             Modifier.width(560.dp)
+                // 轨道多时限高滚动，弹窗不超出电视画面、末项可达
+                .heightIn(max = 500.dp)
                 .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
                 .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
-                .padding(26.dp),
+                .padding(26.dp)
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("音轨 / 字幕", color = Yt.TextMain, fontSize = 24.sp,
@@ -800,8 +885,16 @@ private fun TvTrackDialog(state: AppState, onClose: () -> Unit) {
                 Text("当前频道没有可选音轨（或还没加载出来）。",
                     color = Yt.TextSub, fontSize = 19.sp)
             } else {
-                state.audioTracks.forEach { opt ->
-                    TvTrackOption(opt.label, opt.selected) {
+                state.audioTracks.forEachIndexed { idx, opt ->
+                    TvTrackOption(
+                        opt.label, opt.selected,
+                        modifier = if (idx == 0) {
+                            Modifier.focusRequester(initialFocus)
+                        } else {
+                            Modifier
+                        },
+                        cancelUp = idx == 0
+                    ) {
                         state.selectTrack(isAudio = true, option = opt)
                     }
                 }
@@ -811,7 +904,15 @@ private fun TvTrackDialog(state: AppState, onClose: () -> Unit) {
             if (state.subtitleTracks.isEmpty()) {
                 Text("当前频道没有字幕轨。", color = Yt.TextSub, fontSize = 19.sp)
             } else {
-                TvTrackOption("关闭字幕", state.subtitlesOff) {
+                TvTrackOption(
+                    "关闭字幕", state.subtitlesOff,
+                    modifier = if (!hasAudio) {
+                        Modifier.focusRequester(initialFocus)
+                    } else {
+                        Modifier
+                    },
+                    cancelUp = !hasAudio
+                ) {
                     state.selectTrack(isAudio = false, option = null)
                 }
                 state.subtitleTracks.forEach { opt ->
@@ -821,7 +922,21 @@ private fun TvTrackDialog(state: AppState, onClose: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(8.dp))
-            YtSecondaryButton(onClick = onClose, shape = RoundedCornerShape(14.dp)) {
+            YtSecondaryButton(
+                onClick = onClose,
+                shape = RoundedCornerShape(14.dp),
+                modifier = (if (!hasAudio && !hasSubtitles) {
+                    Modifier.focusRequester(initialFocus)
+                } else {
+                    Modifier
+                }).focusProperties {
+                    // 关闭在最底部：左/右/下不逃逸，上回选项列
+                    left = FocusRequester.Cancel
+                    right = FocusRequester.Cancel
+                    down = FocusRequester.Cancel
+                    if (!hasAudio && !hasSubtitles) up = FocusRequester.Cancel
+                }
+            ) {
                 Text("关闭", fontSize = 20.sp, fontWeight = FontWeight.Bold)
             }
         }
@@ -829,10 +944,22 @@ private fun TvTrackDialog(state: AppState, onClose: () -> Unit) {
 }
 
 @Composable
-private fun TvTrackOption(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun TvTrackOption(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    cancelUp: Boolean = false,
+    onClick: () -> Unit
+) {
     var focused by remember { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth()
+        modifier.fillMaxWidth()
+            .focusProperties {
+                // 单列选项：左/右不逃逸到弹窗外，首项上键留在原地
+                left = FocusRequester.Cancel
+                right = FocusRequester.Cancel
+                if (cancelUp) up = FocusRequester.Cancel
+            }
             .clip(RoundedCornerShape(14.dp))
             .background(if (focused || selected) Yt.Selected else Yt.BtnBg)
             .border(
@@ -1173,7 +1300,8 @@ private fun TvPlaybackToolbar(
                                 TvToolButton(
                                     icon = icon, label = label,
                                     cancelLeft = colIdx == 0,
-                                    cancelRight = colIdx == 2,
+                                    // 末行不满 3 个时行尾右键同样不逃逸
+                                    cancelRight = colIdx == rowItems.lastIndex,
                                     cancelUp = rowIdx == 0,
                                     modifier = Modifier.weight(1f)
                                         .then(
@@ -1189,7 +1317,15 @@ private fun TvPlaybackToolbar(
                             repeat(3 - rowItems.size) { Spacer(Modifier.weight(1f)) }
                         }
                     }
-                    YtSecondaryButton(onClick = { onMoreChange(false) }) {
+                    YtSecondaryButton(
+                        onClick = { onMoreChange(false) },
+                        modifier = Modifier.focusProperties {
+                            // 关闭在网格下方：左/右/下不逃逸到工具条，上回网格
+                            left = FocusRequester.Cancel
+                            right = FocusRequester.Cancel
+                            down = FocusRequester.Cancel
+                        }
+                    ) {
                         Text("关闭", fontSize = 19.sp, fontWeight = FontWeight.Bold)
                     }
                 }
@@ -1549,19 +1685,35 @@ private fun TvChannelPanel(
                             unfocusedContainerColor = Yt.Card
                         ),
                         modifier = Modifier.fillMaxWidth().focusRequester(fieldFocus)
+                            .focusProperties {
+                                // 焦点只在弹窗内：左/右/上不逃逸，下到按钮行
+                                left = FocusRequester.Cancel
+                                right = FocusRequester.Cancel
+                                up = FocusRequester.Cancel
+                            }
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        YtPrimaryButton(onClick = {
-                            showSearch = false
-                            focusedIndex = visible.firstOrNull()?.first ?: focusedIndex
-                            scope.launch { delay(80); focusChannelList() }
-                        }) {
+                        YtPrimaryButton(
+                            onClick = {
+                                showSearch = false
+                                focusedIndex = visible.firstOrNull()?.first ?: focusedIndex
+                                scope.launch { delay(80); focusChannelList() }
+                            },
+                            modifier = Modifier.focusProperties {
+                                left = FocusRequester.Cancel
+                                down = FocusRequester.Cancel
+                            }
+                        ) {
                             Text("查看结果", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                         }
                         YtSecondaryButton(
                             onClick = {
                                 query = ""; showSearch = false
                                 scope.launch { delay(80); focusGroup(-1) }
+                            },
+                            modifier = Modifier.focusProperties {
+                                right = FocusRequester.Cancel
+                                down = FocusRequester.Cancel
                             }
                         ) {
                             Text("清除搜索", fontSize = 20.sp, fontWeight = FontWeight.Bold)

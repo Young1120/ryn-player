@@ -1,11 +1,13 @@
 package com.yunmu.app
 
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -17,7 +19,9 @@ import java.security.SecureRandom
  * - 仅用户在设置里主动点「扫码添加」时启动，随机端口 + 一次性令牌（URL 参数）；
  * - 5 分钟超时或成功收到一次后自动关闭，不常驻；
  * - 只提供一个表单页，只收订阅名+地址并校验 http/https，不暴露其他任何功能与数据；
- * - 请求体限长，令牌恒定时间比较，响应带 no-store/nosniff。
+ * - 只绑局域网 IP（不监听所有网卡），单连接有总截止时间，慢发请求头也占不住服务；
+ * - 请求行+请求头限行数/单行长度/总字节，请求体限长，令牌恒定时间比较，
+ *   响应带 no-store/nosniff。
  */
 class PushServer(
     private val onReceived: (name: String, url: String) -> Unit,
@@ -39,7 +43,8 @@ class PushServer(
         val token = ByteArray(9).also { SecureRandom().nextBytes(it) }
             .joinToString("") { "%02x".format(it) }
         val socket = try {
-            ServerSocket(0).apply { soTimeout = 1000 }
+            // 只绑选定的局域网 IP，不监听所有网卡（如蜂窝/VPN 接口）
+            ServerSocket(0, 50, InetAddress.getByName(ip)).apply { soTimeout = 1000 }
         } catch (_: Exception) {
             return null
         }
@@ -53,12 +58,18 @@ class PushServer(
                 while (running && System.currentTimeMillis() < deadline) {
                     val client = try {
                         socket.accept()
-                    } catch (_: java.net.SocketTimeoutException) {
+                    } catch (_: SocketTimeoutException) {
                         continue
                     } catch (_: Exception) {
                         break
                     }
-                    val done = runCatching { handle(client, token) }.getOrDefault(false)
+                    // 单连接总截止：不超过服务期限，且自身最多占用 CONNECTION_TIMEOUT_MS，
+                    // 慢发请求头/请求体无法把单线程服务拖到 5 分钟期限之后
+                    val connDeadline = minOf(
+                        deadline, System.currentTimeMillis() + CONNECTION_TIMEOUT_MS
+                    )
+                    val done = runCatching { handle(client, token, connDeadline) }
+                        .getOrDefault(false)
                     if (done) {
                         closeReason = "已收到订阅"
                         break
@@ -84,23 +95,77 @@ class PushServer(
         thread?.interrupt()
     }
 
-    /** 处理一个连接；返回 true 表示已成功收到订阅，服务应关闭。 */
-    private fun handle(client: Socket, token: String): Boolean {
+    /**
+     * 处理一个连接；返回 true 表示已成功收到订阅，服务应关闭。
+     * [deadline] 为本连接的总截止时间（毫秒时间戳），读请求头/请求体全程受其约束。
+     */
+    private fun handle(client: Socket, token: String, deadline: Long): Boolean {
         client.use { sock ->
-            sock.soTimeout = 5000
-            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
-            val requestLine = reader.readLine() ?: return false
-            val parts = requestLine.split(" ")
-            if (parts.size < 2) return false
-            val method = parts[0]
-            val path = parts[1]
-            var contentLength = 0
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-                if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+            val input = BufferedInputStream(sock.getInputStream())
+            val out = sock.getOutputStream()
+            fun respond(code: Int, body: String) {
+                val bytes = body.toByteArray(Charsets.UTF_8)
+                val reason = when (code) {
+                    200 -> "OK"; 400 -> "Bad Request"; 403 -> "Forbidden"
+                    404 -> "Not Found"; else -> "Error"
                 }
+                val head = "HTTP/1.1 $code $reason\r\n" +
+                    "Content-Type: text/html; charset=utf-8\r\n" +
+                    "Content-Length: ${bytes.size}\r\nCache-Control: no-store\r\n" +
+                    "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.UTF_8))
+                out.write(bytes)
+                out.flush()
+            }
+            // 每次读前按剩余总时限收紧 soTimeout：既防单次读无限等，
+            // 也防慢发字节反复重置超时把连接拖过总截止时间
+            fun refreshTimeout() {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining <= 0) throw SocketTimeoutException("连接已超时")
+                sock.soTimeout = minOf(remaining, READ_TIMEOUT_MS).toInt().coerceAtLeast(1)
+            }
+            // 逐字节读一行并在读的过程中限长，避免无换行的超长行先吃光内存再被拒；
+            // 请求行与请求头共用 headerBytes 总量计数
+            var headerBytes = 0
+            fun readHeaderLine(): String? {
+                val line = ByteArrayOutputStream()
+                while (true) {
+                    refreshTimeout()
+                    val b = input.read()
+                    if (b < 0) {
+                        return if (line.size() == 0) null
+                        else String(line.toByteArray(), Charsets.UTF_8).removeSuffix("\r")
+                    }
+                    if (++headerBytes > MAX_HEADER_BYTES) throw HeaderTooLargeException()
+                    if (b == '\n'.code) break
+                    if (line.size() >= MAX_HEADER_LINE_BYTES) throw HeaderTooLargeException()
+                    line.write(b)
+                }
+                return String(line.toByteArray(), Charsets.UTF_8).removeSuffix("\r")
+            }
+            var method = ""
+            var path = ""
+            var contentLength = 0
+            try {
+                val requestLine = readHeaderLine() ?: return false
+                val parts = requestLine.split(" ")
+                if (parts.size < 2) return false
+                method = parts[0]
+                path = parts[1]
+                var headerLines = 0
+                while (true) {
+                    val line = readHeaderLine() ?: break
+                    if (line.isEmpty()) break
+                    if (++headerLines > MAX_HEADER_LINES) throw HeaderTooLargeException()
+                    if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                        contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                    }
+                }
+            } catch (_: HeaderTooLargeException) {
+                runCatching { respond(400, page("请求过大", "请求内容超出限制，已断开。")) }
+                return false
+            } catch (_: SocketTimeoutException) {
+                return false
             }
             val query = path.substringAfter("?", "")
             val givenToken = query.split("&").firstOrNull { it.startsWith("t=") }
@@ -108,16 +173,6 @@ class PushServer(
             val tokenOk = MessageDigest.isEqual(
                 givenToken.toByteArray(Charsets.UTF_8), token.toByteArray(Charsets.UTF_8)
             )
-            val out = sock.getOutputStream()
-            fun respond(code: Int, body: String) {
-                val bytes = body.toByteArray(Charsets.UTF_8)
-                val head = "HTTP/1.1 $code OK\r\nContent-Type: text/html; charset=utf-8\r\n" +
-                    "Content-Length: ${bytes.size}\r\nCache-Control: no-store\r\n" +
-                    "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
-                out.write(head.toByteArray(Charsets.UTF_8))
-                out.write(bytes)
-                out.flush()
-            }
             if (!tokenOk) {
                 respond(403, page("链接已失效", "请回到电视/手机设置里重新点「扫码添加」。"))
                 return false
@@ -132,17 +187,32 @@ class PushServer(
                         respond(400, formPage(token, "内容太长，请检查订阅地址。"))
                         return false
                     }
-                    val buf = CharArray(contentLength)
+                    val buf = ByteArray(contentLength)
                     var read = 0
-                    while (read < contentLength) {
-                        val n = reader.read(buf, read, contentLength - read)
-                        if (n < 0) break
-                        read += n
+                    try {
+                        while (read < contentLength) {
+                            refreshTimeout()
+                            val n = input.read(buf, read, contentLength - read)
+                            if (n < 0) break
+                            read += n
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        return false
                     }
-                    val fields = String(buf, 0, read).split("&").mapNotNull {
-                        val kv = it.split("=", limit = 2)
-                        if (kv.size == 2) kv[0] to URLDecoder.decode(kv[1], "UTF-8") else null
-                    }.toMap()
+                    // 畸形表单（如 %zz）会让 URLDecoder 抛 IllegalArgumentException，
+                    // 回 400 表单页让用户重填，不让异常冒泡杀掉服务线程
+                    val fields = try {
+                        String(buf, 0, read, Charsets.UTF_8).split("&").mapNotNull {
+                            val kv = it.split("=", limit = 2)
+                            if (kv.size == 2) {
+                                URLDecoder.decode(kv[0], "UTF-8") to
+                                    URLDecoder.decode(kv[1], "UTF-8")
+                            } else null
+                        }.toMap()
+                    } catch (_: IllegalArgumentException) {
+                        respond(400, formPage(token, "表单内容格式不正确，请重新填写。"))
+                        return false
+                    }
                     val name = fields["name"]?.trim().orEmpty()
                     val subUrl = fields["url"]?.trim().orEmpty()
                     if (!(subUrl.startsWith("http://") || subUrl.startsWith("https://")) ||
@@ -239,7 +309,17 @@ class PushServer(
         </form></div></body></html>
     """.trimIndent()
 
+    /** 请求行/请求头超出限长时抛出，handle 内转成 400 后断开。 */
+    private class HeaderTooLargeException : Exception()
+
     companion object {
         const val TIMEOUT_MS = 5 * 60_000L
+        // 单连接总时限与单次读超时上限（毫秒）
+        private const val CONNECTION_TIMEOUT_MS = 15_000L
+        private const val READ_TIMEOUT_MS = 5_000L
+        // 请求头上限：头行数 / 单行字节 / 请求行+头总字节
+        private const val MAX_HEADER_LINES = 64
+        private const val MAX_HEADER_LINE_BYTES = 8 * 1024
+        private const val MAX_HEADER_BYTES = 32 * 1024
     }
 }

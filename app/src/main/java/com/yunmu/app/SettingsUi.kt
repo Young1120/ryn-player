@@ -309,8 +309,20 @@ private fun SourceRow(
             checked = source.enabled,
             onCheckedChange = onToggle
         )
-        YtIconButton(onClick = onDelete) {
-            Icon(Icons.Filled.Delete, contentDescription = "删除", tint = Yt.Error)
+        var confirmDelete by remember { mutableStateOf(false) }
+        if (confirmDelete) {
+            YtSecondaryButton(onClick = onDelete, shape = RoundedCornerShape(12.dp)) {
+                Text("确认删除", color = Yt.Error,
+                    fontSize = if (big) 17.sp else 14.sp, fontWeight = FontWeight.Bold)
+            }
+            YtSecondaryButton(onClick = { confirmDelete = false },
+                shape = RoundedCornerShape(12.dp)) {
+                Text("取消", fontSize = if (big) 17.sp else 14.sp)
+            }
+        } else {
+            YtIconButton(onClick = { confirmDelete = true }) {
+                Icon(Icons.Filled.Delete, contentDescription = "删除", tint = Yt.Error)
+            }
         }
     }
 }
@@ -388,7 +400,7 @@ private fun UpdateCheckBlock(state: AppState, big: Boolean) {
         Column(Modifier.weight(1f)) {
             Text("启动时自动检查更新", color = Yt.TextMain,
                 fontSize = (fs + 1).sp, fontWeight = FontWeight.SemiBold)
-            Text("只查询 GitHub 发布页版本号，不自动下载安装。",
+            Text("查询国内镜像与 GitHub 发布页版本号，不自动下载安装。",
                 color = Yt.TextSub, fontSize = fs.sp, lineHeight = (fs + 6).sp)
         }
         YtSwitch(
@@ -645,10 +657,8 @@ private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
         runCatching {
             val name = queryDisplayName(context, uri)
                 ?.substringBeforeLast(".")?.ifBlank { null } ?: "本地文件"
-            val bytes = context.contentResolver.openInputStream(uri)?.use {
-                it.readBytes()
-            } ?: error("无法读取文件")
-            if (bytes.size > 10 * 1024 * 1024) error("文件超过 10MB")
+            val bytes = readLimited(context, uri, 10 * 1024 * 1024)
+                ?: error("无法读取文件")
             val text = bytes.toString(Charsets.UTF_8)
             if (!text.contains("#EXTINF") && !text.contains(",#genre#") &&
                 !text.contains("://")
@@ -694,6 +704,23 @@ private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
     }
 }
 
+/** 流式限长读取，超限立即报错不全量入内存 */
+private fun readLimited(
+    context: android.content.Context, uri: Uri, limit: Int
+): ByteArray? = context.contentResolver.openInputStream(uri)?.use { input ->
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(64 * 1024)
+    var total = 0
+    while (true) {
+        val n = input.read(buf)
+        if (n < 0) break
+        total += n
+        if (total > limit) error("文件超过 ${limit / 1024 / 1024}MB")
+        out.write(buf, 0, n)
+    }
+    out.toByteArray()
+}
+
 private fun queryDisplayName(context: android.content.Context, uri: Uri): String? =
     runCatching {
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
@@ -724,9 +751,8 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         runCatching {
-            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            val bytes = readLimited(context, uri, 20 * 1024 * 1024)
                 ?: error("无法读取文件")
-            if (bytes.size > 20 * 1024 * 1024) error("文件超过 20MB")
             val text = bytes.toString(Charsets.UTF_8)
             val summary = Backup.inspect(text) ?: error("不是云幕直播的备份文件")
             pendingImport = text to summary
@@ -953,10 +979,9 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                     SectionTitle(Icons.Filled.Info, "关于", big = true)
                     AboutBlock(state, big = true, version = AppState.CURRENT_VERSION)
                     Text(
-                        "遥控器只需方向键、确认和返回：上下换台，左右或确认在播放页打开选台列表，" +
-                            "返回分层关闭（详情→面板→信息条→退出确认）。回切、刷新、画面比例、" +
-                            "静音、频道详情、收藏、切线路和设置都在选台列表底部一行按钮里。" +
-                            "菜单键也可直达设置，音量键由电视控制。",
+                        "遥控器只需方向键、确认和返回：左右换台，确认打开选台列表，" +
+                            "播放中按下呼出快捷工具条（节目指南/收藏/回切/刷新/比例/静音/切线路/设置），" +
+                            "返回分层关闭。菜单键也可直达设置，音量键由电视控制。",
                         color = Yt.TextSub, fontSize = 18.sp, lineHeight = 27.sp
                     )
                 }
@@ -1314,7 +1339,7 @@ internal fun handleProgrammeAction(
         else -> {
             val added = state.toggleReminder(channel, programme)
             onToast(if (added)
-                "已预约「${programme.title}」，${programmeWhenLabel(programme)} 开始前提醒"
+                "已预约「${programme.title}」，${programmeWhenLabel(programme)} 开始前提醒（应用运行中）"
             else "已取消预约「${programme.title}」")
             false
         }

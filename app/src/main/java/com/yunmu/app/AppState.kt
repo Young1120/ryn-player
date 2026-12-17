@@ -158,6 +158,7 @@ class AppState(
     val isCatchup: Boolean get() = catchupProgramme != null
 
     // ---- 更新检查 ----
+    private var updateJob: Job? = null
     var updateChecking by mutableStateOf(false)
         private set
     var updateInfo by mutableStateOf<UpdateCheck.Release?>(null)
@@ -208,7 +209,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.15"
+        const val CURRENT_VERSION = "0.5.16"
     }
 
     // ---- 自动切换线路状态 ----
@@ -427,7 +428,7 @@ class AppState(
             if (!isCatchup && autoSwitchEnabled && autoSwitchToNext("播放失败")) return
             // 单线路频道：自动重连一次再报失败（多线路已在上面换线）
             val ch = currentChannel
-            if (!isCatchup && ch != null && ch.lines.size <= 1 && !reconnectTried) {
+            if (!isCatchup && autoSwitchEnabled && ch != null && ch.lines.size <= 1 && !reconnectTried) {
                 reconnectTried = true
                 notifySwitch("播放失败，正在重连…")
                 playLine(currentIndex, currentLine, auto = true, keepTried = true)
@@ -445,6 +446,9 @@ class AppState(
 
     fun release() {
         cancelAutoJobs()
+        loadJob?.cancel(); loadJob = null
+        updateJob?.cancel(); updateJob = null
+        reminderJob?.cancel(); reminderJob = null
         player.removeListener(listener)
         player.release()
     }
@@ -464,6 +468,8 @@ class AppState(
                         val title: String, val startMs: Long)
     var reminders by mutableStateOf<List<Reminder>>(emptyList())
         private set
+
+    private var reminderJob: Job? = null
 
     init { loadReminders() }
 
@@ -490,7 +496,8 @@ class AppState(
                 parts[0], parts[1], parts[2], parts[3].toLongOrNull() ?: return@mapNotNull null
             )
         }.filter { it.startMs > now - 60_000 }
-        scope.launch {
+        reminderJob?.cancel()
+        reminderJob = scope.launch {
             while (true) {
                 delay(20_000)
                 val t = System.currentTimeMillis()
@@ -587,14 +594,23 @@ class AppState(
         }
     }
 
-    /** 每次起播轨道就绪后，套用该频道记住的音轨/字幕（只套一次） */
+    /**
+     * 每次起播轨道就绪后，套用该频道记住的音轨/字幕。
+     * 记住的轨道还没出现时不标记完成，轨道晚到（字幕轨常见）时下次回调再套。
+     */
     private fun applyRememberedTracks() {
         if (trackPrefAppliedFor == playEvent) return
         if (audioTracks.isEmpty() && subtitleTracks.isEmpty()) return
         val ch = currentChannel ?: return
-        trackPrefAppliedFor = playEvent
         val (audioId, subId) = store.trackPref(ch.key)
-        if (audioId == null && subId == null) return
+        if (audioId == null && subId == null) {
+            trackPrefAppliedFor = playEvent
+            return
+        }
+        val audioReady = audioId == null || audioTracks.any { it.id == audioId }
+        val subReady = subId == null || subId == SUBTITLE_OFF ||
+            subtitleTracks.any { it.id == subId }
+        if (audioReady && subReady) trackPrefAppliedFor = playEvent
         val builder = player.trackSelectionParameters.buildUpon()
         var changed = false
         if (audioId != null) {
@@ -713,6 +729,8 @@ class AppState(
         store.pinHash = PinLock.hash(pin, salt)
         pinEnabled = true
         sessionUnlocked = true
+        store.pinFailCount = 0
+        store.pinLockUntilMs = 0
         return true
     }
 
@@ -726,11 +744,31 @@ class AppState(
         pendingLockProgramme = null
     }
 
-    /** 校验 PIN；正确则本次运行解锁 */
+    // PIN 尝试冷却：连续错 5 次锁定 60 秒（双端共用，存 Store 防重启绕过）
+    /** 剩余锁定秒数，0 表示未锁定 */
+    fun pinLockRemainingSec(): Int {
+        val remain = store.pinLockUntilMs - System.currentTimeMillis()
+        return if (remain > 0) ((remain + 999) / 1000).toInt() else 0
+    }
+
+    /** 校验 PIN；正确则本次运行解锁。锁定期间直接返回 false。 */
     fun verifyPin(pin: String): Boolean {
         if (!pinEnabled) return false
+        if (pinLockRemainingSec() > 0) return false
         val ok = PinLock.verify(pin, store.pinSalt, store.pinHash)
-        if (ok) sessionUnlocked = true
+        if (ok) {
+            sessionUnlocked = true
+            store.pinFailCount = 0
+            store.pinLockUntilMs = 0
+        } else {
+            val fails = store.pinFailCount + 1
+            if (fails >= 5) {
+                store.pinFailCount = 0
+                store.pinLockUntilMs = System.currentTimeMillis() + 60_000
+            } else {
+                store.pinFailCount = fails
+            }
+        }
         return ok
     }
 
@@ -845,9 +883,10 @@ class AppState(
         if (updateChecking) return
         updateChecking = true
         if (!silent) updateMessage = null
-        scope.launch {
+        updateJob = scope.launch {
             try {
                 // 多端点兜底：version.json 国内镜像优先，GitHub API 最后
+                // 三个端点都查取最高版本：镜像缓存可能陈旧，首个有结果就停会漏新版
                 var release: UpdateCheck.Release? = null
                 val errors = mutableListOf<String>()
                 var lastError: Exception? = null
@@ -860,9 +899,14 @@ class AppState(
                                 mapOf("Accept" to "application/vnd.github+json")
                             )
                         }
-                        release = UpdateCheck.parseEndpoint(url, json, CURRENT_VERSION)
-                        if (release != null) break
-                        errors += "HTTP 404（无版本信息）"
+                        val found = UpdateCheck.parseEndpoint(url, json, CURRENT_VERSION)
+                        if (found == null) {
+                            errors += "HTTP 404（无版本信息）"
+                        } else if (release == null ||
+                            UpdateCheck.isNewerVersion(found.tag, release.tag)
+                        ) {
+                            release = found
+                        }
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException) throw e
                         lastError = e
@@ -1065,7 +1109,8 @@ class AppState(
     }
 
     fun togglePlayPause() {
-        if (player.isPlaying) player.pause() else player.play()
+        // 按 playWhenReady 判断：缓冲中 isPlaying 为 false，用它判断会把暂停点成播放
+        if (player.playWhenReady) player.pause() else player.play()
     }
 
     /** 分组列表：全部 / 收藏 / 最近 / 已隐藏 + 订阅分组 */
@@ -1164,13 +1209,23 @@ class AppState(
     }
 
     /** EPG 缓存先行：先解析本地缓存出节目单，再后台拉新版写回缓存；断网保留缓存。 */
+    private var lastEpgUrl: String = ""
+
     private suspend fun loadEpg(autoCandidate: Pair<String, String>?, refreshNetwork: Boolean) {
         val url = resolveEpgUrl(autoCandidate)
         if (url.isBlank()) {
             epg = null
+            lastEpgUrl = ""
             return
         }
-        val cached = withContext(Dispatchers.IO) { store.readEpgCache(url) }
+        // EPG 地址变了先清旧节目单，新地址拉取失败也不把旧数据当新源展示
+        if (url != lastEpgUrl) {
+            epg = null
+            lastEpgUrl = url
+        }
+        val cached = runCatching {
+            withContext(Dispatchers.IO) { store.readEpgCache(url) }
+        }.getOrNull()
         if (cached != null) {
             runCatching {
                 epg = withContext(Dispatchers.Default) { Fetcher.parseEpgText(cached) }
@@ -1191,6 +1246,20 @@ class AppState(
     }
 
     suspend fun loadAll(refreshNetwork: Boolean) {
+        try {
+            loadAllInner(refreshNetwork)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 缓存损坏/解析异常等兜底：不崩溃、不让 loading 永久转圈
+            status = "订阅加载出错：${e.message ?: e.javaClass.simpleName}，请重试或检查订阅源"
+            if (channels.isEmpty()) loadFailed = true
+        } finally {
+            loading = false
+        }
+    }
+
+    private suspend fun loadAllInner(refreshNetwork: Boolean) {
         val allSources = store.loadSources()
         val droppedLegacy = store.droppedLegacySources
         val sources = allSources.filter { it.enabled && it.url.isNotBlank() }
@@ -1223,26 +1292,36 @@ class AppState(
         var autoEpg: Pair<String, String>? = null
         val errors = mutableListOf<String>()
 
-        // 先用缓存（本地文件源直接读文件）快速出画面
+        // 先用缓存（本地文件源直接读文件）快速出画面；单源缓存损坏只跳过该源
         for (src in sources) {
-            val cached = withContext(Dispatchers.IO) {
-                if (store.isLocalSource(src.url)) store.readLocalSource(src.url)
-                else store.readCache(src.url)
-            }
-            if (cached != null) {
-                val result = withContext(Dispatchers.Default) {
-                    PlaylistParser.parse(cached, src.name)
+            runCatching {
+                val cached = withContext(Dispatchers.IO) {
+                    if (store.isLocalSource(src.url)) store.readLocalSource(src.url)
+                    else store.readCache(src.url)
                 }
-                merged = PlaylistParser.merge(merged + result.channels)
-                skipped += result.skippedScript
-                if (autoEpg == null) {
-                    result.epgUrl?.takeIf { it.isNotBlank() }
-                        ?.let { autoEpg = it to src.name }
+                if (cached != null) {
+                    val result = withContext(Dispatchers.Default) {
+                        PlaylistParser.parse(cached, src.name)
+                    }
+                    merged = PlaylistParser.merge(merged + result.channels)
+                    skipped += result.skippedScript
+                    if (autoEpg == null) {
+                        result.epgUrl?.takeIf { it.isNotBlank() }
+                            ?.let { autoEpg = it to src.name }
+                    }
                 }
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
             }
         }
         if (merged.isNotEmpty()) {
+            val playingKeyBeforeCache = currentChannel?.key
             channels = merged
+            // 缓存列表赋入后按频道 key 重映射下标，避免 currentIndex 指向错频道
+            if (playingKeyBeforeCache != null) {
+                val remapped = merged.indexOfFirst { it.key == playingKeyBeforeCache }
+                if (remapped >= 0) currentIndex = remapped
+            }
             if (!refreshNetwork) loading = false
             status = "已从缓存加载 ${merged.size} 个频道，正在后台更新…"
             if (currentIndex < 0 && player.currentMediaItem == null) {

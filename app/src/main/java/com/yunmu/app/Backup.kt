@@ -76,8 +76,20 @@ object Backup {
         if (root.optString("app") != APP_TAG) return null
         if (root.optInt("version", 0) !in 1..FORMAT_VERSION) return null
         val sources = root.optJSONArray("sources") ?: return null
+        var recoverable = 0
+        for (i in 0 until sources.length()) {
+            val o = sources.optJSONObject(i) ?: continue
+            val type = o.optString("type")
+            val url = o.optString("url")
+            val content = o.optString("content")
+            if ((type.isBlank() || type == "m3u") &&
+                (url.startsWith("http://") || url.startsWith("https://") ||
+                    content.isNotBlank())
+            ) recoverable++
+        }
+        if (recoverable == 0) return null
         return Summary(
-            sourceCount = sources.length(),
+            sourceCount = recoverable,
             favoriteCount = root.optJSONArray("favorites")?.length() ?: 0,
             exportedAt = root.optString("exportedAt", "未知时间")
         )
@@ -113,6 +125,7 @@ object Backup {
                 // 其他 scheme 一律丢弃，不导入不可信地址
             }
         }
+        if (sources.isEmpty()) throw IllegalArgumentException("备份里没有可恢复的订阅源")
         store.saveSources(sources)
         store.epgUrl = root.optString("epgUrl")
         store.epgAutoEnabled = root.optBoolean("epgAutoEnabled", true)

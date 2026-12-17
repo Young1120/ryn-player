@@ -40,12 +40,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -390,19 +392,28 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
         }, Handler(Looper.getMainLooper()))
     }
 
-    // 回切上一频道
-    var previousIndex by remember { mutableIntStateOf(-1) }
-    var lastIndex by remember { mutableIntStateOf(-1) }
-    LaunchedEffect(state.currentIndex) {
-        val cur = state.currentIndex
-        if (cur >= 0 && cur != lastIndex) {
-            if (lastIndex >= 0) previousIndex = lastIndex
-            lastIndex = cur
+    // 回切上一频道：记频道 key 不记下标，刷新重排后按 key 重新找位置
+    var previousChannelKey by remember { mutableStateOf<String?>(null) }
+    var lastChannelKey by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.currentChannel?.key) {
+        val curKey = state.currentChannel?.key
+        if (curKey != null && curKey != lastChannelKey) {
+            if (lastChannelKey != null) previousChannelKey = lastChannelKey
+            lastChannelKey = curKey
         }
     }
     fun swapBack() {
-        if (previousIndex in state.channels.indices) state.playChannelAt(previousIndex)
-        else showToast("还没有上一个频道")
+        val key = previousChannelKey
+        if (key == null) {
+            showToast("还没有上一个频道")
+            return
+        }
+        val idx = state.channels.indexOfFirst { it.key == key }
+        when {
+            idx < 0 -> showToast("上一个频道已不在当前订阅源中")
+            idx == state.currentIndex -> showToast("还没有上一个频道")
+            else -> state.playChannelAt(idx)
+        }
     }
 
     // 睡眠定时
@@ -421,9 +432,12 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
             showToast("睡眠定时到，已暂停播放")
         }
     }
-    val sleepRemainMin = if (sleepDeadline > 0L) {
-        ((sleepDeadline - System.currentTimeMillis()) / 60_000L).toInt().coerceAtLeast(0) + 1
-    } else 0
+    // sleepTick 每 20 秒递增并作为键读取，剩余分钟随之刷新（只写不读不会重组）
+    val sleepRemainMin = remember(sleepDeadline, sleepTick) {
+        if (sleepDeadline > 0L) {
+            ((sleepDeadline - System.currentTimeMillis()) / 60_000L).toInt().coerceAtLeast(0) + 1
+        } else 0
+    }
 
     fun enterFullscreen() {
         fullscreen = true
@@ -578,17 +592,31 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
                 }
 
                 if (isLandscape) {
-                    // 横屏单屏（手动退出全屏后）：左播放+信息，右标签页
-                    Row(Modifier.weight(1f)) {
-                        Column(Modifier.weight(1.15f)) {
+                    // 横屏单屏（手动退出全屏后）：左播放+信息，右标签页。
+                    // 播放区按可用高度封顶给信息条留位，左栏再兜底可滚动，
+                    // 刷新/静音/分享/截图一行不会落到屏外。
+                    BoxWithConstraints(Modifier.weight(1f)) {
+                        val leftWidth = maxWidth * (1.15f / 2.15f)
+                        val playerHeight = minOf(
+                            leftWidth * 9f / 16f,
+                            (maxHeight - 148.dp).coerceAtLeast(110.dp)
+                        )
+                        Row(Modifier.fillMaxSize()) {
+                        Column(
+                            Modifier.weight(1.15f).fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
+                        ) {
                             PhonePlayerArea(
                                 state, activity, resizeMode,
                                 gesturesEnabled = menu == null,
                                 onPlayerView = { playerView = it },
                                 onEnterFullscreen = { enterFullscreen() },
-                                modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+                                modifier = Modifier.fillMaxWidth().height(playerHeight)
                             )
-                            PhoneInfoBar(state, muted, { toggleMute() }, { shareChannel() }, { captureScreenshot() })
+                            PhoneInfoBar(
+                                state, muted, { toggleMute() }, { shareChannel() },
+                                { captureScreenshot() }, compact = true
+                            )
                         }
                         Column(Modifier.weight(1f).fillMaxHeight()) {
                             PhoneTabBar(tab) { requestTab(it) }
@@ -602,6 +630,7 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
                                     onTabChange = { requestTab(it) }
                                 )
                             }
+                        }
                         }
                     }
                 } else {
@@ -670,7 +699,7 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
                         state.unlockAndPlayPending()
                         null
                     } else {
-                        "PIN 不正确，请重试"
+                        state.pinLockRemainingSec().takeIf { it > 0 }?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
                     }
                 }
             )
@@ -688,7 +717,7 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
                         tab = PhoneTab.Settings
                         null
                     } else {
-                        "PIN 不正确，请重试"
+                        state.pinLockRemainingSec().takeIf { it > 0 }?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
                     }
                 }
             )
@@ -725,6 +754,13 @@ private fun PhonePlayerArea(
     onEnterFullscreen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    // 播放意图按 playWhenReady 判断：缓冲中 isPlaying 为 false，
+    // 用它判断会把暂停点成播放、图标也误显播放键；本地状态保证暂停后图标即时刷新
+    var playIntent by remember { mutableStateOf(state.player.playWhenReady) }
+    LaunchedEffect(state.playEvent, state.isPlaying) {
+        playIntent = state.player.playWhenReady
+    }
+    fun togglePlay() { playIntent = togglePlayByIntent(state) }
     Box(modifier.background(Yt.VideoBg)) {
         PlayerSurface(state.player, Modifier.fillMaxSize(), resizeMode, onPlayerView)
         // 手势层是覆盖层/按钮的父容器：按钮先消费点击，手势不会吞掉按钮
@@ -736,6 +772,7 @@ private fun PhonePlayerArea(
             enabled = gesturesEnabled,
             onTap = onEnterFullscreen,
             onEdgeSwipe = {},
+            onTogglePlayPause = { togglePlay() },
             modifier = Modifier.fillMaxSize()
         ) {
         PhonePlayerOverlays(state)
@@ -745,10 +782,10 @@ private fun PhonePlayerArea(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            YtIconButton(onClick = { state.togglePlayPause() }) {
+            YtIconButton(onClick = { togglePlay() }) {
                 Icon(
-                    if (state.isPlaying) YtIcons.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = if (state.isPlaying) "暂停" else "播放",
+                    if (playIntent) YtIcons.Pause else Icons.Filled.PlayArrow,
+                    contentDescription = if (playIntent) "暂停" else "播放",
                     tint = Yt.BtnText
                 )
             }
@@ -777,7 +814,8 @@ private fun PhoneInfoBar(
     muted: Boolean,
     onToggleMute: () -> Unit,
     onShare: () -> Unit,
-    onScreenshot: () -> Unit
+    onScreenshot: () -> Unit,
+    compact: Boolean = false
 ) {
     val ch = state.currentChannel
     if (ch == null) {
@@ -795,16 +833,17 @@ private fun PhoneInfoBar(
         return
     }
     Column(
-        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = if (compact) 6.dp else 10.dp)
             .clip(RoundedCornerShape(20.dp))
             .background(
                 Brush.horizontalGradient(listOf(Yt.Card, Yt.Surface))
             )
             .border(1.dp, Yt.Outline.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
-            .padding(horizontal = 14.dp, vertical = 12.dp)
+            .padding(horizontal = 14.dp, vertical = if (compact) 8.dp else 12.dp)
     ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        ChannelLogo(ch, 52.dp)
+        ChannelLogo(ch, if (compact) 40.dp else 52.dp)
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -859,23 +898,25 @@ private fun PhoneInfoBar(
             }
         }
     }
-    Spacer(Modifier.height(8.dp))
+    Spacer(Modifier.height(if (compact) 6.dp else 8.dp))
     // 实用按钮行：刷新频道 / 静音 / 分享 / 截图（收藏在频道行与全屏，回切在全屏，不重复）
+    val actionHeight = if (compact) 52.dp else 62.dp
     Row(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        InfoAction(Icons.Filled.Refresh, "刷新频道", Modifier.weight(1f)) {
+        InfoAction(Icons.Filled.Refresh, "刷新频道", Modifier.weight(1f), height = actionHeight) {
             state.retryCurrent()
         }
         InfoAction(
             if (muted) PhoneIcons.VolumeOff else PhoneIcons.Volume,
             if (muted) "取消静音" else "静音",
             Modifier.weight(1f),
-            tint = if (muted) Yt.Warning else Yt.BtnText
+            tint = if (muted) Yt.Warning else Yt.BtnText,
+            height = actionHeight
         ) { onToggleMute() }
-        InfoAction(PhoneIcons.Share, "分享", Modifier.weight(1f)) { onShare() }
-        InfoAction(PhoneIcons.Camera, "截图", Modifier.weight(1f)) { onScreenshot() }
+        InfoAction(PhoneIcons.Share, "分享", Modifier.weight(1f), height = actionHeight) { onShare() }
+        InfoAction(PhoneIcons.Camera, "截图", Modifier.weight(1f), height = actionHeight) { onScreenshot() }
     }
     }
 }
@@ -886,10 +927,11 @@ private fun InfoAction(
     label: String,
     modifier: Modifier = Modifier,
     tint: Color = Yt.BtnText,
+    height: androidx.compose.ui.unit.Dp = 62.dp,
     onClick: () -> Unit
 ) {
     Column(
-        modifier.height(62.dp)
+        modifier.height(height)
             .clip(RoundedCornerShape(14.dp))
             .background(Yt.BtnBg)
             .border(1.dp, Yt.BorderSoft, RoundedCornerShape(14.dp))
@@ -961,7 +1003,8 @@ private fun PhoneTabContent(
     onTabChange: (PhoneTab) -> Unit
 ) {
     when (tab) {
-        PhoneTab.Channels -> Column(Modifier.fillMaxSize()) {
+        // imePadding：软键盘弹出时整列上抬收缩，搜索框与结果不被键盘遮住
+        PhoneTab.Channels -> Column(Modifier.fillMaxSize().imePadding()) {
             if (searchOpen) {
                 OutlinedTextField(
                     value = query,
@@ -1102,7 +1145,7 @@ private fun PhoneChannelList(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ToolChip(PhoneIcons.Locate, "定位", modifier = Modifier.weight(1f)) {
+            ToolChip(PhoneIcons.Locate, "定位", modifier = Modifier.weight(0.85f)) {
                 val pos = visible.indexOfFirst { it.first == state.currentIndex }
                 if (pos >= 0) scope.launch {
                     if (gridView) gridState.animateScrollToItem(pos)
@@ -1111,9 +1154,14 @@ private fun PhoneChannelList(
             }
             ToolChip(
                 PhoneIcons.SortByName,
-                "排序·${sortModeLabel(state.channelSortMode)}",
+                // 标签缩短（收藏优先→收藏）并给排序 chip 更宽份额，窄屏不截断
+                when (state.channelSortMode) {
+                    1 -> "排序·名称"
+                    2 -> "排序·收藏"
+                    else -> "排序·默认"
+                },
                 selected = state.channelSortMode != 0,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1.45f)
             ) {
                 val next = (state.channelSortMode + 1) % 3
                 state.updateChannelSortMode(next)
@@ -1123,9 +1171,9 @@ private fun PhoneChannelList(
                 if (gridView) Icons.Filled.List else PhoneIcons.GridView,
                 if (gridView) "列表" else "网格",
                 selected = gridView,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(0.85f)
             ) { gridView = !gridView }
-            ToolChip(Icons.Filled.Refresh, "刷新源", modifier = Modifier.weight(1f)) {
+            ToolChip(Icons.Filled.Refresh, "刷新源", modifier = Modifier.weight(0.95f)) {
                 state.refresh()
             }
         }
@@ -1214,20 +1262,20 @@ private fun ToolChip(
         selected = selected,
         onClick = onClick,
         shape = RoundedCornerShape(19.dp),
-        modifier = modifier.height(48.dp).padding(horizontal = 6.dp)
+        modifier = modifier.height(48.dp).padding(horizontal = 2.dp)
     ) {
         Icon(
             icon, contentDescription = label,
             tint = if (selected) Yt.DarkText else Yt.Accent,
-            modifier = Modifier.size(17.dp)
+            modifier = Modifier.size(16.dp)
         )
-        Spacer(Modifier.width(5.dp))
+        Spacer(Modifier.width(4.dp))
         Text(
             label,
             color = ytChipContentColor(selected),
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-            maxLines = 1, overflow = TextOverflow.Ellipsis
+            maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false
         )
     }
 }
@@ -1865,10 +1913,22 @@ private fun PhoneFavoritesTab(state: AppState, onToast: (String) -> Unit) {
     }
 }
 
+/**
+ * 按播放意图（playWhenReady）切换暂停/播放，返回切换后的意图。
+ * 缓冲中 isPlaying 为 false，若按它判断会把暂停点成播放，故缓冲中也能暂停。
+ */
+private fun togglePlayByIntent(state: AppState): Boolean {
+    val target = !state.player.playWhenReady
+    if (target) state.player.play() else state.player.pause()
+    return target
+}
+
 /** 缓冲 / 失败覆盖层（播放器内，单屏与全屏共用） */
 @Composable
 private fun PhonePlayerOverlays(state: AppState) {
-    Box(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // 单屏播放区约 210dp 高，失败卡必须紧凑化，否则按钮行被裁出卡外
+        val compact = maxHeight < 280.dp
         if (state.buffering && state.channels.isNotEmpty() && state.playError == null) {
             Column(
                 Modifier.align(Alignment.Center)
@@ -1886,22 +1946,33 @@ private fun PhonePlayerOverlays(state: AppState) {
         }
         state.playError?.let { err ->
             Column(
-                Modifier.align(Alignment.Center).padding(20.dp)
+                Modifier.align(Alignment.Center)
+                    .padding(if (compact) 8.dp else 20.dp)
+                    .heightIn(max = (maxHeight - 16.dp).coerceAtLeast(120.dp))
                     .clip(RoundedCornerShape(18.dp)).background(Yt.Panel)
                     .border(1.dp, Yt.Outline, RoundedCornerShape(18.dp))
-                    .padding(22.dp),
+                    .padding(if (compact) 14.dp else 22.dp)
+                    // 极矮播放区兜底滚动，保证重试/切线路/下一台始终可达
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Icon(Icons.Filled.Warning, contentDescription = null,
-                    tint = Yt.Warning, modifier = Modifier.size(36.dp))
-                Spacer(Modifier.height(10.dp))
+                    tint = Yt.Warning,
+                    modifier = Modifier.size(if (compact) 28.dp else 36.dp))
+                Spacer(Modifier.height(if (compact) 6.dp else 10.dp))
                 Text(
                     "${state.currentChannel?.name ?: "当前频道"} $err",
-                    color = Yt.TextMain, fontSize = 17.sp, fontWeight = FontWeight.Bold
+                    color = Yt.TextMain,
+                    fontSize = if (compact) 15.sp else 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis
                 )
-                Spacer(Modifier.height(6.dp))
-                Text("可重试、切换线路，或换一个频道。", color = Yt.TextSub, fontSize = 14.sp)
-                Spacer(Modifier.height(16.dp))
+                if (!compact) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("可重试、切换线路，或换一个频道。",
+                        color = Yt.TextSub, fontSize = 14.sp)
+                }
+                Spacer(Modifier.height(if (compact) 10.dp else 16.dp))
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1909,19 +1980,19 @@ private fun PhonePlayerOverlays(state: AppState) {
                     YtPrimaryButton(
                         onClick = { state.retryCurrent() },
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(56.dp)
+                        modifier = Modifier.weight(1f).height(if (compact) 48.dp else 56.dp)
                     ) { Text("重试", fontWeight = FontWeight.Bold, maxLines = 1) }
                     if ((state.currentChannel?.lines?.size ?: 0) > 1) {
                         YtSecondaryButton(
                             onClick = { state.nextLine() },
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).height(56.dp)
+                            modifier = Modifier.weight(1f).height(if (compact) 48.dp else 56.dp)
                         ) { Text("切换线路", fontWeight = FontWeight.Bold, maxLines = 1) }
                     }
                     YtSecondaryButton(
                         onClick = { state.stepChannel(1) },
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(56.dp)
+                        modifier = Modifier.weight(1f).height(if (compact) 48.dp else 56.dp)
                     ) { Text("下一台", fontWeight = FontWeight.Bold, maxLines = 1) }
                 }
             }
@@ -1958,6 +2029,12 @@ private fun PhoneFullscreen(
     onUnlock: () -> Unit,
     onMenu: (PhoneMenu) -> Unit
 ) {
+    // 播放意图按 playWhenReady 判断，缓冲中也能暂停、图标不误显（同单屏）
+    var playIntent by remember { mutableStateOf(state.player.playWhenReady) }
+    LaunchedEffect(state.playEvent, state.isPlaying) {
+        playIntent = state.player.playWhenReady
+    }
+    fun togglePlay() { playIntent = togglePlayByIntent(state) }
     // 切台提示：换台后短暂显示台名+节目（控制层隐藏时也显示）
     var channelHint by remember { mutableStateOf(false) }
     LaunchedEffect(state.playEvent) {
@@ -1980,6 +2057,7 @@ private fun PhoneFullscreen(
             enabled = gesturesEnabled && !listOpen,
             onTap = onTapScreen,
             onEdgeSwipe = { if (!locked) onOpenList() },
+            onTogglePlayPause = { togglePlay() },
             modifier = Modifier.fillMaxSize()
         ) {
         PhonePlayerOverlays(state)
@@ -2070,56 +2148,70 @@ private fun PhoneFullscreen(
                     FsButton(Icons.Filled.Lock, "锁屏") { onLock() }
                 }
 
-                // 底部：上一台/暂停/下一台/回切/线路/收藏/列表/退出全屏
+                // 底部：上一台/暂停/下一台/回切/线路/收藏/列表/退出全屏。
+                // 按钮全部 weight 自适应（不再固定 70dp×9），窄屏横向不裁切。
                 Row(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-.padding(horizontal = 18.dp, vertical = 16.dp),
+.padding(horizontal = 12.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    FsButton(Icons.Filled.List, "频道") { onInteract(); onOpenList() }
-                    Spacer(Modifier.weight(1f))
-                    FsButton(YtIcons.SkipPrevious, "上一台") {
+                    FsButton(Icons.Filled.List, "频道", modifier = Modifier.weight(1f)) {
+                        onInteract(); onOpenList()
+                    }
+                    Spacer(Modifier.weight(0.35f))
+                    FsButton(
+                        YtIcons.SkipPrevious, "上一台", modifier = Modifier.weight(1f)
+                    ) {
                         onInteract(); state.stepChannel(-1)
                     }
                     Column(
-                        Modifier.size(72.dp).clip(CircleShape)
-                            .clickable { onInteract(); state.togglePlayPause() },
+                        Modifier.size(64.dp).clip(CircleShape)
+                            .clickable { onInteract(); togglePlay() },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
                     ) {
                         Icon(
-                            if (state.isPlaying) YtIcons.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (state.isPlaying) "暂停" else "播放",
+                            if (playIntent) YtIcons.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (playIntent) "暂停" else "播放",
                             tint = Yt.BtnText,
                             modifier = Modifier.size(34.dp)
                         )
                     }
-                    FsButton(YtIcons.SkipNext, "下一台") {
+                    FsButton(YtIcons.SkipNext, "下一台", modifier = Modifier.weight(1f)) {
                         onInteract(); state.stepChannel(1)
                     }
-                    FsButton(PhoneIcons.SwapBack, "回切") { onInteract(); onSwapBack() }
+                    FsButton(
+                        PhoneIcons.SwapBack, "回切", modifier = Modifier.weight(1f)
+                    ) { onInteract(); onSwapBack() }
                     if (state.isCatchup) {
-                        FsButton(Icons.Filled.PlayArrow, "返回直播", tint = Yt.Accent) {
+                        FsButton(
+                            Icons.Filled.PlayArrow, "返回直播",
+                            tint = Yt.Accent, modifier = Modifier.weight(1f)
+                        ) {
                             onInteract()
                             state.backToLive()
                             onToast("已返回直播")
                         }
                     }
-                    Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.weight(0.35f))
                     state.currentChannel?.let { ch ->
                         FsButton(
                             YtIcons.Layers,
-                            "线路 ${state.currentLine + 1}/${ch.lines.size}"
+                            "线路 ${state.currentLine + 1}/${ch.lines.size}",
+                            modifier = Modifier.weight(1f)
                         ) { onInteract(); onMenu(PhoneMenu.Line) }
                         FsButton(
                             if (state.isFavorite(ch)) Icons.Filled.Favorite
                             else Icons.Filled.FavoriteBorder,
                             "收藏",
-                            tint = if (state.isFavorite(ch)) Yt.Error else Yt.BtnText
+                            tint = if (state.isFavorite(ch)) Yt.Error else Yt.BtnText,
+                            modifier = Modifier.weight(1f)
                         ) { onInteract(); state.toggleFavorite(ch) }
                     }
-                    FsButton(PhoneIcons.FullscreenExit, "退出") { onExit() }
+                    FsButton(
+                        PhoneIcons.FullscreenExit, "退出", modifier = Modifier.weight(1f)
+                    ) { onExit() }
                 }
             }
         }
@@ -2205,17 +2297,22 @@ private fun FsButton(
     icon: ImageVector,
     label: String,
     tint: Color = Yt.BtnText,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Column(
-        Modifier.width(70.dp).height(64.dp)
+        // 宽度由调用方 weight 分配（顶栏按内容），不再写死 70dp 挤爆窄屏
+        modifier.widthIn(min = 44.dp).height(64.dp)
             .clickable { onClick() },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(29.dp))
         Spacer(Modifier.height(3.dp))
-        Text(label, color = tint, fontSize = 12.sp, maxLines = 1)
+        Text(
+            label, color = tint, fontSize = 12.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis, softWrap = false
+        )
     }
 }
 
@@ -2386,6 +2483,7 @@ private fun PhoneGestureLayer(
     enabled: Boolean = true,
     onTap: () -> Unit,
     onEdgeSwipe: () -> Unit,
+    onTogglePlayPause: () -> Unit = { togglePlayByIntent(state) },
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit = {}
 ) {
@@ -2418,9 +2516,10 @@ private fun PhoneGestureLayer(
                     onTap = { onTap() },
                     onDoubleTap = {
                         if (!locked) {
-                            val wasPlaying = state.isPlaying
-                            state.togglePlayPause()
-                            showIndicator(if (wasPlaying) "已暂停" else "播放")
+                            // 按播放意图判断：缓冲中双击是暂停，不是再点一次播放
+                            val wasIntent = state.player.playWhenReady
+                            onTogglePlayPause()
+                            showIndicator(if (wasIntent) "已暂停" else "播放")
                         }
                     }
                 )

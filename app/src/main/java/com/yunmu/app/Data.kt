@@ -49,17 +49,21 @@ data class ParseResult(
     val epgUrl: String? = null
 )
 
-fun normalizeName(name: String): String =
-    name.trim().lowercase(Locale.ROOT)
+fun normalizeName(name: String): String {
+    val normalized = name.trim().lowercase(Locale.ROOT)
         .replace(Regex("[\\s\\-_/()（）\\[\\]]"), "")
         .replace("频道", "")
         .replace("hd", "")
         .replace("高清", "")
+    // 规范化后为空（如频道名就叫「高清频道」）时用原名，避免多频道共用空 key 被误合并
+    return normalized.ifBlank { name.trim().lowercase(Locale.ROOT) }
+}
 
 object PlaylistParser {
 
     private val attrRegex = Regex("""([\w-]+)="([^"]*)"""")
-    private val allowedSchemes = setOf("http", "https", "rtsp", "rtmp", "udp", "rtp")
+    // udp/rtp 组播播放器不支持，解析时直接跳过（计入 skippedOther），不浪费切线次数
+    private val allowedSchemes = setOf("http", "https", "rtsp", "rtmp")
 
     fun parse(text: String, sourceName: String = ""): ParseResult {
         val trimmed = text.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
@@ -104,7 +108,10 @@ object PlaylistParser {
                 }
                 line.startsWith("#EXTINF") -> {
                     val attrs = parseAttrs(line)
-                    val comma = line.lastIndexOf(',')
+                    // 频道名在属性区之后：属性值可含逗号，取最后一个 '",' 后的逗号；
+                    // 无属性时取第一个逗号后（频道名本身可含逗号）
+                    val attrEnd = line.lastIndexOf("\",")
+                    val comma = if (attrEnd >= 0) attrEnd + 1 else line.indexOf(',')
                     pendingName = if (comma >= 0) line.substring(comma + 1).trim() else null
                     if (pendingName.isNullOrEmpty()) {
                         pendingName = attrs["tvg-name"] ?: "未知频道"
@@ -660,6 +667,15 @@ class Store(context: Context) {
         get() = prefs.getString("pin_hash", "") ?: ""
         set(v) = prefs.edit().putString("pin_hash", v).apply()
 
+    /** PIN 连续输错次数与锁定截止时间（错 5 次锁 60 秒，防暴力尝试） */
+    var pinFailCount: Int
+        get() = prefs.getInt("pin_fail_count", 0)
+        set(v) = prefs.edit().putInt("pin_fail_count", v).apply()
+
+    var pinLockUntilMs: Long
+        get() = prefs.getLong("pin_lock_until_ms", 0L)
+        set(v) = prefs.edit().putLong("pin_lock_until_ms", v).apply()
+
     /** 进入设置页是否需要 PIN（默认关；仅在已设置 PIN 时生效） */
     var lockSettings: Boolean
         get() = prefs.getBoolean("lock_settings", false)
@@ -831,11 +847,28 @@ object Fetcher {
         userAgent: String,
         headers: Map<String, String>
     ): String {
-        val conn = open(url, userAgent, headers)
+        // 手动跟随重定向（最多 5 次）：HttpURLConnection 不跟 http↔https 跨协议跳转
+        var current = url
+        var conn = open(current, userAgent, headers)
+        var redirects = 0
+        while (true) {
+            val code = conn.responseCode
+            if (code in 301..308 && code != 304) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank() || ++redirects > 5) {
+                    throw HttpStatusException(code)
+                }
+                current = URL(URL(current), location).toString()
+                conn = open(current, userAgent, headers)
+                continue
+            }
+            break
+        }
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw HttpStatusException(code)
-            val stream = maybeGzip(conn.inputStream, conn.contentEncoding, url)
+            val stream = maybeGzip(conn.inputStream, conn.contentEncoding, current)
             // 限长读取：误填大文件/直播流地址时不 OOM（订阅/EPG 上限 30MB）
             val out = java.io.ByteArrayOutputStream()
             val buf = ByteArray(64 * 1024)
@@ -866,7 +899,7 @@ object Fetcher {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = CONNECT_TIMEOUT_MS
         conn.readTimeout = READ_TIMEOUT_MS
-        conn.instanceFollowRedirects = true
+        conn.instanceFollowRedirects = false // 重定向在 fetchOnce 手动跟随（支持跨协议）
         conn.setRequestProperty("User-Agent", userAgent)
         conn.setRequestProperty("Accept-Encoding", "gzip")
         headers.forEach { (name, value) -> conn.setRequestProperty(name, value) }
