@@ -528,6 +528,11 @@ class Store(context: Context) {
         get() = prefs.getBoolean("auto_switch_line", true)
         set(v) = prefs.edit().putBoolean("auto_switch_line", v).apply()
 
+    /** 解码方式：false=硬件优先（默认），true=兼容优先（优先系统软件解码器） */
+    var preferSoftwareDecoder: Boolean
+        get() = prefs.getBoolean("prefer_software_decoder", false)
+        set(v) = prefs.edit().putBoolean("prefer_software_decoder", v).apply()
+
     /** 每频道记住的好线路：频道 key -> 线路 URL（存 URL 不存序号，订阅更新后顺序变化也不错位） */
     fun preferredLineUrl(channelKey: String): String? {
         val raw = prefs.getString("preferred_lines", null) ?: return null

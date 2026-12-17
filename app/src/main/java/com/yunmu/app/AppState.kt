@@ -14,7 +14,15 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.AudioAttributes
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.rtmp.RtmpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import kotlinx.coroutines.CoroutineScope
@@ -160,12 +168,47 @@ class AppState(
     var autoCheckUpdateEnabled by mutableStateOf(store.autoCheckUpdate)
         private set
 
-    val player: ExoPlayer = ExoPlayer.Builder(context).build().apply { playWhenReady = true }
+    val player: ExoPlayer = ExoPlayer.Builder(context)
+        // 解码器兜底：首选解码器初始化失败时自动换其他解码器（国内源编码杂，
+        // 无兜底时表现为播放失败或有画面没声音）
+        .setRenderersFactory(
+            DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+                .setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+                    val all = MediaCodecUtil.getDecoderInfos(
+                        mimeType, requiresSecureDecoder, requiresTunnelingDecoder
+                    )
+                    if (store.preferSoftwareDecoder) {
+                        // 兼容优先：系统软件解码器排前（治硬解花屏/没声音），硬件兜底
+                        all.sortedByDescending { info ->
+                            val n = info.name.lowercase()
+                            n.startsWith("omx.google") || n.startsWith("c2.android")
+                        }
+                    } else all
+                }
+        )
+        .setLoadControl(
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
+                .build()
+        )
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(),
+            true
+        )
+        .build().apply {
+            playWhenReady = true
+            trackSelectionParameters = trackSelectionParameters.buildUpon()
+                .setPreferredAudioLanguages("zh", "chi", "zho", "en")
+                .build()
+        }
 
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.10"
+        const val CURRENT_VERSION = "0.5.11"
     }
 
     // ---- 自动切换线路状态 ----
@@ -394,6 +437,16 @@ class AppState(
         cancelAutoJobs()
         player.removeListener(listener)
         player.release()
+    }
+
+    var preferSoftwareDecoder by mutableStateOf(store.preferSoftwareDecoder)
+        private set
+
+    fun updatePreferSoftwareDecoder(enabled: Boolean) {
+        preferSoftwareDecoder = enabled
+        store.preferSoftwareDecoder = enabled
+        // 切换后重播当前频道使新解码方式立即生效
+        if (currentIndex >= 0 && !isCatchup) playLine(currentIndex, currentLine, auto = true, keepTried = true)
     }
 
     fun updateAutoSwitchEnabled(enabled: Boolean) {
@@ -845,13 +898,31 @@ class AppState(
             .setConnectTimeoutMs(10_000)
             .setReadTimeoutMs(15_000)
             .setDefaultRequestProperties(headers)
+        // 按协议分发数据源：rtmp 走 RTMP 数据源（此前只有 HTTP 工厂，
+        // rtmp 线路直接报不支持），其余走带 UA/Referer 的 HTTP 工厂
+        val schemeFactory = DataSource.Factory {
+            val uri = android.net.Uri.parse(url)
+            if (uri.scheme.equals("rtmp", ignoreCase = true)) {
+                RtmpDataSource.Factory().createDataSource()
+            } else {
+                dataSourceFactory.createDataSource()
+            }
+        }
         val mediaSourceFactory =
-            DefaultMediaSourceFactory(context).setDataSourceFactory(dataSourceFactory)
+            DefaultMediaSourceFactory(context).setDataSourceFactory(schemeFactory)
         // 明确指定格式：无 .m3u8 后缀的 HLS 地址靠后缀推断会误判（真机播放失败主因之一）
         currentPlayUrl = url
         currentMime = if (forceProgressive) null else PlaybackUrls.mimeType(url)
         val mediaItem = MediaItem.Builder().setUri(url)
             .apply { currentMime?.let { setMimeType(it) } }
+            .build()
+        // 清掉上一频道残留的音轨/字幕覆盖：覆盖指向旧频道的轨道组，
+        // 新频道无匹配轨道时会没声音；记住的偏好在轨道就绪后重新套用
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .build()
         player.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem))
         player.prepare()

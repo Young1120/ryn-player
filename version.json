@@ -1,6 +1,6 @@
 {
-  "version": "0.5.10",
-  "name": "云幕直播 v0.5.10",
-  "notes": "修复TV检查更新时焦点跳到订阅源分类的问题。",
+  "version": "0.5.11",
+  "name": "云幕直播 v0.5.11",
+  "notes": "提高直播源兼容性：RTMP线路支持、解码器兜底、修复切台后偶发没声音。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }

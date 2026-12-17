@@ -1033,6 +1033,22 @@ private fun TvPlaybackSettings(state: AppState) {
             onCheckedChange = { state.updateAutoSwitchEnabled(it) }
         )
     }
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Yt.Card)
+            .padding(horizontal = 22.dp, vertical = 18.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("解码方式：兼容优先", color = Yt.TextMain, fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold)
+            Text("关=硬件优先（流畅省电）；开=优先系统软件解码，治花屏、没声音，切换后自动重播当前频道",
+                color = Yt.TextSub, fontSize = 17.sp, lineHeight = 24.sp)
+        }
+        YtSwitch(
+            checked = state.preferSoftwareDecoder,
+            onCheckedChange = { state.updatePreferSoftwareDecoder(it) }
+        )
+    }
     TvSettingCycleRow(
         label = "频道面板自动关闭",
         value = if (panelTimeout <= 0) "不自动关闭" else "$panelTimeout 秒无操作",
@@ -1187,6 +1203,23 @@ fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit
                 YtSwitch(
                     checked = state.autoSwitchEnabled,
                     onCheckedChange = { state.updateAutoSwitchEnabled(it) }
+                )
+            }
+
+            Row(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Yt.Card)
+                    .padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("解码方式：兼容优先", color = Yt.TextMain, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold)
+                    Text("关=硬件优先；开=优先系统软件解码，治花屏、没声音",
+                        color = Yt.TextSub, fontSize = 13.sp, lineHeight = 19.sp)
+                }
+                YtSwitch(
+                    checked = state.preferSoftwareDecoder,
+                    onCheckedChange = { state.updatePreferSoftwareDecoder(it) }
                 )
             }
 
