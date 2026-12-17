@@ -1,0 +1,20 @@
+name: publish-release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APKs
+        run: |
+          curl -L -o yunmu-tv-v0.5.17.apk "https://muse.ai/files/1454263031105076/2895227434268285/fdabnpy7l4pan7fhzxj55l8z/yunmu-tv-v0.5.17.apk"
+          curl -L -o yunmu-phone-v0.5.17.apk "https://muse.ai/files/1454263031105076/994700130107506/qq9rupdxzpb3og4cplxi7vhm/yunmu-phone-v0.5.17.apk"
+          echo "466a8444b34659af9ff6c39ca6842a38150cb7317b64da5795d66af091bd0eaa  yunmu-tv-v0.5.17.apk" | sha256sum -c -
+          echo "776adc3266cc106e1d96b5611f8b29a6c09b2ea3bff77400a46dbf65e9f85dc6  yunmu-phone-v0.5.17.apk" | sha256sum -c -
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.5.17 yunmu-tv-v0.5.17.apk yunmu-phone-v0.5.17.apk --repo Young1120/yunmu-live --title "云幕直播 v0.5.17" --notes "遗留问题全部修复：手机全屏按钮可读、EPG 匹配性能、节目搜索防抖、画中画只显示画面、预约角标与存储、备份同步、设置自动保存等。TV 版 com.yunmu.tv，手机版 com.yunmu.app，同签名覆盖升级。GPL-3.0，公开版不内置默认源，请自行添加订阅。"
