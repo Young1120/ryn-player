@@ -165,7 +165,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.9"
+        const val CURRENT_VERSION = "0.5.10"
     }
 
     // ---- 自动切换线路状态 ----
@@ -215,13 +215,8 @@ class AppState(
             buffering = false
             playError = "全部 ${ch.lines.size} 条线路均不可用（最后服务器 " +
                 PlaybackUrls.hostOf(currentPlayUrl) + "），可重试或手动切线路"
-            ErrorLog.record("播放", "频道「${ch.name}」全部 ${ch.lines.size} 条线路均不可用")
             return false
         }
-        ErrorLog.record(
-            "自动切线",
-            "频道「${ch.name}」线路 ${currentLine + 1} $reason，切换到线路 ${next + 1}"
-        )
         notifySwitch("线路 ${currentLine + 1} $reason，已自动切换到线路 ${next + 1}")
         playLine(currentIndex, next, auto = true)
         return true
@@ -359,12 +354,6 @@ class AppState(
         override fun onPlayerError(error: PlaybackException) {
             val host = PlaybackUrls.hostOf(currentPlayUrl)
             val reason = playbackErrorReason(error)
-            ErrorLog.record(
-                "播放",
-                "播放失败：$reason（${error.errorCodeName}）频道「${currentChannel?.name ?: "?"}」" +
-                    "线路 ${currentLine + 1} 服务器 $host",
-                error.cause?.message ?: error.message ?: ""
-            )
             cancelAutoJobs()
             // 格式误判兜底：按 HLS 试播解析失败时，换普通流重试一次（无后缀地址两种都有）
             val parsingError = error.errorCode in setOf(
@@ -397,11 +386,6 @@ class AppState(
     }
 
     init {
-        ErrorLog.init(context, CURRENT_VERSION)
-        if (ErrorLog.consumeCrashNotice()) {
-            switchNotice = "上次运行发生错误，可在设置「报错日志」查看"
-            noticeEvent++
-        }
         player.addListener(listener)
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
     }
@@ -782,7 +766,7 @@ class AppState(
                     updateInfo = null
                     if (!silent) updateMessage = "已是最新版本（$CURRENT_VERSION）"
                 } else if (!silent) {
-                    lastError?.let { ErrorLog.recordError("更新检查", "检查更新失败", it) }
+                    lastError?.let {  }
                     updateMessage = "检查更新失败：${UpdateCheck.failureMessage(errors)}"
                 }
             } finally {
@@ -890,11 +874,6 @@ class AppState(
                             buffering = false
                             playError = "播放失败：加载超时（服务器 " +
                                 PlaybackUrls.hostOf(currentPlayUrl) + " 无响应）"
-                            ErrorLog.record(
-                                "播放",
-                                "起播超时重连后仍失败 频道「${ch.name}」线路 ${ln + 1} " +
-                                    "服务器 ${PlaybackUrls.hostOf(currentPlayUrl)}"
-                            )
                         }
                     }
                 }
@@ -906,12 +885,10 @@ class AppState(
     fun playChannelAt(channelIndex: Int) {
         val ch = channels.getOrNull(channelIndex)
         if (ch == null) {
-            ErrorLog.record("选台", "选台失败：频道下标 $channelIndex 不存在（共 ${channels.size} 个频道）")
             notifySwitch("选台失败：频道不存在")
             return
         }
         if (ch.lines.isEmpty()) {
-            ErrorLog.record("选台", "选台失败：频道「${ch.name}」没有可用线路")
             notifySwitch("「${ch.name}」没有可用线路，换个频道试试")
             return
         }
@@ -939,7 +916,6 @@ class AppState(
                 return
             }
         }
-        ErrorLog.record("选台", "顺序换台失败：没有可播放的频道（隐藏/锁定/无线路）")
         notifySwitch("没有可播放的频道")
     }
 
@@ -1065,7 +1041,6 @@ class AppState(
             throw e
         } catch (e: Exception) {
             // EPG 拉取失败不影响播放，继续用缓存
-            ErrorLog.recordError("EPG", "节目单拉取失败：$url", e)
         }
     }
 
@@ -1164,7 +1139,6 @@ class AppState(
                         synchronized(errors) {
                             errors += "${src.name}：${e.message ?: e.javaClass.simpleName}"
                         }
-                        ErrorLog.recordError("订阅", "订阅「${src.name}」拉取失败：${src.url}", e)
                         null
                     }
                 }

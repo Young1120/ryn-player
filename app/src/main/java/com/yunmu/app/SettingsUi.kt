@@ -327,7 +327,7 @@ private fun SectionTitle(icon: ImageVector, title: String, big: Boolean) {
 }
 
 @Composable
-private fun AboutBlock(state: AppState, big: Boolean, version: String = "0.5.8") {
+private fun AboutBlock(state: AppState, big: Boolean, version: String = AppState.CURRENT_VERSION) {
     val fs = if (big) 18 else 14
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Yt.Card).padding(18.dp),
@@ -400,9 +400,10 @@ private fun UpdateCheckBlock(state: AppState, big: Boolean) {
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        // 不用 enabled=false 防重复点击：TV 上焦点元素被禁用会丢焦点，
+        // 焦点搜索跳到第一个可聚焦元素（订阅源分类），看起来像跳页。
         YtPrimaryButton(
-            onClick = { state.checkForUpdate() },
-            enabled = !state.updateChecking,
+            onClick = { if (!state.updateChecking) state.checkForUpdate() },
             shape = RoundedCornerShape(14.dp)
         ) {
             Icon(Icons.Filled.Refresh, contentDescription = null)
@@ -459,7 +460,7 @@ private fun UpdateCheckBlock(state: AppState, big: Boolean) {
 /** 版权与免责声明全文（与 files/云幕直播-项目介绍与声明.md 同步，许可证为 GPL-3.0） */
 private val DeclarationSections = listOf(
     "隐私说明" to listOf(
-        "本应用不收集、不上传任何个人信息，不含广告与统计 SDK。订阅地址、收藏、观看记录仅保存在设备本地。报错日志（崩溃与关键错误）同样只保存在设备本地、不会自动上传，导出前已脱敏（订阅地址只保留域名），是否分享由你决定。播放时，直播源服务器会看到你的 IP 地址与所观看的频道，这是网络播放的正常行为；使用明文 HTTP 源时，同一网络内可被监听，请自行评估风险。"
+        "本应用不收集、不上传任何个人信息，不含广告与统计 SDK。订阅地址、收藏、观看记录仅保存在设备本地。播放时，直播源服务器会看到你的 IP 地址与所观看的频道，这是网络播放的正常行为；使用明文 HTTP 源时，同一网络内可被监听，请自行评估风险。"
     ),
     "版权声明" to listOf(
         "云幕直播的源代码版权归其作者所有，按所附开源许可证授权使用（见仓库中的 LICENSE 文件）。",
@@ -639,10 +640,8 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
 private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
     val context = LocalContext.current
     var showPush by remember { mutableStateOf(false) }
-    val fileLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun handlePicked(uri: Uri?) {
+        if (uri == null) return
         runCatching {
             val name = queryDisplayName(context, uri)
                 ?.substringBeforeLast(".")?.ifBlank { null } ?: "本地文件"
@@ -655,8 +654,16 @@ private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
                 !text.contains("://")
             ) error("不是有效的 m3u/txt 订阅文件")
             form.addLocalSource(name, text)
-        }.onFailure { ErrorLog.recordError("文件导入", "订阅文件导入失败", it); form.message = "文件导入失败：${it.message}" }
+        }.onFailure {  form.message = "文件导入失败：${it.message}" }
     }
+    val fileLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { handlePicked(it) }
+    // 部分电视没有系统文件选择器（DocumentsUI 被裁剪），OpenDocument 直接抛
+    // ActivityNotFound；退到 GetContent，电视自带文件管理器通常能响应这个。
+    val getContentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { handlePicked(it) }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         YtPrimaryButton(
             onClick = { showPush = true },
@@ -669,7 +676,12 @@ private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
             onClick = {
                 runCatching {
                     fileLauncher.launch(arrayOf("*/*"))
-                }.onFailure { form.message = "这台设备没有文件选择器，可用扫码添加。" }
+                }.onFailure {
+                    runCatching { getContentLauncher.launch("*/*") }
+                        .onFailure {
+                            form.message = "这台设备没有文件选择器，可用扫码添加，或把订阅地址粘贴到上方手动添加。"
+                        }
+                }
             },
             shape = RoundedCornerShape(14.dp)
         ) {
@@ -705,7 +717,7 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
                 it.write(json.toByteArray(Charsets.UTF_8))
             } ?: error("无法写入文件")
             form.message = "备份已导出（订阅、收藏、设置、好线路）。"
-        }.onFailure { ErrorLog.recordError("备份", "备份导出失败", it); form.message = "导出失败：${it.message}" }
+        }.onFailure {  form.message = "导出失败：${it.message}" }
     }
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -718,7 +730,7 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
             val text = bytes.toString(Charsets.UTF_8)
             val summary = Backup.inspect(text) ?: error("不是云幕直播的备份文件")
             pendingImport = text to summary
-        }.onFailure { ErrorLog.recordError("备份", "备份导入失败", it); form.message = "导入失败：${it.message}" }
+        }.onFailure {  form.message = "导入失败：${it.message}" }
     }
     Text(
         "把订阅源、EPG 地址、收藏、最近观看、设置与记住的好线路导出为 JSON 文件，" +
@@ -778,7 +790,7 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
                                 form.reloadFromStore()
                                 state.applyRestoredBackup()
                                 form.message = "已恢复 $count 个订阅源，正在刷新…"
-                            }.onFailure { ErrorLog.recordError("备份", "备份恢复失败", it); form.message = "恢复失败：${it.message}" }
+                            }.onFailure {  form.message = "恢复失败：${it.message}" }
                             pendingImport = null
                         },
                         shape = RoundedCornerShape(14.dp)
@@ -835,7 +847,7 @@ private fun EpgAutoRow(state: AppState, form: SettingsForm, big: Boolean) {
 fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
     val form = remember { SettingsForm(state.store) { state.refresh() } }
     var section by remember { mutableStateOf(0) }
-    val sections = listOf("订阅源", "节目单", "请求头", "播放", "家长锁", "备份恢复", "报错日志", "关于", "版权与免责")
+    val sections = listOf("订阅源", "节目单", "请求头", "播放", "家长锁", "备份恢复", "关于", "版权与免责")
 
     Row(Modifier.fillMaxSize().background(Yt.Bg).padding(36.dp)) {
         Column(Modifier.width(284.dp).fillMaxHeight()) {
@@ -938,12 +950,8 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                     BackupSection(state, form, big = true)
                 }
                 6 -> {
-                    SectionTitle(Icons.Filled.Info, "报错日志", big = true)
-                    ErrorLogSection(big = true)
-                }
-                7 -> {
                     SectionTitle(Icons.Filled.Info, "关于", big = true)
-                    AboutBlock(state, big = true, version = "0.5.8")
+                    AboutBlock(state, big = true, version = AppState.CURRENT_VERSION)
                     Text(
                         "遥控器只需方向键、确认和返回：上下换台，左右或确认在播放页打开选台列表，" +
                             "返回分层关闭（详情→面板→信息条→退出确认）。回切、刷新、画面比例、" +
@@ -1190,13 +1198,10 @@ fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit
             SectionTitle(Icons.Filled.Info, "备份与恢复", big = false)
             BackupSection(state, form, big = false)
 
-            Spacer(Modifier.height(6.dp))
-            SectionTitle(Icons.Filled.Info, "报错日志", big = false)
-            ErrorLogSection(big = false)
 
             Spacer(Modifier.height(6.dp))
             SectionTitle(Icons.Filled.Info, "关于", big = false)
-            AboutBlock(state, big = false, version = "0.5.8")
+            AboutBlock(state, big = false, version = AppState.CURRENT_VERSION)
             YtSecondaryButton(
                 onClick = { showDeclaration = true },
                 shape = RoundedCornerShape(14.dp),
@@ -1711,166 +1716,5 @@ private fun ParentalLockSection(state: AppState, big: Boolean) {
                 }
             )
         }
-    }
-}
-
-/**
- * 报错日志：查看最近日志（点开详情）、导出/分享、清空。
- * 日志纯本地保存、不自动上传，导出文本已脱敏（订阅地址只保留域名）。
- * TV 端用 SAF 导出到文件（U 盘等），手机端可系统分享或导出文件；条目行可聚焦，遥控器可操作。
- */
-@Composable
-private fun ErrorLogSection(big: Boolean) {
-    val context = LocalContext.current
-    var reloadTick by remember { mutableIntStateOf(0) }
-    val entries = remember(reloadTick) { ErrorLog.entries() }
-    var expanded by remember { mutableIntStateOf(-1) }
-    var confirmClear by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("") }
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("text/plain")
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            context.contentResolver.openOutputStream(uri)?.use {
-                it.write(ErrorLog.exportText().toByteArray(Charsets.UTF_8))
-            } ?: error("无法写入文件")
-            message = "日志已导出到所选文件。"
-        }.onFailure {
-            ErrorLog.recordError("日志", "日志导出失败", it)
-            message = "导出失败：${it.message}"
-        }
-    }
-    Text(
-        "崩溃与关键错误（订阅/节目单拉取失败、播放错误、自动切线等）会记录在这里，" +
-            "只保存在本机、不会自动上传，最多保留最近 200 条。导出文本已脱敏：" +
-            "订阅地址只保留域名，不含密码与 PIN。遇到问题时可导出日志发给开发者排查。",
-        color = Yt.TextSub, fontSize = if (big) 18.sp else 14.sp,
-        lineHeight = if (big) 26.sp else 20.sp
-    )
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        YtPrimaryButton(
-            onClick = {
-                runCatching { exportLauncher.launch("yunmu-error-log.txt") }
-                    .onFailure { message = "这台设备没有文件选择器，无法导出。" }
-            },
-            enabled = entries.isNotEmpty(),
-            shape = RoundedCornerShape(14.dp)
-        ) {
-            Text("导出日志", fontSize = if (big) 19.sp else 15.sp,
-                fontWeight = FontWeight.Bold)
-        }
-        if (!big) {
-            YtSecondaryButton(
-                onClick = {
-                    runCatching {
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "云幕直播报错日志")
-                            // 分享文本限长，避免超过系统传输上限
-                            putExtra(Intent.EXTRA_TEXT, ErrorLog.exportText().take(100_000))
-                        }
-                        context.startActivity(Intent.createChooser(send, "分享报错日志"))
-                    }.onFailure { message = "没有可用的分享应用，可改用导出日志。" }
-                },
-                enabled = entries.isNotEmpty(),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text("分享日志",
-                    fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-        YtSecondaryButton(
-            onClick = { confirmClear = true },
-            enabled = entries.isNotEmpty(),
-            shape = RoundedCornerShape(14.dp)
-        ) {
-            Text("清空日志",
-                fontSize = if (big) 19.sp else 15.sp, fontWeight = FontWeight.Bold)
-        }
-    }
-    if (confirmClear) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("确定清空全部日志？", color = Yt.TextMain,
-                fontSize = if (big) 19.sp else 15.sp, fontWeight = FontWeight.SemiBold)
-            YtPrimaryButton(
-                onClick = {
-                    ErrorLog.clear()
-                    confirmClear = false
-                    expanded = -1
-                    reloadTick++
-                    message = "日志已清空。"
-                },
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text("确认清空", fontWeight = FontWeight.Bold)
-            }
-            YtSecondaryButton(
-                onClick = { confirmClear = false },
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text("取消", color = Yt.TextMain)
-            }
-        }
-    }
-    if (message.isNotEmpty()) {
-        Text(message, color = Yt.Warning, fontSize = if (big) 18.sp else 14.sp)
-    }
-    if (entries.isEmpty()) {
-        Text("暂无报错日志。", color = Yt.TextSub,
-            fontSize = if (big) 18.sp else 14.sp)
-    }
-    entries.take(50).forEachIndexed { i, entry ->
-        var focused by remember { mutableStateOf(false) }
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                .background(if (big && focused) Yt.Selected else Yt.BtnBg)
-                .border(
-                    if (big && focused) 3.dp else 1.dp,
-                    if (big && focused) Yt.Cream else Yt.BtnBorder,
-                    RoundedCornerShape(14.dp)
-                )
-                .onFocusChanged { focused = it.isFocused }
-                .clickable { expanded = if (expanded == i) -1 else i }
-                .padding(horizontal = 16.dp, vertical = if (big) 14.dp else 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    entry.type, color = Yt.OnAccent,
-                    fontSize = if (big) 15.sp else 12.sp, fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clip(RoundedCornerShape(7.dp))
-                        .background(if (entry.type == "崩溃") Yt.Error else Yt.Accent)
-                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(entry.timeLabel(), color = if (big && focused) Yt.OnSelected else Yt.TextSub,
-                    fontSize = if (big) 16.sp else 13.sp)
-                Spacer(Modifier.weight(1f))
-                Text(if (expanded == i) "收起" else "详情", color = Yt.Accent,
-                    fontSize = if (big) 16.sp else 13.sp)
-            }
-            Text(entry.summary, color = if (big && focused) Yt.OnSelected else Yt.BtnText,
-                fontSize = if (big) 19.sp else 15.sp,
-                maxLines = if (expanded == i) Int.MAX_VALUE else 2,
-                overflow = TextOverflow.Ellipsis)
-            if (expanded == i) {
-                Text("时间 ${entry.fullTimeLabel()} · 版本 ${entry.version} · ${entry.device}",
-                    color = Yt.TextSub, fontSize = if (big) 16.sp else 13.sp,
-                    lineHeight = if (big) 23.sp else 19.sp)
-                if (entry.detail.isNotBlank()) {
-                    Text(entry.detail, color = Yt.TextSub,
-                        fontSize = if (big) 15.sp else 12.sp,
-                        lineHeight = if (big) 21.sp else 17.sp)
-                }
-            }
-        }
-    }
-    if (entries.size > 50) {
-        Text("仅显示最近 50 条，导出可查看全部 ${entries.size} 条。",
-            color = Yt.TextSub, fontSize = if (big) 16.sp else 13.sp)
     }
 }
