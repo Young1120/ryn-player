@@ -208,7 +208,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.12"
+        const val CURRENT_VERSION = "0.5.13"
     }
 
     // ---- 自动切换线路状态 ----
@@ -429,7 +429,6 @@ class AppState(
     }
 
     init {
-        loadReminders()
         player.addListener(listener)
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
     }
@@ -455,6 +454,8 @@ class AppState(
                         val title: String, val startMs: Long)
     var reminders by mutableStateOf<List<Reminder>>(emptyList())
         private set
+
+    init { loadReminders() }
 
     fun isReminded(channel: Channel, programme: Programme): Boolean =
         reminders.any { it.channelKey == channel.key && it.startMs == programme.startMs }
