@@ -1,0 +1,47 @@
+name: publish-release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TV_URL: "https://muse.ai/files/1454263031105076/1635064198641393/5bl2xt49omfgizneim2kuxuv/yunmu-tv-v0.5.10.apk"
+      PHONE_URL: "https://muse.ai/files/1454263031105076/1676184170855200/4l362vxjw7ok0fb6nz5ky1a8/yunmu-phone-v0.5.10.apk"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and verify APKs
+        run: |
+          if gh release view v0.5.10 >/dev/null 2>&1; then
+            echo "Release v0.5.10 already exists, nothing to do."
+            exit 0
+          fi
+          curl -fL "$TV_URL" -o yunmu-tv-v0.5.10.apk
+          curl -fL "$PHONE_URL" -o yunmu-phone-v0.5.10.apk
+          echo "7421ce76b77536a867f27e6479c19cc2e8bed3b1dc8ef2b464a630b9305b3222  yunmu-tv-v0.5.10.apk" | sha256sum -c -
+          echo "5566ce9d64be34a587c6c1eebe1e7c59e6e219e92b1e3b5beeda11d82b8d676d  yunmu-phone-v0.5.10.apk" | sha256sum -c -
+      - name: Create release
+        run: |
+          if gh release view v0.5.10 >/dev/null 2>&1; then
+            echo "Release v0.5.10 already exists, nothing to do."
+            exit 0
+          fi
+          cat > notes.md <<'EOF'
+          简洁清新的 Android IPTV 直播播放器，电视版与手机版双 App。GPL-3.0 开源，公开版不内置默认源，用户自加订阅。
+
+          ## 本版变化
+          - 修复 TV 检查更新时焦点跳到订阅源分类的问题
+          - 文件导入无系统选择器时改用电视自带文件管理器兜底
+          - 删除报错日志功能，设置更简洁
+          - 含 v0.5.9：TV 输入框确认才弹编辑框、扫码弹窗缩小、多源并行拉取
+
+          ## 下载
+          - TV 版：yunmu-tv-v0.5.10.apk（com.yunmu.tv，SHA-256 7421ce76b77536a867f27e6479c19cc2e8bed3b1dc8ef2b464a630b9305b3222）
+          - 手机版：yunmu-phone-v0.5.10.apk（com.yunmu.app，SHA-256 5566ce9d64be34a587c6c1eebe1e7c59e6e219e92b1e3b5beeda11d82b8d676d）
+
+          Android 6.0（API 23）及以上，同签名可覆盖升级。本软件只是播放器，不提供、不存储、不分发任何直播内容。权限仅联网与网络状态。
+          EOF
+          gh release create v0.5.10 yunmu-tv-v0.5.10.apk yunmu-phone-v0.5.10.apk \
+            --title "云幕直播 v0.5.10" --notes-file notes.md
