@@ -1,0 +1,649 @@
+package com.yunmu.app
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
+import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 云幕直播品牌视觉（v0.4.4 奶油橙版）
+ * 配色取自用户提供的图标：奶油白云朵 + 活力橙屏幕 + 蜜桃高光。
+ * 双端同色板、不同明暗：
+ * - 手机浅色：Bg #FFF6EC / Surface #FFFBF5 / Card #FFFFFF（94%）/
+ *   Panel #FFFDF9（96%）/ PanelSoft #FFE8D2（88%）/
+ *   Accent #F97316 / AccentDeep #C2410C / Live #2F9E6E /
+ *   Warning #B45309 / Error #DC2626 / Text #3A2A20 / Sub #7A6252 /
+ *   Outline #E8C7AC。播放区与全屏仍为深色底衬托视频。
+ * - TV 暖深色：Bg #241611 / Surface #2E1B12 / Card #3A2317（92%）/
+ *   Panel #2E1B12（94%）/ PanelSoft #4A2C1B（78%）/
+ *   Accent #FF8A3D / AccentDeep #F97316 / Live #58C98B /
+ *   Warning #FFC24D / Error #FF7A6B / Text #FFF6EC / Sub #E7C9B0 /
+ *   Outline #8A5A3B。保证 75 寸电视远看对比度，不用全浅色刺眼。
+ */
+object Yt {
+    private val isTv = AppFlavor.IS_TV
+    val Bg = if (isTv) Color(0xFF241611) else Color(0xFFFFF6EC)
+    val Surface = if (isTv) Color(0xFF2E1B12) else Color(0xFFFFFBF5)
+    val Card = if (isTv) Color(0xEB3A2317) else Color(0xF0FFFFFF)
+    val Panel = if (isTv) Color(0xF02E1B12) else Color(0xF5FFFDF9)
+    val PanelSoft = if (isTv) Color(0xC74A2C1B) else Color(0xE0FFE8D2)
+    val Accent = if (isTv) Color(0xFFFF8A3D) else Color(0xFFF97316)
+    val AccentDeep = if (isTv) Color(0xFFF97316) else Color(0xFFC2410C)
+    val OnAccent = if (isTv) Color(0xFF241611) else Color(0xFF3A2A20)
+    val Live = if (isTv) Color(0xFF58C98B) else Color(0xFF2F9E6E)
+    val Warning = if (isTv) Color(0xFFFFC24D) else Color(0xFFB45309)
+    val Error = if (isTv) Color(0xFFFF7A6B) else Color(0xFFDC2626)
+    val TextMain = if (isTv) Color(0xFFFFF6EC) else Color(0xFF3A2A20)
+    val TextSub = if (isTv) Color(0xFFE7C9B0) else Color(0xFF7A6252)
+    val Outline = if (isTv) Color(0xFF8A5A3B) else Color(0xFFE8C7AC)
+    // —— 唯一配色规范（v0.5.5）：业务代码只准引用 Yt.* 令牌，禁止写死颜色 ——
+    // 主色 Accent / 深主色 AccentDeep / 背景 Bg / 表面 Surface / 卡片 Card /
+    // 文字 TextMain / 次文字 TextSub / 描边 Outline / 直播 Live / 警告 Warning / 错误 Error
+    val Cream = Color(0xFFFFF6EC)            // 奶油：主按钮底、聚焦粗描边
+    val DarkText = Color(0xFF5C2A0E)         // 深棕字：橙底/奶油底上的文字
+    val Selected = Accent                    // 选中/聚焦底
+    val OnSelected = DarkText                // 选中/聚焦文字
+    val FocusBorder = Cream                  // 聚焦描边
+    // v0.5.8 真统一：同一端所有按钮类元素未选中同底同字同描边，
+    // 选中/聚焦同为橙底+深棕字+奶油粗边；主/次只差描边粗细与字重。
+    val BtnBg = if (isTv) Color(0xFF3A2317) else Color(0xFFFFFFFF)
+    val BtnText = if (isTv) Cream else Color(0xFF3A2A20)
+    val BtnBorder = Color(0xFFFFB37E)
+    val BorderSoft = BtnBorder
+    val DisabledBg = BtnBg.copy(alpha = 0.45f)
+    val DisabledText = TextSub
+    val OnDark = Color.White                 // 视频/全屏深色衬底上的文字图标
+    val VideoBg = Color.Black                // 播放画面底
+    val Transparent = Color.Transparent
+    val ScrimStrong = Color(0xCC000000)
+    val ScrimMedium = Color(0x80000000)
+    val ScrimLight = Color(0x66000000)
+    val ScrimGradientDark = Brush.verticalGradient(listOf(Transparent, Color(0xB3000000)))
+    val QrBg = Color.White
+    val QrFg = Color(0xFF2A1A10)
+    val ScrimGradient = Brush.verticalGradient(
+        listOf(Color.Transparent, Bg.copy(alpha = 0.50f), Bg.copy(alpha = 0.85f))
+    )
+}
+
+@Composable
+fun YunmuTheme(content: @Composable () -> Unit) {
+    val colorScheme = if (AppFlavor.IS_TV) {
+        darkColorScheme(
+            primary = Yt.Accent,
+            onPrimary = Yt.OnAccent,
+            secondary = Yt.Live,
+            background = Yt.Bg,
+            onBackground = Yt.TextMain,
+            surface = Yt.Surface,
+            onSurface = Yt.TextMain,
+            surfaceVariant = Yt.Card,
+            onSurfaceVariant = Yt.TextSub,
+            outline = Yt.Outline,
+            error = Yt.Error
+        )
+    } else {
+        lightColorScheme(
+            primary = Yt.Accent,
+            onPrimary = Yt.OnAccent,
+            secondary = Yt.Live,
+            background = Yt.Bg,
+            onBackground = Yt.TextMain,
+            surface = Yt.Surface,
+            onSurface = Yt.TextMain,
+            surfaceVariant = Yt.Card,
+            onSurfaceVariant = Yt.TextSub,
+            outline = Yt.Outline,
+            error = Yt.Error
+        )
+    }
+    MaterialTheme(colorScheme = colorScheme, content = content)
+}
+
+/** 画质标记：频道名含 4K/超高清时显示小徽标（标称画质，实际以播放分辨率为准） */
+@Composable
+fun QualityBadge(channelName: String, fontSize: Int = 12) {
+    val label = when {
+        channelName.contains("4K", ignoreCase = true) -> "4K"
+        channelName.contains("超高清") -> "超高清"
+        else -> return
+    }
+    Box(
+        Modifier.clip(RoundedCornerShape(6.dp))
+            .background(Yt.Accent.copy(alpha = 0.20f))
+            .padding(horizontal = 6.dp, vertical = 1.dp)
+    ) {
+        Text(label, color = Yt.Accent, fontSize = fontSize.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+/** 自绘图标（material-icons-core 没有的几个），24dp 网格 */
+object YtIcons {
+    val Pause: ImageVector = ImageVector.Builder("Pause", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(6f, 4f); horizontalLineTo(10f); verticalLineTo(20f); horizontalLineTo(6f); close()
+            moveTo(14f, 4f); horizontalLineTo(18f); verticalLineTo(20f); horizontalLineTo(14f); close()
+        }
+    }.build()
+
+    val SkipNext: ImageVector = ImageVector.Builder("SkipNext", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(5f, 5f); lineTo(15f, 12f); lineTo(5f, 19f); close()
+            moveTo(16f, 5f); horizontalLineTo(19f); verticalLineTo(19f); horizontalLineTo(16f); close()
+        }
+    }.build()
+
+    val SkipPrevious: ImageVector = ImageVector.Builder("SkipPrevious", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(19f, 5f); lineTo(9f, 12f); lineTo(19f, 19f); close()
+            moveTo(5f, 5f); horizontalLineTo(8f); verticalLineTo(19f); horizontalLineTo(5f); close()
+        }
+    }.build()
+
+    val LiveTv: ImageVector = ImageVector.Builder("LiveTv", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            // 天线
+            moveTo(12f, 6.5f); lineTo(6.2f, 2.2f); lineTo(5f, 3.6f); lineTo(10.4f, 7.6f)
+            horizontalLineTo(4f); curveTo(2.9f, 7.6f, 2f, 8.5f, 2f, 9.6f)
+            verticalLineTo(18f); curveTo(2f, 19.1f, 2.9f, 20f, 4f, 20f)
+            horizontalLineTo(20f); curveTo(21.1f, 20f, 22f, 19.1f, 22f, 18f)
+            verticalLineTo(9.6f); curveTo(22f, 8.5f, 21.1f, 7.6f, 20f, 7.6f)
+            horizontalLineTo(13.6f); lineTo(19f, 3.6f); lineTo(17.8f, 2.2f); close()
+            // 屏幕内挖空（用 even-odd 不便，画内框为背景色块由调用方 tint 决定不适用；改画播放三角）
+            moveTo(10f, 11f); lineTo(15.5f, 14.2f); lineTo(10f, 17.4f); close()
+        }
+    }.build()
+
+    val Pip: ImageVector = ImageVector.Builder("Pip", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(3f, 5f); horizontalLineTo(21f); verticalLineTo(7f); horizontalLineTo(3f); close()
+            moveTo(3f, 7f); horizontalLineTo(5f); verticalLineTo(19f); horizontalLineTo(3f); close()
+            moveTo(19f, 7f); horizontalLineTo(21f); verticalLineTo(19f); horizontalLineTo(19f); close()
+            moveTo(3f, 17f); horizontalLineTo(11f); verticalLineTo(19f); horizontalLineTo(3f); close()
+            moveTo(12f, 12f); horizontalLineTo(19f); verticalLineTo(17f); horizontalLineTo(12f); close()
+        }
+    }.build()
+
+    val Grid: ImageVector = ImageVector.Builder("Grid", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(4f, 4f); horizontalLineTo(11f); verticalLineTo(11f); horizontalLineTo(4f); close()
+            moveTo(13f, 4f); horizontalLineTo(20f); verticalLineTo(11f); horizontalLineTo(13f); close()
+            moveTo(4f, 13f); horizontalLineTo(11f); verticalLineTo(20f); horizontalLineTo(4f); close()
+            moveTo(13f, 13f); horizontalLineTo(20f); verticalLineTo(20f); horizontalLineTo(13f); close()
+        }
+    }.build()
+
+    val SwapBack: ImageVector = ImageVector.Builder("SwapBack", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(6.99f, 11f); lineTo(3f, 15f); lineTo(6.99f, 19f); verticalLineTo(16f)
+            horizontalLineTo(14f); verticalLineTo(14f); horizontalLineTo(6.99f); close()
+            moveTo(21f, 9f); lineTo(17.01f, 5f); verticalLineTo(8f); horizontalLineTo(10f)
+            verticalLineTo(10f); horizontalLineTo(17.01f); verticalLineTo(13f); close()
+        }
+    }.build()
+
+    val AspectRatio: ImageVector = ImageVector.Builder("AspectRatio", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(2f, 5f); horizontalLineTo(22f); verticalLineTo(19f); horizontalLineTo(2f); close()
+            moveTo(4f, 7f); verticalLineTo(17f); horizontalLineTo(20f); verticalLineTo(7f); close()
+            moveTo(7.5f, 9.5f); horizontalLineTo(16.5f); verticalLineTo(14.5f)
+            horizontalLineTo(7.5f); close()
+        }
+    }.build()
+
+    val Volume: ImageVector = ImageVector.Builder("Volume", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(3f, 9f); verticalLineTo(15f); horizontalLineTo(7f); lineTo(12f, 20f)
+            verticalLineTo(4f); lineTo(7f, 9f); close()
+            moveTo(16.5f, 12f); curveTo(16.5f, 10.23f, 15.48f, 8.71f, 14f, 7.97f)
+            verticalLineTo(16.02f); curveTo(15.48f, 15.29f, 16.5f, 13.77f, 16.5f, 12f); close()
+            moveTo(14f, 3.23f); verticalLineTo(5.29f)
+            curveTo(16.89f, 6.15f, 19f, 8.83f, 19f, 12f)
+            curveTo(19f, 15.17f, 16.89f, 17.85f, 14f, 18.71f)
+            verticalLineTo(20.77f); curveTo(18.01f, 19.86f, 21f, 16.28f, 21f, 12f)
+            curveTo(21f, 7.72f, 18.01f, 4.14f, 14f, 3.23f); close()
+        }
+    }.build()
+
+    val VolumeOff: ImageVector = ImageVector.Builder("VolumeOff", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(3f, 9f); verticalLineTo(15f); horizontalLineTo(7f); lineTo(12f, 20f)
+            verticalLineTo(4f); lineTo(7f, 9f); close()
+            moveTo(16f, 9f); lineTo(21f, 14f); lineTo(19.6f, 15.4f); lineTo(14.6f, 10.4f); close()
+            moveTo(21f, 9f); lineTo(16f, 14f); lineTo(17.4f, 15.4f); lineTo(22.4f, 10.4f); close()
+        }
+    }.build()
+
+    /** 音轨/字幕：字幕框 + 两行字幕线 */
+    val Tracks: ImageVector = ImageVector.Builder("Tracks", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(3f, 5f); horizontalLineTo(21f); verticalLineTo(19f); horizontalLineTo(3f); close()
+            moveTo(5f, 7f); verticalLineTo(17f); horizontalLineTo(19f); verticalLineTo(7f); close()
+            moveTo(7f, 11f); horizontalLineTo(13f); verticalLineTo(13f); horizontalLineTo(7f); close()
+            moveTo(15f, 11f); horizontalLineTo(17f); verticalLineTo(13f); horizontalLineTo(15f); close()
+            moveTo(9f, 14.5f); horizontalLineTo(15f); verticalLineTo(16.5f); horizontalLineTo(9f); close()
+        }
+    }.build()
+
+    val Layers: ImageVector = ImageVector.Builder("Layers", 24.dp, 24.dp, 24f, 24f).apply {
+        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
+            moveTo(12f, 3f); lineTo(22f, 8.5f); lineTo(12f, 14f); lineTo(2f, 8.5f); close()
+            moveTo(2.6f, 12.4f); lineTo(12f, 17.6f); lineTo(21.4f, 12.4f)
+            lineTo(22f, 14.5f); lineTo(12f, 20f); lineTo(2f, 14.5f); close()
+        }
+    }.build()
+}
+
+/** 台标：加载失败或无台标时显示频道名首字占位 */
+@Composable
+fun ChannelLogo(channel: Channel, size: Dp, modifier: Modifier = Modifier) {
+    var failed by remember(channel.key, channel.logo) { mutableStateOf(channel.logo.isNullOrBlank()) }
+    Box(
+        modifier.size(size)
+            .clip(RoundedCornerShape(size * 0.22f))
+            .background(Yt.Accent.copy(alpha = 0.12f)),
+        contentAlignment = Alignment.Center
+    ) {
+        if (!failed) {
+            AsyncImage(
+                model = channel.logo,
+                contentDescription = channel.name,
+                contentScale = ContentScale.Fit,
+                onState = { state ->
+                    if (state is AsyncImagePainter.State.Error) failed = true
+                },
+                modifier = Modifier.size(size * 0.86f)
+            )
+        } else {
+            Text(
+                channel.name.trim().take(2).ifBlank { "TV" },
+                color = Yt.Accent,
+                fontSize = (size.value * 0.34f).sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+
+/**
+ * 统一高对比按钮体系（v0.5.5 唯一配色规范，TV/手机共用同一套语义令牌）：
+ * - 所有按钮未选中同底同字同描边：TV 深棕底 #3A2317 + 奶油字、手机白底 + 深棕字，
+ *   均带浅橙描边；主/次按钮只差描边粗细（2dp/1dp）与字重，不靠底色区分；
+ * - 选中/聚焦（TV 方向键、手机外接键盘）：一律橙底 + 深棕字 + 奶油 3dp 粗描边 + 放大 1.06，
+ *   与未选中态色相完全不同，远看也能一眼分辨当前选中项；
+ * - 禁用：卡片底 + 次要字。按钮内文字/图标不写死颜色，继承 contentColor 随状态切换。
+ */
+
+@Composable
+fun YtPrimaryButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: RoundedCornerShape = RoundedCornerShape(14.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.06f else 1f, label = "primaryBtnScale")
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        shape = shape,
+        border = BorderStroke(
+            if (focused) 3.dp else 2.dp,
+            if (focused) Yt.Cream else Yt.BtnBorder
+        ),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (focused) Yt.Selected else Yt.BtnBg,
+            contentColor = if (focused) Yt.OnSelected else Yt.BtnText,
+            disabledContainerColor = Yt.DisabledBg,
+            disabledContentColor = Yt.DisabledText
+        ),
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .onFocusChanged { focused = it.isFocused },
+        content = content
+    )
+}
+
+@Composable
+fun YtSecondaryButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: RoundedCornerShape = RoundedCornerShape(14.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.06f else 1f, label = "secondaryBtnScale")
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        shape = shape,
+        border = BorderStroke(
+            if (focused) 3.dp else 2.dp,
+            if (focused) Yt.Cream else Yt.BorderSoft
+        ),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (focused) Yt.Selected else Yt.BtnBg,
+            contentColor = if (focused) Yt.OnSelected else Yt.BtnText,
+            disabledContainerColor = Yt.DisabledBg,
+            disabledContentColor = Yt.DisabledText
+        ),
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .onFocusChanged { focused = it.isFocused },
+        content = content
+    )
+}
+
+/**
+ * 统一开关：开=橙轨道+深棕钮、关=浅描边轨道+次要钮；
+ * TV 聚焦时外圈奶油粗描边 + 橙底衬，选中位置一眼可见（手机触摸同样有衬底反馈区）。
+ */
+@Composable
+fun YtSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    var focused by remember { mutableStateOf(false) }
+    Box(
+        modifier
+            .clip(RoundedCornerShape(20.dp))
+            .background(if (focused) Yt.Selected else Yt.Transparent)
+            .border(
+                if (focused) 3.dp else 0.dp,
+                if (focused) Yt.FocusBorder else Yt.Transparent,
+                RoundedCornerShape(20.dp)
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Yt.DarkText,
+                checkedTrackColor = if (focused) Yt.Cream else Yt.Selected,
+                checkedBorderColor = Yt.AccentDeep,
+                uncheckedThumbColor = if (AppFlavor.IS_TV) Yt.Cream else Yt.TextSub,
+                uncheckedTrackColor = Yt.BtnBg,
+                uncheckedBorderColor = Yt.BorderSoft,
+                disabledCheckedThumbColor = Yt.TextSub,
+                disabledCheckedTrackColor = Yt.DisabledBg,
+                disabledUncheckedThumbColor = Yt.TextSub,
+                disabledUncheckedTrackColor = Yt.DisabledBg
+            )
+        )
+    }
+}
+
+/**
+ * 统一图标按钮：未选中带浅底+描边（不再是无底裸图标），聚焦橙底+奶油粗描边+放大。
+ * 图标 tint 由调用方给出语义色时保留；聚焦时底色变橙，深色图标仍清晰。
+ */
+@Composable
+fun YtIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.08f else 1f, label = "iconBtnScale")
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                when {
+                    focused -> Yt.Selected
+                    else -> Yt.BtnBg
+                }
+            )
+            .border(
+                if (focused) 3.dp else 1.dp,
+                if (focused) Yt.Cream else Yt.BorderSoft.copy(alpha = 0.8f),
+                RoundedCornerShape(14.dp)
+            )
+            .onFocusChanged { focused = it.isFocused },
+        content = content
+    )
+}
+
+/**
+ * 统一选择片（分组/日期/工具/标签）：选中=橙底+深棕粗字+奶油描边，
+ * 未选中与所有按钮同底同字同描边；
+ * 聚焦（TV）与选中同为橙底并加奶油 3dp 粗描边+放大，状态不混淆。
+ */
+@Composable
+fun YtChip(
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    shape: RoundedCornerShape = RoundedCornerShape(20.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.06f else 1f, label = "chipScale")
+    val active = focused || selected
+    androidx.compose.foundation.layout.Row(
+        modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(shape)
+            .background(if (active) Yt.Selected else Yt.BtnBg)
+            .border(
+                if (focused) 3.dp else if (selected) 2.dp else 1.dp,
+                if (active) Yt.Cream else Yt.BorderSoft,
+                shape
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .clickable { onClick() },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+        content = content
+    )
+}
+
+/** chip/行内文字与图标在选中（橙底）时用的深棕色，未选中用主文字色 */
+fun ytChipContentColor(selected: Boolean): Color =
+    if (selected) Yt.OnSelected else Yt.BtnText
+
+@Composable
+fun EmptyState(
+    icon: ImageVector,
+    title: String,
+    message: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier.padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            Modifier.size(84.dp).clip(RoundedCornerShape(26.dp)).background(Yt.Card),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = Yt.Accent, modifier = Modifier.size(42.dp))
+        }
+        Spacer(Modifier.height(18.dp))
+        Text(title, color = Yt.TextMain, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            message, color = Yt.TextSub, fontSize = 15.sp,
+            textAlign = TextAlign.Center, lineHeight = 22.sp
+        )
+        if (actionLabel != null && onAction != null) {
+            Spacer(Modifier.height(20.dp))
+            YtPrimaryButton(onClick = onAction) { Text(actionLabel, fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+/** 节目进度条 */
+@Composable
+fun ProgrammeProgress(programme: Programme, modifier: Modifier = Modifier, height: Dp = 5.dp) {
+    var now by remember(programme) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(programme) {
+        while (true) {
+            delay(20_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    val total = (programme.stopMs - programme.startMs).coerceAtLeast(1L)
+    val fraction = ((now - programme.startMs).toFloat() / total).coerceIn(0f, 1f)
+    Box(
+        modifier.height(height).clip(RoundedCornerShape(height / 2))
+            .background(Yt.Outline.copy(alpha = 0.38f))
+    ) {
+        Box(
+            Modifier.fillMaxWidthCompat(fraction).height(height)
+                .clip(RoundedCornerShape(height / 2)).background(Yt.Live)
+        )
+    }
+}
+
+@Composable
+private fun Modifier.fillMaxWidthCompat(fraction: Float): Modifier =
+    this.then(Modifier.fillMaxWidth(fraction))
+
+fun fmtTime(ms: Long): String =
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
+
+/** 实时时钟文本，每 10 秒刷新 */
+@Composable
+fun rememberClockText(withDate: Boolean = true): String {
+    var text by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        val fmt = SimpleDateFormat(
+            if (withDate) "M月d日 EEEE  HH:mm" else "HH:mm", Locale.CHINA
+        )
+        while (true) {
+            text = fmt.format(Date())
+            delay(10_000)
+        }
+    }
+    return text
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+fun PlayerSurface(
+    player: ExoPlayer,
+    modifier: Modifier = Modifier,
+    resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_FIT,
+    onView: ((PlayerView) -> Unit)? = null
+) {
+    AndroidView(
+        factory = { ctx ->
+            PlayerView(ctx).apply {
+                this.player = player
+                useController = false
+                this.resizeMode = resizeMode
+                setShutterBackgroundColor(android.graphics.Color.BLACK)
+                onView?.invoke(this)
+            }
+        },
+        update = {
+            it.player = player
+            it.resizeMode = resizeMode
+        },
+        modifier = modifier.background(Yt.VideoBg)
+    )
+}
+
+/** 当前/下一节目文案块（TV 信息卡与手机共用数据、各自布局时也可复用） */
+@Composable
+fun NowNextText(
+    epg: EpgData?,
+    channel: Channel,
+    nowSize: Int = 17,
+    nextSize: Int = 15,
+    showProgress: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val (now, next) = remember(channel.key, epg) { epg?.nowNext(channel) ?: (null to null) }
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (now != null) {
+            Text(
+                "${fmtTime(now.startMs)}–${fmtTime(now.stopMs)}  ${now.title}",
+                color = Yt.Live, fontSize = nowSize.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            if (showProgress) ProgrammeProgress(now, Modifier.fillMaxWidthCompat(1f))
+        } else {
+            Text("暂无节目单信息", color = Yt.TextSub, fontSize = nowSize.sp)
+        }
+        if (next != null) {
+            Text(
+                "下一节目 ${fmtTime(next.startMs)}  ${next.title}",
+                color = Yt.TextSub, fontSize = nextSize.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}

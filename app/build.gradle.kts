@@ -1,0 +1,150 @@
+import java.util.Properties
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "com.yunmu.app"
+    compileSdk = 35
+    buildToolsVersion = "35.0.0"
+
+    flavorDimensions += "device"
+    productFlavors {
+        create("tv") {
+            dimension = "device"
+            applicationId = "com.yunmu.tv"
+            // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 0.5.4 / 20）
+            versionCode = 24
+            versionName = "0.5.8"
+        }
+        create("phone") {
+            dimension = "device"
+            applicationId = "com.yunmu.app"
+            // 约定：TV / 手机双端版本号同步升版，两 flavor 的 versionCode/versionName 保持一致
+            versionCode = 24
+            versionName = "0.5.8"
+        }
+    }
+
+    defaultConfig {
+        minSdk = 23
+        targetSdk = 35
+        versionCode = 24
+        versionName = "0.5.8"
+        // 通用包：同时包含 32 位与 64 位 ARM native 库（Media3 等）
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
+        }
+    }
+
+    // release 签名信息放在工程外的 hidden_files/signing.properties，不进源码
+    val signingPropsFile = rootProject.file("../hidden_files/signing.properties")
+    val signingProps = Properties()
+    if (signingPropsFile.exists()) {
+        signingPropsFile.inputStream().use { signingProps.load(it) }
+    }
+    signingConfigs {
+        if (signingPropsFile.exists()) {
+            create("release") {
+                storeFile = rootProject.file(signingProps.getProperty("storeFile"))
+                storePassword = signingProps.getProperty("storePassword")
+                keyAlias = signingProps.getProperty("keyAlias")
+                keyPassword = signingProps.getProperty("keyPassword")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            isShrinkResources = false
+            if (signingPropsFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        compose = true
+    }
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
+    implementation(composeBom)
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-core:1.7.6")
+    implementation("androidx.tv:tv-material:1.0.0")
+    implementation("androidx.tv:tv-foundation:1.0.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    val media3 = "1.5.1"
+    implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3")
+    implementation("androidx.media3:media3-exoplayer-dash:$media3")
+    implementation("androidx.media3:media3-exoplayer-rtsp:$media3")
+    implementation("androidx.media3:media3-ui:$media3")
+    implementation("androidx.media3:media3-datasource:$media3")
+
+    implementation("io.coil-kt:coil-compose:2.7.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
+
+// 固定主要依赖版本，避免传递依赖把版本抬到与 compileSdk/Kotlin 不匹配的新版
+configurations.all {
+    resolutionStrategy {
+        force(
+            "androidx.compose.ui:ui:1.7.6",
+            "androidx.compose.ui:ui-android:1.7.6",
+            "androidx.compose.ui:ui-graphics:1.7.6",
+            "androidx.compose.ui:ui-graphics-android:1.7.6",
+            "androidx.compose.ui:ui-text:1.7.6",
+            "androidx.compose.ui:ui-text-android:1.7.6",
+            "androidx.compose.ui:ui-unit:1.7.6",
+            "androidx.compose.ui:ui-unit-android:1.7.6",
+            "androidx.compose.ui:ui-geometry:1.7.6",
+            "androidx.compose.ui:ui-geometry-android:1.7.6",
+            "androidx.compose.ui:ui-util:1.7.6",
+            "androidx.compose.ui:ui-util-android:1.7.6",
+            "androidx.compose.foundation:foundation:1.7.6",
+            "androidx.compose.foundation:foundation-android:1.7.6",
+            "androidx.compose.foundation:foundation-layout:1.7.6",
+            "androidx.compose.foundation:foundation-layout-android:1.7.6",
+            "androidx.compose.material3:material3:1.3.1",
+            "androidx.compose.material3:material3-android:1.3.1",
+            "androidx.compose.animation:animation:1.7.6",
+            "androidx.compose.animation:animation-android:1.7.6",
+            "androidx.compose.animation:animation-core:1.7.6",
+            "androidx.compose.animation:animation-core-android:1.7.6",
+            "androidx.compose.runtime:runtime:1.7.6",
+            "androidx.compose.runtime:runtime-android:1.7.6",
+            "androidx.lifecycle:lifecycle-runtime-ktx:2.8.7",
+            "androidx.lifecycle:lifecycle-runtime-ktx-android:2.8.7",
+            "androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7",
+            "androidx.lifecycle:lifecycle-viewmodel-compose-android:2.8.7",
+            "org.jetbrains.kotlin:kotlin-stdlib:2.0.21"
+        )
+    }
+}

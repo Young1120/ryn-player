@@ -1,0 +1,2735 @@
+package com.yunmu.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.view.PixelCopy
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.media.AudioManager
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+/**
+ * 手机端 UI v0.3.0（触摸，单屏优先）
+ *
+ * 结构：顶部贴边 16:9 播放区 + 当前频道信息条 + 下方标签页
+ * （频道 | 节目单 | 收藏 | 设置）。浏览列表、切标签时播放不中断。
+ * 播放区贴边而非圆角卡片：画面最大、手势区完整，信息条与列表用卡片分层。
+ *
+ * 全屏：右下全屏按钮、点按画面、横置手机三种进入；左上返回按钮、
+ * 系统返回键、竖回手机三种退出，退出不重新加载。
+ * 返回键层级：锁屏提示 → 频道列表/菜单 → 全屏 → 搜索 → 子标签 → 再按一次退出。
+ */
+private enum class PhoneTab(val label: String) {
+    Channels("频道"), Schedule("节目单"), Favorites("收藏"), Settings("设置")
+}
+
+private enum class PhoneMenu { Aspect, Sleep, Line, Tracks }
+
+/** 自绘图标（material-icons-core 没有的几个），24dp 网格 */
+private object PhoneIcons {
+    private fun icon(name: String, block: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit) =
+        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Yt.DarkText)) { block() }
+        }.build()
+
+    val Fullscreen = icon("Fullscreen") {
+        moveTo(7f, 14f); horizontalLineTo(5f); verticalLineTo(19f); horizontalLineTo(10f)
+        verticalLineTo(17f); horizontalLineTo(7f); close()
+        moveTo(5f, 10f); horizontalLineTo(7f); verticalLineTo(7f); horizontalLineTo(10f)
+        verticalLineTo(5f); horizontalLineTo(5f); close()
+        moveTo(17f, 17f); horizontalLineTo(14f); verticalLineTo(19f); horizontalLineTo(19f)
+        verticalLineTo(14f); horizontalLineTo(17f); close()
+        moveTo(14f, 5f); verticalLineTo(7f); horizontalLineTo(17f); verticalLineTo(10f)
+        horizontalLineTo(19f); verticalLineTo(5f); close()
+    }
+    val FullscreenExit = icon("FullscreenExit") {
+        moveTo(5f, 16f); horizontalLineTo(8f); verticalLineTo(19f); horizontalLineTo(10f)
+        verticalLineTo(14f); horizontalLineTo(5f); close()
+        moveTo(8f, 8f); horizontalLineTo(5f); verticalLineTo(10f); horizontalLineTo(10f)
+        verticalLineTo(5f); horizontalLineTo(8f); close()
+        moveTo(14f, 19f); horizontalLineTo(16f); verticalLineTo(16f); horizontalLineTo(19f)
+        verticalLineTo(14f); horizontalLineTo(14f); close()
+        moveTo(16f, 8f); verticalLineTo(5f); horizontalLineTo(14f); verticalLineTo(10f)
+        horizontalLineTo(19f); verticalLineTo(8f); close()
+    }
+    val LockOpen = icon("LockOpen") {
+        moveTo(18f, 8f); horizontalLineTo(17f); verticalLineTo(6f)
+        curveTo(17f, 3.24f, 14.76f, 1f, 12f, 1f)
+        curveTo(9.24f, 1f, 7f, 3.24f, 7f, 6f); horizontalLineTo(9f)
+        curveTo(9f, 4.34f, 10.34f, 3f, 12f, 3f)
+        curveTo(13.66f, 3f, 15f, 4.34f, 15f, 6f); verticalLineTo(8f)
+        horizontalLineTo(6f); curveTo(4.9f, 8f, 4f, 8.9f, 4f, 10f)
+        verticalLineTo(20f); curveTo(4f, 21.1f, 4.9f, 22f, 6f, 22f)
+        horizontalLineTo(18f); curveTo(19.1f, 22f, 20f, 21.1f, 20f, 20f)
+        verticalLineTo(10f); curveTo(20f, 8.9f, 19.1f, 8f, 18f, 8f); close()
+        moveTo(12f, 17f); curveTo(10.9f, 17f, 10f, 16.1f, 10f, 15f)
+        curveTo(10f, 13.9f, 10.9f, 13f, 12f, 13f)
+        curveTo(13.1f, 13f, 14f, 13.9f, 14f, 15f)
+        curveTo(14f, 16.1f, 13.1f, 17f, 12f, 17f); close()
+    }
+    val SleepTimer = icon("SleepTimer") {
+        // 时钟外圈（双圆反向绕行形成圆环）
+        moveTo(12f, 2f); arcTo(10f, 10f, 0f, true, true, 12f, 22f)
+        arcTo(10f, 10f, 0f, true, true, 12f, 2f); close()
+        moveTo(12f, 4.2f); arcTo(7.8f, 7.8f, 0f, true, false, 12f, 19.8f)
+        arcTo(7.8f, 7.8f, 0f, true, false, 12f, 4.2f); close()
+        // 时针 / 分针
+        moveTo(11.1f, 7f); horizontalLineTo(12.9f); verticalLineTo(12.9f)
+        horizontalLineTo(11.1f); close()
+        moveTo(12f, 11.1f); horizontalLineTo(16.2f); verticalLineTo(12.9f)
+        horizontalLineTo(12f); close()
+    }
+    val SwapBack = icon("SwapBack") {
+        moveTo(6.99f, 11f); lineTo(3f, 15f); lineTo(6.99f, 19f); verticalLineTo(16f)
+        horizontalLineTo(14f); verticalLineTo(14f); horizontalLineTo(6.99f); close()
+        moveTo(21f, 9f); lineTo(17.01f, 5f); verticalLineTo(8f); horizontalLineTo(10f)
+        verticalLineTo(10f); horizontalLineTo(17.01f); verticalLineTo(13f); close()
+    }
+    val AspectRatio = icon("AspectRatio") {
+        moveTo(2f, 5f); horizontalLineTo(22f); verticalLineTo(19f); horizontalLineTo(2f); close()
+        moveTo(4f, 7f); verticalLineTo(17f); horizontalLineTo(20f); verticalLineTo(7f); close()
+        moveTo(7.5f, 9.5f); horizontalLineTo(16.5f); verticalLineTo(14.5f)
+        horizontalLineTo(7.5f); close()
+    }
+    val Volume = icon("Volume") {
+        moveTo(3f, 9f); verticalLineTo(15f); horizontalLineTo(7f); lineTo(12f, 20f)
+        verticalLineTo(4f); lineTo(7f, 9f); close()
+        moveTo(16.5f, 12f); curveTo(16.5f, 10.23f, 15.48f, 8.71f, 14f, 7.97f)
+        verticalLineTo(16.02f); curveTo(15.48f, 15.29f, 16.5f, 13.77f, 16.5f, 12f); close()
+        moveTo(14f, 3.23f); verticalLineTo(5.29f)
+        curveTo(16.89f, 6.15f, 19f, 8.83f, 19f, 12f)
+        curveTo(19f, 15.17f, 16.89f, 17.85f, 14f, 18.71f)
+        verticalLineTo(20.77f); curveTo(18.01f, 19.86f, 21f, 16.28f, 21f, 12f)
+        curveTo(21f, 7.72f, 18.01f, 4.14f, 14f, 3.23f); close()
+    }
+    val Brightness = icon("Brightness") {
+        moveTo(12f, 8.6f); arcTo(3.4f, 3.4f, 0f, true, true, 12f, 15.4f)
+        arcTo(3.4f, 3.4f, 0f, true, true, 12f, 8.6f); close()
+        // 八向光线
+        moveTo(11f, 1.5f); horizontalLineTo(13f); verticalLineTo(4.5f); horizontalLineTo(11f); close()
+        moveTo(11f, 19.5f); horizontalLineTo(13f); verticalLineTo(22.5f); horizontalLineTo(11f); close()
+        moveTo(1.5f, 11f); horizontalLineTo(4.5f); verticalLineTo(13f); horizontalLineTo(1.5f); close()
+        moveTo(19.5f, 11f); horizontalLineTo(22.5f); verticalLineTo(13f); horizontalLineTo(19.5f); close()
+        moveTo(4.2f, 5.6f); lineTo(5.6f, 4.2f); lineTo(7.7f, 6.3f); lineTo(6.3f, 7.7f); close()
+        moveTo(16.3f, 17.7f); lineTo(17.7f, 16.3f); lineTo(19.8f, 18.4f); lineTo(18.4f, 19.8f); close()
+        moveTo(17.7f, 7.7f); lineTo(16.3f, 6.3f); lineTo(18.4f, 4.2f); lineTo(19.8f, 5.6f); close()
+        moveTo(6.3f, 16.3f); lineTo(7.7f, 17.7f); lineTo(5.6f, 19.8f); lineTo(4.2f, 18.4f); close()
+    }
+    val VolumeOff = icon("VolumeOff") {
+        moveTo(3f, 9f); verticalLineTo(15f); horizontalLineTo(7f); lineTo(12f, 20f)
+        verticalLineTo(4f); lineTo(7f, 9f); close()
+        moveTo(16f, 9f); lineTo(21f, 14f); lineTo(19.6f, 15.4f); lineTo(14.6f, 10.4f); close()
+        moveTo(21f, 9f); lineTo(16f, 14f); lineTo(17.4f, 15.4f); lineTo(22.4f, 10.4f); close()
+    }
+    val Share = icon("Share") {
+        moveTo(18f, 16.1f); curveTo(17.2f, 16.1f, 16.5f, 16.4f, 15.9f, 16.9f)
+        lineTo(8.9f, 12.7f); curveTo(9f, 12.5f, 9f, 12.2f, 9f, 12f)
+        curveTo(9f, 11.8f, 9f, 11.5f, 8.9f, 11.3f); lineTo(15.9f, 7.1f)
+        curveTo(16.5f, 7.6f, 17.2f, 7.9f, 18f, 7.9f)
+        curveTo(19.7f, 7.9f, 21f, 6.6f, 21f, 5f); curveTo(21f, 3.4f, 19.7f, 2.1f, 18f, 2.1f)
+        curveTo(16.3f, 2.1f, 15f, 3.4f, 15f, 5f); curveTo(15f, 5.2f, 15f, 5.5f, 15.1f, 5.7f)
+        lineTo(8.1f, 9.9f); curveTo(7.5f, 9.4f, 6.8f, 9.1f, 6f, 9.1f)
+        curveTo(4.3f, 9.1f, 3f, 10.4f, 3f, 12f); curveTo(3f, 13.6f, 4.3f, 14.9f, 6f, 14.9f)
+        curveTo(6.8f, 14.9f, 7.5f, 14.6f, 8.1f, 14.1f); lineTo(15.1f, 18.3f)
+        curveTo(15f, 18.5f, 15f, 18.8f, 15f, 19f); curveTo(15f, 20.6f, 16.3f, 21.9f, 18f, 21.9f)
+        curveTo(19.7f, 21.9f, 21f, 20.6f, 21f, 19f); curveTo(21f, 17.4f, 19.7f, 16.1f, 18f, 16.1f); close()
+    }
+    val Camera = icon("Camera") {
+        moveTo(12f, 15.2f); curveTo(13.8f, 15.2f, 15.2f, 13.8f, 15.2f, 12f)
+        curveTo(15.2f, 10.2f, 13.8f, 8.8f, 12f, 8.8f); curveTo(10.2f, 8.8f, 8.8f, 10.2f, 8.8f, 12f)
+        curveTo(8.8f, 13.8f, 10.2f, 15.2f, 12f, 15.2f); close()
+        moveTo(9f, 2f); lineTo(7.2f, 4.5f); horizontalLineTo(4f)
+        curveTo(2.9f, 4.5f, 2f, 5.4f, 2f, 6.5f); verticalLineTo(18f)
+        curveTo(2f, 19.1f, 2.9f, 20f, 4f, 20f); horizontalLineTo(20f)
+        curveTo(21.1f, 20f, 22f, 19.1f, 22f, 18f); verticalLineTo(6.5f)
+        curveTo(22f, 5.4f, 21.1f, 4.5f, 20f, 4.5f); horizontalLineTo(16.8f); lineTo(15f, 2f); close()
+        moveTo(12f, 17f); curveTo(9.2f, 17f, 7f, 14.8f, 7f, 12f)
+        curveTo(7f, 9.2f, 9.2f, 7f, 12f, 7f); curveTo(14.8f, 7f, 17f, 9.2f, 17f, 12f)
+        curveTo(17f, 14.8f, 14.8f, 17f, 12f, 17f); close()
+    }
+    val GridView = icon("GridView") {
+        moveTo(3f, 3f); horizontalLineTo(11f); verticalLineTo(11f); horizontalLineTo(3f); close()
+        moveTo(13f, 3f); horizontalLineTo(21f); verticalLineTo(11f); horizontalLineTo(13f); close()
+        moveTo(3f, 13f); horizontalLineTo(11f); verticalLineTo(21f); horizontalLineTo(3f); close()
+        moveTo(13f, 13f); horizontalLineTo(21f); verticalLineTo(21f); horizontalLineTo(13f); close()
+    }
+    val SortByName = icon("SortByName") {
+        moveTo(3f, 6f); horizontalLineTo(13f); verticalLineTo(8f); horizontalLineTo(3f); close()
+        moveTo(3f, 11f); horizontalLineTo(10f); verticalLineTo(13f); horizontalLineTo(3f); close()
+        moveTo(3f, 16f); horizontalLineTo(7f); verticalLineTo(18f); horizontalLineTo(3f); close()
+        moveTo(15f, 10f); lineTo(20f, 15f); lineTo(18.6f, 16.4f); lineTo(13.6f, 11.4f); close()
+        moveTo(20f, 10f); lineTo(15f, 15f); lineTo(16.4f, 16.4f); lineTo(21.4f, 11.4f); close()
+    }
+    val Locate = icon("Locate") {
+        moveTo(12f, 2f); horizontalLineTo(14f); verticalLineTo(5f); horizontalLineTo(12f); close()
+        moveTo(12f, 19f); horizontalLineTo(14f); verticalLineTo(22f); horizontalLineTo(12f); close()
+        moveTo(2f, 11f); horizontalLineTo(5f); verticalLineTo(13f); horizontalLineTo(2f); close()
+        moveTo(19f, 11f); horizontalLineTo(22f); verticalLineTo(13f); horizontalLineTo(19f); close()
+        moveTo(12f, 7f); arcTo(5f, 5f, 0f, true, true, 12f, 17f)
+        arcTo(5f, 5f, 0f, true, true, 12f, 7f); close()
+        moveTo(12f, 9.5f); arcTo(2.5f, 2.5f, 0f, true, false, 12f, 14.5f)
+        arcTo(2.5f, 2.5f, 0f, true, false, 12f, 9.5f); close()
+    }
+}
+
+@Composable
+fun PhoneApp(state: AppState, activity: MainActivity) {
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    var tab by remember { mutableStateOf(PhoneTab.Channels) }
+    var group by remember { mutableStateOf("全部") }
+    var query by remember { mutableStateOf("") }
+    var searchOpen by remember { mutableStateOf(false) }
+
+    var fullscreen by remember { mutableStateOf(false) }
+    var autoFullscreenSuppressed by remember { mutableStateOf(false) }
+    var showFsControls by remember { mutableStateOf(true) }
+    var controlsTick by remember { mutableIntStateOf(0) }
+    var fsListOpen by remember { mutableStateOf(false) }
+    var locked by remember { mutableStateOf(false) }
+    var showUnlock by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf<PhoneMenu?>(null) }
+    var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+
+    var showLockPin by remember { mutableStateOf(false) }
+    var showSettingsPin by remember { mutableStateOf(false) }
+    // 设置标签家长锁门控：锁定且本次未解锁时先输 PIN
+    fun requestTab(item: PhoneTab) {
+        if (item == PhoneTab.Settings && state.pinEnabled &&
+            state.lockSettingsEnabled && !state.sessionUnlocked
+        ) {
+            showSettingsPin = true
+        } else {
+            tab = item
+        }
+    }
+    var toast by remember { mutableStateOf<String?>(null) }
+    var toastTick by remember { mutableIntStateOf(0) }
+    fun showToast(text: String) { toast = text; toastTick++ }
+    // 家长锁拦截：数据层触发 lockRequestEvent 时弹 PIN
+    LaunchedEffect(state.lockRequestEvent) {
+        if (state.lockRequestEvent > 0) showLockPin = true
+    }
+    LaunchedEffect(toastTick) {
+        if (toast != null) { delay(1900); toast = null }
+    }
+    // 自动切换线路提示
+    LaunchedEffect(state.noticeEvent) {
+        if (state.noticeEvent > 0) state.switchNotice?.let { showToast(it) }
+    }
+
+    // 静音 / 截图 / 分享（信息条实用按钮）
+    var muted by remember { mutableStateOf(false) }
+    var playerView by remember { mutableStateOf<PlayerView?>(null) }
+    fun toggleMute() {
+        muted = !muted
+        state.player.volume = if (muted) 0f else 1f
+        showToast(if (muted) "已静音" else "已恢复声音")
+    }
+    fun shareChannel() {
+        val ch = state.currentChannel
+        if (ch == null) { showToast("还没有正在播放的频道"); return }
+        val nowTitle = state.epg?.nowNext(ch)?.first?.title
+        val text = buildString {
+            append("云幕直播正在看：")
+            append(ch.name)
+            if (!nowTitle.isNullOrBlank()) append(" · $nowTitle")
+        }
+        runCatching {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            activity.startActivity(Intent.createChooser(intent, "分享频道"))
+        }.onFailure { showToast("分享失败") }
+    }
+    fun captureScreenshot() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            showToast("截图保存到相册需 Android 10 以上")
+            return
+        }
+        val view = playerView
+        if (view == null || view.width <= 0 || view.height <= 0) {
+            showToast("画面还没准备好，稍后再截")
+            return
+        }
+        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        val loc = IntArray(2)
+        view.getLocationInWindow(loc)
+        val rect = Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+        PixelCopy.request(activity.window, rect, bitmap, { result ->
+            if (result != PixelCopy.SUCCESS) {
+                showToast("截图失败")
+                return@request
+            }
+            runCatching {
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME,
+                        "yunmu_${System.currentTimeMillis()}.png")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/YunmuLive")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val uri = activity.contentResolver.insert(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+                ) ?: error("insert failed")
+                activity.contentResolver.openOutputStream(uri)?.use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                } ?: error("open failed")
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                activity.contentResolver.update(uri, values, null, null)
+                showToast("截图已保存到相册 Pictures/YunmuLive")
+            }.onFailure { showToast("截图保存失败") }
+        }, Handler(Looper.getMainLooper()))
+    }
+
+    // 回切上一频道
+    var previousIndex by remember { mutableIntStateOf(-1) }
+    var lastIndex by remember { mutableIntStateOf(-1) }
+    LaunchedEffect(state.currentIndex) {
+        val cur = state.currentIndex
+        if (cur >= 0 && cur != lastIndex) {
+            if (lastIndex >= 0) previousIndex = lastIndex
+            lastIndex = cur
+        }
+    }
+    fun swapBack() {
+        if (previousIndex in state.channels.indices) state.playChannelAt(previousIndex)
+        else showToast("还没有上一个频道")
+    }
+
+    // 睡眠定时
+    var sleepDeadline by remember { mutableLongStateOf(0L) }
+    var sleepTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(sleepDeadline) {
+        if (sleepDeadline > 0L) {
+            while (true) {
+                val remain = sleepDeadline - System.currentTimeMillis()
+                if (remain <= 0) break
+                sleepTick++
+                delay(minOf(remain, 20_000L))
+            }
+            sleepDeadline = 0L
+            state.player.pause()
+            showToast("睡眠定时到，已暂停播放")
+        }
+    }
+    val sleepRemainMin = if (sleepDeadline > 0L) {
+        ((sleepDeadline - System.currentTimeMillis()) / 60_000L).toInt().coerceAtLeast(0) + 1
+    } else 0
+
+    fun enterFullscreen() {
+        fullscreen = true
+        showFsControls = true
+        controlsTick++
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    }
+    fun exitFullscreen() {
+        fullscreen = false
+        fsListOpen = false
+        locked = false
+        showUnlock = false
+        // 仍横置时退出全屏后不再自动重进，直到竖回一次
+        autoFullscreenSuppressed = isLandscape
+        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+    }
+
+    // 横置自动全屏 / 竖回退出全屏
+    LaunchedEffect(isLandscape) {
+        if (isLandscape) {
+            if (!fullscreen && !autoFullscreenSuppressed) enterFullscreen()
+        } else {
+            autoFullscreenSuppressed = false
+            if (fullscreen) {
+                fullscreen = false
+                fsListOpen = false
+                locked = false
+                showUnlock = false
+            }
+            if (activity.requestedOrientation ==
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            ) {
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+        }
+    }
+
+    // 系统栏：全屏隐藏，单屏显示
+    LaunchedEffect(fullscreen) {
+        runCatching {
+            WindowCompat.setDecorFitsSystemWindows(activity.window, false)
+            val controller = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
+            // 单屏奶油浅色底用深色系统栏图标；全屏深色视频底用浅色图标
+            controller.isAppearanceLightStatusBars = !fullscreen
+            controller.isAppearanceLightNavigationBars = !fullscreen
+            if (fullscreen) {
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
+    // 全屏控制层 3 秒无操作自动隐藏（列表/菜单打开时不隐藏）
+    LaunchedEffect(fullscreen, showFsControls, controlsTick, fsListOpen, menu, locked) {
+        if (fullscreen && showFsControls && !fsListOpen && menu == null && !locked) {
+            delay(3000)
+            showFsControls = false
+        }
+    }
+
+    // 返回键层级：锁屏 → 列表/菜单 → 全屏 → 搜索 → 子标签 → 再按一次退出
+    var lastBackAt by remember { mutableLongStateOf(0L) }
+    BackHandler {
+        when {
+            showLockPin -> showLockPin = false
+            showSettingsPin -> showSettingsPin = false
+            locked -> { showUnlock = true; showToast("已锁屏，点解锁按钮解除") }
+            fsListOpen -> fsListOpen = false
+            menu != null -> menu = null
+            fullscreen -> exitFullscreen()
+            searchOpen -> { searchOpen = false; query = "" }
+            tab != PhoneTab.Channels -> tab = PhoneTab.Channels
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackAt < 2000) activity.finish()
+                else {
+                    lastBackAt = now
+                    showToast("再按一次退出云幕直播")
+                }
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Yt.Bg)) {
+        if (fullscreen) {
+            PhoneFullscreen(
+                state = state,
+                activity = activity,
+                resizeMode = resizeMode,
+                showControls = showFsControls,
+                locked = locked,
+                showUnlock = showUnlock,
+                listOpen = fsListOpen,
+                group = group,
+                sleepRemainMin = sleepRemainMin,
+                gesturesEnabled = menu == null,
+                onPlayerView = { playerView = it },
+                onGroupChange = { group = it },
+                onTapScreen = {
+                    if (locked) showUnlock = !showUnlock
+                    else { showFsControls = !showFsControls; controlsTick++ }
+                },
+                onInteract = { controlsTick++ },
+                onExit = { exitFullscreen() },
+                onSwapBack = { swapBack() },
+                onOpenList = { fsListOpen = true },
+                onCloseList = { fsListOpen = false },
+                onToast = { showToast(it) },
+                onLock = { locked = true; showUnlock = false; showFsControls = false },
+                onUnlock = { locked = false; showUnlock = false; showFsControls = true; controlsTick++ },
+                onMenu = { menu = it }
+            )
+        } else {
+            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                // 品牌栏：搜索常驻入口 + 睡眠定时 + 刷新
+                Row(
+                    Modifier.fillMaxWidth()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Yt.Surface, Yt.Bg)
+                            )
+                        )
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(YtIcons.LiveTv, contentDescription = null, tint = Yt.Accent,
+                        modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.width(9.dp))
+                    Text("云幕直播", color = Yt.TextMain, fontSize = 22.sp,
+                        fontWeight = FontWeight.Bold)
+                    if (sleepRemainMin > 0) {
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "睡眠 ${sleepRemainMin} 分钟",
+                            color = Yt.BtnText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                                .background(Yt.Accent.copy(alpha = 0.14f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(rememberClockText(withDate = false), color = Yt.TextSub, fontSize = 15.sp)
+                    YtIconButton(onClick = {
+                        tab = PhoneTab.Channels
+                        searchOpen = true
+                    }) {
+                        Icon(Icons.Filled.Search, contentDescription = "搜索频道", tint = Yt.TextSub)
+                    }
+                }
+
+                if (isLandscape) {
+                    // 横屏单屏（手动退出全屏后）：左播放+信息，右标签页
+                    Row(Modifier.weight(1f)) {
+                        Column(Modifier.weight(1.15f)) {
+                            PhonePlayerArea(
+                                state, activity, resizeMode,
+                                gesturesEnabled = menu == null,
+                                onPlayerView = { playerView = it },
+                                onEnterFullscreen = { enterFullscreen() },
+                                modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+                            )
+                            PhoneInfoBar(state, muted, { toggleMute() }, { shareChannel() }, { captureScreenshot() })
+                        }
+                        Column(Modifier.weight(1f).fillMaxHeight()) {
+                            PhoneTabBar(tab) { requestTab(it) }
+                            Box(Modifier.weight(1f)) {
+                                PhoneTabContent(
+                                    state, tab, group, query, searchOpen,
+                                    onGroupChange = { group = it },
+                                    onQueryChange = { query = it },
+                                    onCloseSearch = { searchOpen = false; query = "" },
+                                    onToast = { showToast(it) },
+                                    onTabChange = { requestTab(it) }
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    PhonePlayerArea(
+                        state, activity, resizeMode,
+                        gesturesEnabled = menu == null,
+                        onPlayerView = { playerView = it },
+                        onEnterFullscreen = { enterFullscreen() },
+                        modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+                    )
+                    PhoneInfoBar(state, muted, { toggleMute() }, { shareChannel() }, { captureScreenshot() })
+                    PhoneTabBar(tab) { requestTab(it) }
+                    Box(Modifier.weight(1f).navigationBarsPadding()) {
+                        PhoneTabContent(
+                            state, tab, group, query, searchOpen,
+                            onGroupChange = { group = it },
+                            onQueryChange = { query = it },
+                            onCloseSearch = { searchOpen = false; query = "" },
+                            onToast = { showToast(it) },
+                            onTabChange = { requestTab(it) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 菜单层（画面比例 / 睡眠定时 / 线路选择），单屏与全屏共用
+        menu?.let { m ->
+            PhoneMenuSheet(
+                menu = m,
+                state = state,
+                resizeMode = resizeMode,
+                sleepRemainMin = sleepRemainMin,
+                onDismiss = { menu = null },
+                onResizeMode = { resizeMode = it; menu = null; controlsTick++ },
+                onSleep = { minutes ->
+                    sleepDeadline = if (minutes <= 0) 0L
+                    else System.currentTimeMillis() + minutes * 60_000L
+                    menu = null
+                    controlsTick++
+                    showToast(
+                        if (minutes <= 0) "睡眠定时已关闭"
+                        else "将在 $minutes 分钟后暂停播放"
+                    )
+                },
+                onLine = { line ->
+                    state.playLine(state.currentIndex, line)
+                    menu = null
+                    controlsTick++
+                }
+            )
+        }
+
+        // 家长锁 PIN：锁定频道拦截
+        if (showLockPin) {
+            PinEntryDialog(
+                title = "家长锁",
+                subtitle = state.pendingLockChannel?.let {
+                    "「${it.name}」已锁定，请输入 PIN 解锁播放。"
+                } ?: "请输入 PIN 解锁播放。",
+                big = false,
+                onCancel = { showLockPin = false },
+                onPin = { pin ->
+                    if (state.verifyPin(pin)) {
+                        showLockPin = false
+                        state.unlockAndPlayPending()
+                        null
+                    } else {
+                        "PIN 不正确，请重试"
+                    }
+                }
+            )
+        }
+        // 家长锁 PIN：设置标签门控
+        if (showSettingsPin) {
+            PinEntryDialog(
+                title = "家长锁",
+                subtitle = "设置页已锁定，请输入 PIN 进入设置。",
+                big = false,
+                onCancel = { showSettingsPin = false },
+                onPin = { pin ->
+                    if (state.verifyPin(pin)) {
+                        showSettingsPin = false
+                        tab = PhoneTab.Settings
+                        null
+                    } else {
+                        "PIN 不正确，请重试"
+                    }
+                }
+            )
+        }
+
+        // 轻提示
+        AnimatedVisibility(
+            visible = toast != null,
+            enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (fullscreen) 96.dp else 28.dp)
+        ) {
+            Text(
+                toast ?: "",
+                color = Yt.TextMain, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(RoundedCornerShape(14.dp))
+                    .background(Yt.Panel)
+                    .border(1.dp, Yt.Outline, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 20.dp, vertical = 11.dp)
+            )
+        }
+    }
+}
+
+/** 单屏播放区：点按画面进全屏（双击暂停/播放），右下全屏按钮常驻 */
+@Composable
+private fun PhonePlayerArea(
+    state: AppState,
+    activity: MainActivity,
+    resizeMode: Int,
+    gesturesEnabled: Boolean,
+    onPlayerView: (PlayerView) -> Unit,
+    onEnterFullscreen: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier.background(Yt.VideoBg)) {
+        PlayerSurface(state.player, Modifier.fillMaxSize(), resizeMode, onPlayerView)
+        // 手势层是覆盖层/按钮的父容器：按钮先消费点击，手势不会吞掉按钮
+        PhoneGestureLayer(
+            state = state,
+            activity = activity,
+            fullscreen = false,
+            locked = false,
+            enabled = gesturesEnabled,
+            onTap = onEnterFullscreen,
+            onEdgeSwipe = {},
+            modifier = Modifier.fillMaxSize()
+        ) {
+        PhonePlayerOverlays(state)
+        // 底部渐变 + 快捷按钮
+        Row(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .background(Yt.ScrimGradientDark)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            YtIconButton(onClick = { state.togglePlayPause() }) {
+                Icon(
+                    if (state.isPlaying) YtIcons.Pause else Icons.Filled.PlayArrow,
+                    contentDescription = if (state.isPlaying) "暂停" else "播放",
+                    tint = Yt.BtnText
+                )
+            }
+            Text(
+                state.videoInfo ?: "",
+                color = Yt.OnDark.copy(alpha = 0.75f), fontSize = 12.sp
+            )
+            Spacer(Modifier.weight(1f))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                YtIconButton(onClick = { activity.enterPip() }) {
+                    Icon(YtIcons.Pip, contentDescription = "画中画", tint = Yt.BtnText)
+                }
+            }
+            YtIconButton(onClick = onEnterFullscreen) {
+                Icon(PhoneIcons.Fullscreen, contentDescription = "全屏", tint = Yt.BtnText)
+            }
+        }
+        }
+    }
+}
+
+/** 当前频道信息条：台标/台名/节目+进度/下一节目/线路/收藏/回切 */
+@Composable
+private fun PhoneInfoBar(
+    state: AppState,
+    muted: Boolean,
+    onToggleMute: () -> Unit,
+    onShare: () -> Unit,
+    onScreenshot: () -> Unit
+) {
+    val ch = state.currentChannel
+    if (ch == null) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (state.loading) {
+                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(10.dp))
+            }
+            Text(state.status, color = Yt.TextSub, fontSize = 14.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        return
+    }
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(
+                Brush.horizontalGradient(listOf(Yt.Card, Yt.Surface))
+            )
+            .border(1.dp, Yt.Outline.copy(alpha = 0.55f), RoundedCornerShape(20.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        ChannelLogo(ch, 52.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(8.dp).clip(CircleShape)
+                        .background(if (state.isPlaying) Yt.Live else Yt.TextSub)
+                )
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    "${state.currentIndex + 1}  ${ch.name}",
+                    color = Yt.TextMain, fontSize = 18.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "线路 ${state.currentLine + 1}/${ch.lines.size}",
+                    color = Yt.BtnText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                        .background(Yt.BtnBg)
+                        .border(1.dp, Yt.BorderSoft, RoundedCornerShape(8.dp))
+                        .clickable { state.nextLine() }
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                )
+            }
+            NowNextText(state.epg, ch, nowSize = 13, nextSize = 12)
+        }
+    }
+    if (state.isCatchup) {
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "回看：${state.catchupProgramme?.title ?: ""}",
+                color = Yt.Accent, fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(10.dp))
+            Row(
+                Modifier.clip(RoundedCornerShape(10.dp))
+                    .background(Yt.Accent)
+                    .border(2.dp, Yt.Cream, RoundedCornerShape(10.dp))
+                    .clickable { state.backToLive() }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(Icons.Filled.PlayArrow, contentDescription = null,
+                    tint = Yt.OnAccent, modifier = Modifier.size(17.dp))
+                Text("返回直播", color = Yt.OnAccent, fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+    // 实用按钮行：刷新频道 / 静音 / 分享 / 截图（收藏在频道行与全屏，回切在全屏，不重复）
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        InfoAction(Icons.Filled.Refresh, "刷新频道", Modifier.weight(1f)) {
+            state.retryCurrent()
+        }
+        InfoAction(
+            if (muted) PhoneIcons.VolumeOff else PhoneIcons.Volume,
+            if (muted) "取消静音" else "静音",
+            Modifier.weight(1f),
+            tint = if (muted) Yt.Warning else Yt.BtnText
+        ) { onToggleMute() }
+        InfoAction(PhoneIcons.Share, "分享", Modifier.weight(1f)) { onShare() }
+        InfoAction(PhoneIcons.Camera, "截图", Modifier.weight(1f)) { onScreenshot() }
+    }
+    }
+}
+
+@Composable
+private fun InfoAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    modifier: Modifier = Modifier,
+    tint: Color = Yt.BtnText,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier.height(52.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Yt.BtnBg)
+            .border(1.dp, Yt.BorderSoft, RoundedCornerShape(14.dp))
+            .clickable { onClick() },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Text(label, color = tint, fontSize = 11.sp, maxLines = 1,
+            overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun PhoneTabBar(tab: PhoneTab, onTabChange: (PhoneTab) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(16.dp)).background(Yt.Surface)
+            .border(1.dp, Yt.Outline.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        PhoneTab.entries.forEach { item ->
+            val selected = item == tab
+            Row(
+                Modifier.weight(1f).height(48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (selected) Yt.Selected else Yt.BtnBg)
+                    .border(if (selected) 2.dp else 1.dp, if (selected) Yt.Cream else Yt.BtnBorder, RoundedCornerShape(12.dp))
+                    .clickable { onTabChange(item) },
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    when (item) {
+                        PhoneTab.Channels -> Icons.Filled.List
+                        PhoneTab.Schedule -> Icons.Filled.DateRange
+                        PhoneTab.Favorites -> Icons.Filled.Favorite
+                        PhoneTab.Settings -> Icons.Filled.Settings
+                    },
+                    contentDescription = item.label,
+                    tint = if (selected) Yt.OnSelected else Yt.BtnText,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    item.label,
+                    color = if (selected) Yt.OnSelected else Yt.BtnText,
+                    fontSize = 15.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneTabContent(
+    state: AppState,
+    tab: PhoneTab,
+    group: String,
+    query: String,
+    searchOpen: Boolean,
+    onGroupChange: (String) -> Unit,
+    onQueryChange: (String) -> Unit,
+    onCloseSearch: () -> Unit,
+    onToast: (String) -> Unit,
+    onTabChange: (PhoneTab) -> Unit
+) {
+    when (tab) {
+        PhoneTab.Channels -> Column(Modifier.fillMaxSize()) {
+            if (searchOpen) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    placeholder = { Text("搜索频道、分组或节目", color = Yt.TextSub) },
+                    leadingIcon = {
+                        Icon(Icons.Filled.Search, contentDescription = null, tint = Yt.TextSub)
+                    },
+                    trailingIcon = {
+                        YtIconButton(onClick = onCloseSearch) {
+                            Icon(Icons.Filled.Close, contentDescription = "关闭搜索",
+                                tint = Yt.TextSub)
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Yt.Accent,
+                        unfocusedBorderColor = Yt.Outline,
+                        focusedTextColor = Yt.TextMain,
+                        unfocusedTextColor = Yt.TextMain,
+                        cursorColor = Yt.Accent,
+                        focusedContainerColor = Yt.Card,
+                        unfocusedContainerColor = Yt.Card
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+            if (searchOpen && query.isNotBlank()) {
+                PhoneProgrammeResults(
+                    state = state,
+                    query = query,
+                    onToast = onToast,
+                    onPlayed = onCloseSearch
+                )
+                Text(
+                    "频道",
+                    color = Yt.TextSub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                )
+            }
+            PhoneChannelList(
+                state = state,
+                group = group,
+                query = query,
+                onGroupChange = onGroupChange,
+                onPlay = { state.playChannelAt(it) },
+                onOpenSettings = { onTabChange(PhoneTab.Settings) },
+                onToast = onToast,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        PhoneTab.Schedule -> PhoneScheduleTab(state, onToast)
+        PhoneTab.Favorites -> PhoneFavoritesTab(state, onToast)
+        PhoneTab.Settings -> PhoneSettings(
+            state = state,
+            onSaveRefresh = { state.refresh(); onTabChange(PhoneTab.Channels) },
+            onBack = { onTabChange(PhoneTab.Channels) }
+        )
+    }
+}
+
+/** 分组 chips + 频道行列表（频道标签页与全屏覆盖层共用） */
+@Composable
+private fun PhoneChannelList(
+    state: AppState,
+    group: String,
+    query: String,
+    onGroupChange: (String) -> Unit,
+    onPlay: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    onOpenSettings: (() -> Unit)? = null,
+    onToast: (String) -> Unit = {},
+    scrollToCurrentKey: Int = 0
+) {
+    // chips 只留分组：收藏/最近统一在「收藏」标签页，不重复入口（已隐藏分组保留）
+    val groups = remember(state.channels, state.hiddenChannels.toList()) {
+        state.groups().filter { it != "收藏" && it != "最近" }
+    }
+    var gridView by remember { mutableStateOf(false) }
+    // 排序/隐藏/收藏顺序由数据层 visibleChannels 统一应用
+    val visible = remember(
+        state.channels, group, query,
+        state.favorites.toList(), state.recent.toList(),
+        state.hiddenChannels.toList(), state.channelSortMode
+    ) {
+        state.visibleChannels(group, query)
+    }
+    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(scrollToCurrentKey) {
+        if (scrollToCurrentKey > 0) {
+            val pos = visible.indexOfFirst { it.first == state.currentIndex }
+            if (pos > 2) listState.scrollToItem(pos - 2)
+        }
+    }
+
+    Column(modifier) {
+        // 分组 chips 横滚（分组多时可滑），右侧频道数固定不被挤出屏幕
+        Row(
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+          Row(
+            Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+          ) {
+            groups.forEach { g ->
+                val selected = g == group && query.isBlank()
+                YtChip(
+                    selected = selected,
+                    onClick = { onGroupChange(g) },
+                    modifier = Modifier.height(48.dp).padding(horizontal = 15.dp)
+                ) {
+                    if (state.lockedGroups.contains(g)) {
+                        Icon(Icons.Filled.Lock, contentDescription = "分组已锁定",
+                            tint = if (selected) Yt.DarkText else Yt.Accent,
+                            modifier = Modifier.size(15.dp))
+                    }
+                    Text(
+                        g,
+                        color = ytChipContentColor(selected),
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                    )
+                }
+            }
+          }
+          Text("${visible.size} 个频道", color = Yt.TextSub, fontSize = 12.sp,
+              maxLines = 1)
+        }
+
+        // 工具行：定位 / 排序 / 视图 / 刷新源，四等分一屏放下不横滚不截断
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ToolChip(PhoneIcons.Locate, "定位", modifier = Modifier.weight(1f)) {
+                val pos = visible.indexOfFirst { it.first == state.currentIndex }
+                if (pos >= 0) scope.launch {
+                    if (gridView) gridState.animateScrollToItem(pos)
+                    else listState.animateScrollToItem(pos)
+                }
+            }
+            ToolChip(
+                PhoneIcons.SortByName,
+                "排序·${sortModeLabel(state.channelSortMode)}",
+                selected = state.channelSortMode != 0,
+                modifier = Modifier.weight(1f)
+            ) {
+                val next = (state.channelSortMode + 1) % 3
+                state.updateChannelSortMode(next)
+                onToast("频道排序：${sortModeLabel(next)}")
+            }
+            ToolChip(
+                if (gridView) Icons.Filled.List else PhoneIcons.GridView,
+                if (gridView) "列表" else "网格",
+                selected = gridView,
+                modifier = Modifier.weight(1f)
+            ) { gridView = !gridView }
+            ToolChip(Icons.Filled.Refresh, "刷新源", modifier = Modifier.weight(1f)) {
+                state.refresh()
+            }
+        }
+
+        when {
+            state.loading && state.channels.isEmpty() -> Column(
+                Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                CircularProgressIndicator(color = Yt.Accent)
+                Spacer(Modifier.height(14.dp))
+                Text(state.status, color = Yt.TextSub, fontSize = 15.sp,
+                    modifier = Modifier.padding(horizontal = 24.dp))
+            }
+            state.noSources && state.channels.isEmpty() -> EmptyState(
+                icon = YtIcons.Layers,
+                title = "还没有订阅源",
+                message = "本应用不提供内容。请到「设置 → 订阅源」添加自己的 M3U/TXT 地址，" +
+                    "例如 https://example.com/iptv.m3u，保存后即可观看。",
+                actionLabel = "去添加订阅源",
+                onAction = onOpenSettings,
+                modifier = Modifier.fillMaxSize()
+            )
+            state.loadFailed && state.channels.isEmpty() -> EmptyState(
+                icon = Icons.Filled.Warning,
+                title = "订阅源加载失败",
+                message = state.status,
+                actionLabel = "重试",
+                onAction = { state.refresh() },
+                modifier = Modifier.fillMaxSize()
+            )
+            visible.isEmpty() -> EmptyState(
+                icon = Icons.Filled.Search,
+                title = when {
+                    query.isNotBlank() -> "没有匹配的频道"
+                    group == "收藏" -> "还没有收藏"
+                    group == "最近" -> "还没有观看记录"
+                    else -> "这个分组没有频道"
+                },
+                message = when {
+                    query.isNotBlank() -> "换个关键词，或关闭搜索看全部频道。"
+                    group == "收藏" -> "点频道行右侧的星标，或长按频道选「收藏」。"
+                    else -> "可以在设置里添加更多订阅源。"
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            gridView -> LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                state = gridState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                gridItems(visible, key = { it.second.key + "#" + it.first }) { (index, channel) ->
+                    PhoneChannelCard(state, index, channel, onToast) { onPlay(index) }
+                }
+            }
+            else -> LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                items(visible, key = { it.second.key + "#" + it.first }) { (index, channel) ->
+                    PhoneChannelRow(
+                        state, index, channel, onToast,
+                        inHiddenGroup = group == "已隐藏" && query.isBlank()
+                    ) { onPlay(index) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    selected: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    YtChip(
+        selected = selected,
+        onClick = onClick,
+        shape = RoundedCornerShape(19.dp),
+        modifier = modifier.height(48.dp).padding(horizontal = 6.dp)
+    ) {
+        Icon(
+            icon, contentDescription = label,
+            tint = if (selected) Yt.DarkText else Yt.Accent,
+            modifier = Modifier.size(17.dp)
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            label,
+            color = ytChipContentColor(selected),
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PhoneChannelCard(
+    state: AppState,
+    index: Int,
+    channel: Channel,
+    onToast: (String) -> Unit = {},
+    onPlay: () -> Unit
+) {
+    var showMenu by remember(channel.key) { mutableStateOf(false) }
+    if (showMenu) {
+        PhoneChannelMenuDialog(state, channel, onToast) { showMenu = false }
+    }
+    val isCurrent = index == state.currentIndex
+    val (now, _) = remember(channel.key, state.epg) {
+        state.epg?.nowNext(channel) ?: (null to null)
+    }
+    Column(
+        Modifier.clip(RoundedCornerShape(18.dp))
+            .background(Yt.BtnBg)
+            .border(
+                1.dp,
+                Yt.BtnBorder,
+                RoundedCornerShape(18.dp)
+            )
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = { showMenu = true }
+            )
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        ChannelLogo(channel, 52.dp)
+        Text(
+            channel.name,
+            color = Yt.BtnText,
+            fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            now?.title ?: channel.group,
+            color = Yt.TextSub, fontSize = 11.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+        if (isCurrent) {
+            Text("播放中", color = Yt.Live, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        } else if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
+            Icon(Icons.Filled.Lock, contentDescription = "已锁定",
+                tint = Yt.Accent, modifier = Modifier.size(14.dp))
+        } else if (state.isFavorite(channel)) {
+            Icon(Icons.Filled.Star, contentDescription = "已收藏",
+                tint = Yt.Warning, modifier = Modifier.size(14.dp))
+        } else {
+            Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PhoneChannelRow(
+    state: AppState,
+    index: Int,
+    channel: Channel,
+    onToast: (String) -> Unit = {},
+    inHiddenGroup: Boolean = false,
+    onPlay: () -> Unit
+) {
+    var showMenu by remember(channel.key) { mutableStateOf(false) }
+    if (showMenu) {
+        PhoneChannelMenuDialog(state, channel, onToast) { showMenu = false }
+    }
+    val isCurrent = index == state.currentIndex
+    val (now, _) = remember(channel.key, state.epg) {
+        state.epg?.nowNext(channel) ?: (null to null)
+    }
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Yt.BtnBg)
+            .border(
+                1.dp,
+                Yt.BtnBorder,
+                RoundedCornerShape(16.dp)
+            )
+            .combinedClickable(
+                onClick = onPlay,
+                onLongClick = { showMenu = true }
+            )
+            .padding(start = 14.dp, top = 9.dp, bottom = 9.dp, end = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "${index + 1}",
+            color = if (isCurrent) Yt.Live else Yt.TextSub,
+            fontSize = 15.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.width(38.dp)
+        )
+        ChannelLogo(channel, 44.dp)
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    channel.name,
+                    color = Yt.BtnText,
+                    fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(Modifier.width(6.dp))
+                QualityBadge(channel.name, fontSize = 10)
+                if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
+                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Filled.Lock, contentDescription = "已锁定",
+                        tint = Yt.Accent, modifier = Modifier.size(15.dp))
+                }
+                if (isCurrent) {
+                    Spacer(Modifier.width(8.dp))
+                    Row(
+                        Modifier.clip(RoundedCornerShape(7.dp))
+                            .background(Yt.Live.copy(alpha = 0.18f))
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(Yt.Live))
+                        Spacer(Modifier.width(4.dp))
+                        Text("播放中", color = Yt.Live, fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Text(
+                now?.let { "${fmtTime(it.startMs)}  ${it.title}" } ?: channel.group,
+                color = Yt.TextSub, fontSize = 12.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            if (now != null) {
+                ProgrammeProgress(now, Modifier.fillMaxWidth(), height = 3.dp)
+            }
+        }
+        if (channel.lines.size > 1) {
+            Text("${channel.lines.size} 线路", color = Yt.TextSub, fontSize = 11.sp)
+        }
+        if (inHiddenGroup) {
+            Spacer(Modifier.width(8.dp))
+            Row(
+                Modifier.clip(RoundedCornerShape(10.dp))
+                    .background(Yt.BtnBg)
+                    .border(1.dp, Yt.BtnBorder, RoundedCornerShape(10.dp))
+                    .clickable {
+                        state.toggleHidden(channel)
+                        onToast("已恢复显示 ${channel.name}")
+                    }
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(Icons.Filled.Check, contentDescription = null,
+                    tint = Yt.BtnText, modifier = Modifier.size(15.dp))
+                Text("恢复显示", color = Yt.BtnText, fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold)
+            }
+        }
+        YtIconButton(
+            onClick = { state.toggleFavorite(channel) },
+            modifier = Modifier.size(48.dp)
+        ) {
+            Icon(
+                Icons.Filled.Star,
+                contentDescription = if (state.isFavorite(channel)) "取消收藏" else "收藏",
+                tint = if (state.isFavorite(channel)) Yt.Warning
+                else Yt.TextSub.copy(alpha = 0.45f),
+                modifier = Modifier.size(21.dp)
+            )
+        }
+    }
+}
+
+/** 节目单标签页：列表/网格切换 + 日期切换，正在播高亮，已播可回看 */
+@Composable
+private fun PhoneScheduleTab(state: AppState, onToast: (String) -> Unit) {
+    var gridMode by remember { mutableStateOf(false) }
+    val offsets = remember(state.epg) {
+        state.epg?.availableDayOffsets()?.takeIf { it.isNotEmpty() } ?: listOf(0)
+    }
+    var selectedOffset by remember {
+        mutableIntStateOf(if (0 in offsets) 0 else offsets.first())
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ToolChip(Icons.Filled.List, "列表", selected = !gridMode,
+                modifier = Modifier.width(96.dp)) { gridMode = false }
+            ToolChip(PhoneIcons.GridView, "网格", selected = gridMode,
+                modifier = Modifier.width(96.dp)) { gridMode = true }
+            Spacer(Modifier.weight(1f))
+            Text(
+                if (gridMode) "全部频道" else state.currentChannel?.name ?: "",
+                color = Yt.TextSub, fontSize = 13.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            offsets.forEach { offset ->
+                val selected = offset == selectedOffset
+                Text(
+                    epgDayLabel(offset),
+                    color = ytChipContentColor(selected),
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                    modifier = Modifier.height(48.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (selected) Yt.Selected else Yt.BtnBg)
+                        .border(
+                            if (selected) 2.dp else 1.dp,
+                            if (selected) Yt.Cream else Yt.BtnBorder,
+                            RoundedCornerShape(18.dp)
+                        )
+                        .clickable { selectedOffset = offset }
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+        }
+        if (gridMode) {
+            PhoneEpgGrid(state, selectedOffset, onToast, Modifier.weight(1f))
+        } else {
+            PhoneScheduleList(state, selectedOffset, onToast, Modifier.weight(1f))
+        }
+    }
+}
+
+/** 节目单列表：当前频道所选日期节目，已播可回看节目带「回看」按钮 */
+@Composable
+private fun PhoneScheduleList(
+    state: AppState,
+    dayOffset: Int,
+    onToast: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val ch = state.currentChannel
+    if (ch == null) {
+        EmptyState(
+            icon = Icons.Filled.DateRange,
+            title = "暂无节目单",
+            message = "频道加载完成后，这里显示当前频道的节目单。",
+            modifier = modifier.fillMaxSize()
+        )
+        return
+    }
+    val schedule = remember(ch.key, state.epg, dayOffset) {
+        state.epg?.schedule(ch, dayOffset) ?: emptyList()
+    }
+    Column(modifier) {
+        Text(
+            "${ch.name} · ${epgDayLabel(dayOffset)}节目单",
+            color = Yt.TextMain, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+        )
+        if (schedule.isEmpty()) {
+            EmptyState(
+                icon = Icons.Filled.DateRange,
+                title = "没有节目单数据",
+                message = "当前频道在 EPG 里没有匹配到${epgDayLabel(dayOffset)}的节目，" +
+                    "可在设置里更换 EPG 地址。",
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            val nowMs = System.currentTimeMillis()
+            val currentPos = schedule.indexOfFirst { nowMs in it.startMs until it.stopMs }
+            val listState = rememberLazyListState()
+            LaunchedEffect(ch.key, schedule) {
+                if (currentPos > 2) listState.scrollToItem(currentPos - 2)
+            }
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                itemsIndexed(schedule, key = { i, p -> "${p.startMs}#$i" }) { _, programme ->
+                    val isNow = nowMs in programme.startMs until programme.stopMs
+                    val isPast = programme.stopMs <= nowMs
+                    val canCatchup = isPast && state.canCatchup(ch)
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Yt.BtnBg)
+                            .border(
+                                1.dp,
+                                Yt.BtnBorder,
+                                RoundedCornerShape(14.dp)
+                            )
+                            .clickable {
+                                handleProgrammeAction(state, ch, programme, onToast)
+                            }
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            fmtTime(programme.startMs),
+                            color = if (isNow) Yt.Live else Yt.TextSub,
+                            fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                            modifier = Modifier.width(52.dp)
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                programme.title,
+                                color = when {
+                                    isNow -> Yt.TextMain
+                                    isPast -> Yt.TextSub.copy(alpha = 0.65f)
+                                    else -> Yt.TextMain
+                                },
+                                fontSize = 15.sp,
+                                fontWeight = if (isNow) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis
+                            )
+                            if (isNow) {
+                                ProgrammeProgress(programme, Modifier.fillMaxWidth(), height = 4.dp)
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        when {
+                            isNow -> Text("直播中", color = Yt.Live, fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold)
+                            canCatchup -> Row(
+                                Modifier.clip(RoundedCornerShape(10.dp))
+                                    .background(Yt.BtnBg)
+                                    .border(1.dp, Yt.BtnBorder, RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        handleProgrammeAction(state, ch, programme, onToast)
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Filled.PlayArrow, contentDescription = null,
+                                    tint = Yt.BtnText, modifier = Modifier.size(15.dp))
+                                Text("回看", color = Yt.BtnText, fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold)
+                            }
+                            else -> Text(
+                                fmtTime(programme.stopMs),
+                                color = Yt.TextSub.copy(alpha = 0.7f), fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 节目单网格：频道名固定左列，右侧节目块横向滚动（2dp/分钟，共享滚动状态同步），
+ * 当前时间竖线，点节目块直播/回看/提示。
+ */
+@Composable
+private fun PhoneEpgGrid(
+    state: AppState,
+    dayOffset: Int,
+    onToast: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val channels = remember(
+        state.channels, state.hiddenChannels.toList(), state.channelSortMode
+    ) {
+        state.visibleChannels("全部")
+    }
+    if (channels.isEmpty() || state.epg == null) {
+        EmptyState(
+            icon = Icons.Filled.DateRange,
+            title = "暂无节目网格",
+            message = "没有可显示的频道或节目单数据，不影响正常播放。",
+            modifier = modifier.fillMaxSize()
+        )
+        return
+    }
+    val pxPerMinute = 2f
+    val gridWidthDp = 1440f * pxPerMinute
+    val dayStartMs = remember(dayOffset) {
+        val cal = java.util.Calendar.getInstance()
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        cal.add(java.util.Calendar.DAY_OF_YEAR, dayOffset)
+        cal.timeInMillis
+    }
+    val nowMs = System.currentTimeMillis()
+    val nowMinute = ((nowMs - dayStartMs) / 60_000L).toInt().coerceIn(0, 1439)
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val hScroll = rememberScrollState()
+    LaunchedEffect(dayOffset) {
+        val targetMinute = if (dayOffset == 0) (nowMinute - 30).coerceAtLeast(0) else 7 * 60
+        hScroll.scrollTo((targetMinute * pxPerMinute * density.density).toInt())
+    }
+    Column(modifier.padding(top = 6.dp)) {
+        // 时间标尺（与节目行共享横向滚动）
+        Row(Modifier.fillMaxWidth().height(28.dp)) {
+            Box(Modifier.width(92.dp).fillMaxHeight()) {
+                Text("频道", color = Yt.TextSub, fontSize = 12.sp,
+                    modifier = Modifier.align(Alignment.CenterStart).padding(start = 12.dp))
+            }
+            Box(
+                Modifier.weight(1f).fillMaxHeight()
+                    .horizontalScroll(hScroll)
+            ) {
+                Row(Modifier.width(gridWidthDp.dp).fillMaxHeight()) {
+                    repeat(24) { hour ->
+                        Box(Modifier.width((60 * pxPerMinute).dp).fillMaxHeight()) {
+                            Text(
+                                "$hour:00",
+                                color = if (dayOffset == 0 && hour == nowMinute / 60) {
+                                    Yt.Live
+                                } else {
+                                    Yt.TextSub
+                                },
+                                fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(start = 6.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        LazyColumn(
+            contentPadding = PaddingValues(vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            items(channels, key = { it.second.key + "#" + it.first }) { (index, channel) ->
+                val schedule = remember(channel.key, dayOffset, state.epg) {
+                    state.epg?.schedule(channel, dayOffset) ?: emptyList()
+                }
+                val canCatchup = state.canCatchup(channel)
+                Row(Modifier.fillMaxWidth().height(66.dp)) {
+                    Column(
+                        Modifier.width(92.dp).fillMaxHeight()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Yt.BtnBg)
+                            .border(1.dp, Yt.BtnBorder, RoundedCornerShape(12.dp))
+                            .clickable { state.playChannelAt(index) }
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        ChannelLogo(channel, 30.dp)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                channel.name, color = Yt.TextMain, fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
+                                Icon(Icons.Filled.Lock, contentDescription = "已锁定",
+                                    tint = Yt.Accent, modifier = Modifier.size(11.dp))
+                            }
+                        }
+                    }
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight()
+                            .horizontalScroll(hScroll)
+                    ) {
+                        Box(Modifier.width(gridWidthDp.dp).fillMaxHeight()) {
+                            if (schedule.isEmpty()) {
+                                Text(
+                                    "暂无节目单", color = Yt.TextSub, fontSize = 12.sp,
+                                    modifier = Modifier.padding(start = 12.dp, top = 22.dp)
+                                )
+                            }
+                            schedule.forEach { programme ->
+                                val startMinute = ((programme.startMs - dayStartMs) / 60_000L)
+                                    .toInt().coerceIn(0, 1439)
+                                val endMinute = ((programme.stopMs - dayStartMs) / 60_000L)
+                                    .toInt().coerceIn(startMinute + 5, 1440)
+                                val isNow = nowMs in programme.startMs until programme.stopMs
+                                val isPast = programme.stopMs <= nowMs
+                                Column(
+                                    Modifier.offset(x = (startMinute * pxPerMinute).dp)
+                                        .width(((endMinute - startMinute) * pxPerMinute).dp)
+                                        .fillMaxHeight()
+                                        .padding(2.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(Yt.BtnBg)
+                                        .border(
+                                            1.dp,
+                                            Yt.BtnBorder,
+                                            RoundedCornerShape(10.dp)
+                                        )
+                                        .clickable {
+                                            handleProgrammeAction(
+                                                state, channel, programme, onToast
+                                            )
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        "${fmtTime(programme.startMs)}" +
+                                            when {
+                                                isNow -> " · 正在播"
+                                                isPast && canCatchup -> " · 回看"
+                                                else -> ""
+                                            },
+                                        color = when {
+                                            isNow -> Yt.Accent
+                                            isPast && canCatchup -> Yt.Accent
+                                            else -> Yt.TextSub
+                                        },
+                                        fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1
+                                    )
+                                    Text(
+                                        programme.title,
+                                        color = if (isPast && !isNow) {
+                                            Yt.TextSub.copy(alpha = 0.75f)
+                                        } else {
+                                            Yt.TextMain
+                                        },
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isNow) FontWeight.Bold
+                                        else FontWeight.Normal,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (dayOffset == 0) {
+                                Box(
+                                    Modifier.offset(x = (nowMinute * pxPerMinute).dp)
+                                        .width(2.dp).fillMaxHeight()
+                                        .background(Yt.Live)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneFavoritesTab(state: AppState, onToast: (String) -> Unit) {
+    val favoriteChannels = remember(state.channels, state.favorites.toList()) {
+        state.favoriteChannels()
+    }
+    val recent = remember(state.channels, state.recent.toList()) {
+        state.visibleChannels("最近")
+    }
+    if (favoriteChannels.isEmpty() && recent.isEmpty()) {
+        EmptyState(
+            icon = Icons.Filled.FavoriteBorder,
+            title = "还没有收藏",
+            message = "点频道行右侧的星标，或长按频道选「收藏」，就能收藏常看的台。",
+            modifier = Modifier.fillMaxSize()
+        )
+        return
+    }
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (favoriteChannels.isNotEmpty()) {
+            item {
+                Text("我的收藏 · ${favoriteChannels.size}（上移/下移调整顺序）",
+                    color = Yt.TextSub,
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp))
+            }
+            itemsIndexed(
+                favoriteChannels,
+                key = { _, channel -> "fav" + channel.key }
+            ) { position, channel ->
+                val index = state.channels.indexOfFirst { it.key == channel.key }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        PhoneChannelRow(state, index, channel, onToast) {
+                            if (index >= 0) state.playChannelAt(index)
+                        }
+                    }
+                    Column {
+                        YtIconButton(
+                            onClick = { state.moveFavorite(channel, -1) },
+                            enabled = position > 0,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.KeyboardArrowUp,
+                                contentDescription = "收藏上移",
+                                tint = if (position > 0) Yt.BtnText
+                                else Yt.TextSub.copy(alpha = 0.35f)
+                            )
+                        }
+                        YtIconButton(
+                            onClick = { state.moveFavorite(channel, 1) },
+                            enabled = position < favoriteChannels.lastIndex,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.KeyboardArrowDown,
+                                contentDescription = "收藏下移",
+                                tint = if (position < favoriteChannels.lastIndex) Yt.BtnText
+                                else Yt.TextSub.copy(alpha = 0.35f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (recent.isNotEmpty()) {
+            item {
+                Text("最近观看", color = Yt.TextSub,
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp))
+            }
+            items(recent, key = { "recent" + it.second.key }) { (index, channel) ->
+                PhoneChannelRow(state, index, channel, onToast) {
+                    state.playChannelAt(index)
+                }
+            }
+        }
+    }
+}
+
+/** 缓冲 / 失败覆盖层（播放器内，单屏与全屏共用） */
+@Composable
+private fun PhonePlayerOverlays(state: AppState) {
+    Box(Modifier.fillMaxSize()) {
+        if (state.buffering && state.channels.isNotEmpty() && state.playError == null) {
+            Column(
+                Modifier.align(Alignment.Center)
+                    .clip(RoundedCornerShape(16.dp)).background(Yt.PanelSoft)
+                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(36.dp))
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "正在加载 ${state.currentChannel?.name ?: ""}",
+                    color = Yt.TextMain, fontSize = 15.sp
+                )
+            }
+        }
+        state.playError?.let { err ->
+            Column(
+                Modifier.align(Alignment.Center).padding(20.dp)
+                    .clip(RoundedCornerShape(18.dp)).background(Yt.Panel)
+                    .border(1.dp, Yt.Outline, RoundedCornerShape(18.dp))
+                    .padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(Icons.Filled.Warning, contentDescription = null,
+                    tint = Yt.Warning, modifier = Modifier.size(36.dp))
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "${state.currentChannel?.name ?: "当前频道"} $err",
+                    color = Yt.TextMain, fontSize = 17.sp, fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(6.dp))
+                Text("可重试、切换线路，或换一个频道。", color = Yt.TextSub, fontSize = 14.sp)
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    YtPrimaryButton(
+                        onClick = { state.retryCurrent() },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) { Text("重试", fontWeight = FontWeight.Bold, maxLines = 1) }
+                    if ((state.currentChannel?.lines?.size ?: 0) > 1) {
+                        YtSecondaryButton(
+                            onClick = { state.nextLine() },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).height(48.dp)
+                        ) { Text("切换线路", fontWeight = FontWeight.Bold, maxLines = 1) }
+                    }
+                    YtSecondaryButton(
+                        onClick = { state.stepChannel(1) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).height(48.dp)
+                    ) { Text("下一台", fontWeight = FontWeight.Bold, maxLines = 1) }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 全屏播放：左上返回、单击显隐控制层（3 秒自动隐藏）、
+ * 左侧滑出频道列表、锁屏、切台提示。
+ */
+@Composable
+private fun PhoneFullscreen(
+    state: AppState,
+    activity: MainActivity,
+    resizeMode: Int,
+    showControls: Boolean,
+    locked: Boolean,
+    showUnlock: Boolean,
+    listOpen: Boolean,
+    group: String,
+    sleepRemainMin: Int,
+    gesturesEnabled: Boolean,
+    onPlayerView: (PlayerView) -> Unit,
+    onGroupChange: (String) -> Unit,
+    onTapScreen: () -> Unit,
+    onInteract: () -> Unit,
+    onExit: () -> Unit,
+    onSwapBack: () -> Unit,
+    onOpenList: () -> Unit,
+    onCloseList: () -> Unit,
+    onToast: (String) -> Unit,
+    onLock: () -> Unit,
+    onUnlock: () -> Unit,
+    onMenu: (PhoneMenu) -> Unit
+) {
+    // 切台提示：换台后短暂显示台名+节目（控制层隐藏时也显示）
+    var channelHint by remember { mutableStateOf(false) }
+    LaunchedEffect(state.playEvent) {
+        if (state.playEvent > 0) {
+            channelHint = true
+            delay(2200)
+            channelHint = false
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(Yt.VideoBg)) {
+        PlayerSurface(state.player, Modifier.fillMaxSize(), resizeMode, onPlayerView)
+        // 手势层是控制层/频道列表的父容器：子级按钮与列表先消费点击和滚动；
+        // 频道列表或菜单打开时整层禁用手势，选台点击绝不被手势拦截
+        PhoneGestureLayer(
+            state = state,
+            activity = activity,
+            fullscreen = true,
+            locked = locked,
+            enabled = gesturesEnabled && !listOpen,
+            onTap = onTapScreen,
+            onEdgeSwipe = { if (!locked) onOpenList() },
+            modifier = Modifier.fillMaxSize()
+        ) {
+        PhonePlayerOverlays(state)
+
+        // 切台提示条
+        AnimatedVisibility(
+            visible = channelHint && !showControls && !locked,
+            enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopStart).padding(20.dp)
+        ) {
+            state.currentChannel?.let { ch ->
+                Row(
+                    Modifier.clip(RoundedCornerShape(14.dp)).background(Yt.PanelSoft)
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ChannelLogo(ch, 36.dp)
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            "${state.currentIndex + 1}  ${ch.name}",
+                            color = Yt.TextMain, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                        NowNextText(state.epg, ch, nowSize = 12, nextSize = 11,
+                            showProgress = false)
+                    }
+                }
+            }
+        }
+
+        // 控制层
+        AnimatedVisibility(
+            visible = showControls && !locked,
+            enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(Modifier.fillMaxSize()) {
+                // 顶部：返回 + 台名/节目 + 睡眠/比例/锁屏/画中画
+                Row(
+                    Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Yt.ScrimStrong, Yt.Transparent)
+                            )
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    YtIconButton(onClick = onExit, modifier = Modifier.size(52.dp)) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "退出全屏",
+                            tint = Yt.BtnText, modifier = Modifier.size(28.dp))
+                    }
+                    state.currentChannel?.let { ch ->
+                        ChannelLogo(ch, 40.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "${state.currentIndex + 1}  ${ch.name}",
+                                color = Yt.OnDark, fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (state.isCatchup) {
+                                Text(
+                                    "回看：${state.catchupProgramme?.title ?: ""}",
+                                    color = Yt.Accent, fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else {
+                                NowNextText(state.epg, ch, nowSize = 12, nextSize = 11,
+                                    showProgress = false)
+                            }
+                        }
+                    } ?: Spacer(Modifier.weight(1f))
+                    Text(rememberClockText(withDate = false),
+                        color = Yt.OnDark.copy(alpha = 0.85f), fontSize = 15.sp)
+                    Spacer(Modifier.width(6.dp))
+                    FsButton(
+                        PhoneIcons.SleepTimer,
+                        if (sleepRemainMin > 0) "${sleepRemainMin}分" else "睡眠",
+                        tint = if (sleepRemainMin > 0) Yt.Accent else Yt.BtnText
+                    ) { onInteract(); onMenu(PhoneMenu.Sleep) }
+                    FsButton(PhoneIcons.AspectRatio, "比例") {
+                        onInteract(); onMenu(PhoneMenu.Aspect)
+                    }
+                    FsButton(YtIcons.Tracks, "音轨/字幕") {
+                        onInteract(); onMenu(PhoneMenu.Tracks)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        FsButton(YtIcons.Pip, "画中画") { onInteract(); activity.enterPip() }
+                    }
+                    FsButton(Icons.Filled.Lock, "锁屏") { onLock() }
+                }
+
+                // 底部：上一台/暂停/下一台/回切/线路/收藏/列表/退出全屏
+                Row(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Yt.Transparent, Yt.ScrimStrong)
+                            )
+                        )
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    FsButton(Icons.Filled.List, "频道") { onInteract(); onOpenList() }
+                    Spacer(Modifier.weight(1f))
+                    FsButton(YtIcons.SkipPrevious, "上一台") {
+                        onInteract(); state.stepChannel(-1)
+                    }
+                    Column(
+                        Modifier.size(64.dp).clip(CircleShape)
+                            .background(Yt.BtnBg)
+                            .border(1.dp, Yt.BtnBorder, CircleShape)
+                            .clickable { onInteract(); state.togglePlayPause() },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        Icon(
+                            if (state.isPlaying) YtIcons.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = if (state.isPlaying) "暂停" else "播放",
+                            tint = Yt.BtnText,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                    FsButton(YtIcons.SkipNext, "下一台") {
+                        onInteract(); state.stepChannel(1)
+                    }
+                    FsButton(PhoneIcons.SwapBack, "回切") { onInteract(); onSwapBack() }
+                    if (state.isCatchup) {
+                        FsButton(Icons.Filled.PlayArrow, "返回直播", tint = Yt.Accent) {
+                            onInteract()
+                            state.backToLive()
+                            onToast("已返回直播")
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    state.currentChannel?.let { ch ->
+                        FsButton(
+                            YtIcons.Layers,
+                            "线路 ${state.currentLine + 1}/${ch.lines.size}"
+                        ) { onInteract(); onMenu(PhoneMenu.Line) }
+                        FsButton(
+                            if (state.isFavorite(ch)) Icons.Filled.Favorite
+                            else Icons.Filled.FavoriteBorder,
+                            "收藏",
+                            tint = if (state.isFavorite(ch)) Yt.Error else Yt.BtnText
+                        ) { onInteract(); state.toggleFavorite(ch) }
+                    }
+                    FsButton(PhoneIcons.FullscreenExit, "退出") { onExit() }
+                }
+            }
+        }
+
+        // 锁屏：只留解锁按钮，点按画面显隐
+        if (locked && showUnlock) {
+            Column(
+                Modifier.align(Alignment.Center)
+                    .clip(RoundedCornerShape(20.dp)).background(Yt.BtnBg)
+                    .border(1.dp, Yt.BtnBorder, RoundedCornerShape(20.dp))
+                    .clickable { onUnlock() }
+                    .padding(horizontal = 30.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(PhoneIcons.LockOpen, contentDescription = "解锁",
+                    tint = Yt.Accent, modifier = Modifier.size(40.dp))
+                Spacer(Modifier.height(8.dp))
+                Text("点按解锁", color = Yt.BtnText, fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold)
+            }
+        }
+
+        // 频道列表覆盖层：遮罩是父容器（点遮罩关闭），面板子级消费点击，
+        // 频道行/分组 chips 的点击先于遮罩被消费，不会被遮罩抢走
+        AnimatedVisibility(
+            visible = listOpen,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Box(
+                Modifier.fillMaxSize().background(Yt.ScrimLight)
+                    .clickable { onCloseList() }
+            ) {
+                BoxWithConstraints(
+                    Modifier.align(Alignment.CenterStart).fillMaxHeight()
+                ) {
+                    val panelWidth = minOf(maxWidth * 0.82f, 360.dp)
+                    Column(
+                        Modifier.width(panelWidth).fillMaxHeight()
+                            .background(Yt.Panel)
+                            .border(1.dp, Yt.Outline.copy(alpha = 0.6f))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { }
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("频道", color = Yt.TextMain, fontSize = 19.sp,
+                                fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.weight(1f))
+                            YtIconButton(onClick = onCloseList) {
+                                Icon(Icons.Filled.Close, contentDescription = "关闭频道列表",
+                                    tint = Yt.TextSub)
+                            }
+                        }
+                        PhoneChannelList(
+                            state = state,
+                            group = group,
+                            query = "",
+                            onGroupChange = onGroupChange,
+                            onPlay = { index ->
+                                state.playChannelAt(index)
+                                onCloseList()
+                                onInteract()
+                            },
+                            modifier = Modifier.weight(1f),
+                            onToast = onToast,
+                            scrollToCurrentKey = if (listOpen) state.playEvent + 1 else 0
+                        )
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun FsButton(
+    icon: ImageVector,
+    label: String,
+    tint: Color = Yt.BtnText,
+    onClick: () -> Unit
+) {
+    Column(
+        Modifier.width(62.dp).height(56.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Yt.BtnBg)
+            .border(1.dp, Yt.BtnBorder, RoundedCornerShape(14.dp))
+            .clickable { onClick() },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(25.dp))
+        Text(label, color = tint, fontSize = 11.sp, maxLines = 1)
+    }
+}
+
+/** 底部菜单卡：画面比例 / 睡眠定时 / 线路选择 */
+@Composable
+private fun PhoneMenuSheet(
+    menu: PhoneMenu,
+    state: AppState,
+    resizeMode: Int,
+    sleepRemainMin: Int,
+    onDismiss: () -> Unit,
+    onResizeMode: (Int) -> Unit,
+    onSleep: (Int) -> Unit,
+    onLine: (Int) -> Unit
+) {
+    // 遮罩是父容器（点遮罩关闭），菜单卡子级消费点击，选项点击不会被遮罩抢走
+    Box(
+        Modifier.fillMaxSize().background(Yt.ScrimMedium)
+            .clickable { onDismiss() }
+    ) {
+        Column(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 14.dp)
+                .clip(RoundedCornerShape(22.dp)).background(Yt.Surface)
+                .border(1.dp, Yt.Outline.copy(alpha = 0.6f), RoundedCornerShape(22.dp))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) { }
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(
+                Modifier.heightIn(max = 520.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+            Text(
+                when (menu) {
+                    PhoneMenu.Aspect -> "画面比例"
+                    PhoneMenu.Sleep -> "睡眠定时"
+                    PhoneMenu.Line -> "选择线路"
+                    PhoneMenu.Tracks -> "音轨 / 字幕"
+                },
+                color = Yt.TextMain, fontSize = 18.sp, fontWeight = FontWeight.Bold
+            )
+            when (menu) {
+                PhoneMenu.Aspect -> {
+                    MenuOption("适应（完整画面，可能有黑边）",
+                        resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+                        onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                    }
+                    MenuOption("铺满（拉伸填满屏幕）",
+                        resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FILL) {
+                        onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FILL)
+                    }
+                    MenuOption("裁剪（等比放大，裁掉边缘）",
+                        resizeMode == AspectRatioFrameLayout.RESIZE_MODE_ZOOM) {
+                        onResizeMode(AspectRatioFrameLayout.RESIZE_MODE_ZOOM)
+                    }
+                }
+                PhoneMenu.Sleep -> {
+                    if (sleepRemainMin > 0) {
+                        Text("已设定：约 $sleepRemainMin 分钟后暂停",
+                            color = Yt.Accent, fontSize = 14.sp)
+                    }
+                    MenuOption("关闭", sleepRemainMin == 0) { onSleep(0) }
+                    listOf(15, 30, 60, 90).forEach { minutes ->
+                        MenuOption("$minutes 分钟后暂停", false) { onSleep(minutes) }
+                    }
+                }
+                PhoneMenu.Line -> {
+                    val ch = state.currentChannel
+                    if (ch == null || ch.lines.isEmpty()) {
+                        Text("当前没有可切换的线路", color = Yt.TextSub, fontSize = 15.sp)
+                    } else {
+                        ch.lines.forEachIndexed { i, line ->
+                            MenuOption(
+                                "线路 ${i + 1}" +
+                                    (line.sourceName.takeIf { it.isNotBlank() }
+                                        ?.let { " · $it" } ?: ""),
+                                i == state.currentLine
+                            ) { onLine(i) }
+                        }
+                    }
+                }
+                PhoneMenu.Tracks -> {
+                    Text("音轨", color = Yt.Accent, fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold)
+                    if (state.audioTracks.isEmpty()) {
+                        Text("当前频道没有可选音轨（或还没加载出来）",
+                            color = Yt.TextSub, fontSize = 14.sp)
+                    } else {
+                        state.audioTracks.forEach { opt ->
+                            MenuOption(opt.label, opt.selected) {
+                                state.selectTrack(isAudio = true, option = opt)
+                            }
+                        }
+                    }
+                    Text("字幕", color = Yt.Accent, fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold)
+                    if (state.subtitleTracks.isEmpty()) {
+                        Text("当前频道没有字幕轨", color = Yt.TextSub, fontSize = 14.sp)
+                    } else {
+                        MenuOption("关闭字幕", state.subtitlesOff) {
+                            state.selectTrack(isAudio = false, option = null)
+                        }
+                        state.subtitleTracks.forEach { opt ->
+                            MenuOption(opt.label, opt.selected && !state.subtitlesOff) {
+                                state.selectTrack(isAudio = false, option = opt)
+                            }
+                        }
+                    }
+                    Text("选择会按频道记住", color = Yt.TextSub, fontSize = 13.sp)
+                }
+            }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuOption(label: String, selected: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(52.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) Yt.Selected else Yt.BtnBg)
+            .border(
+                if (selected) 2.dp else 1.dp,
+                if (selected) Yt.Cream else Yt.BorderSoft,
+                RoundedCornerShape(14.dp)
+            )
+            .clickable { onClick() }
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            color = ytChipContentColor(selected),
+            fontSize = 16.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (selected) {
+            Icon(Icons.Filled.Star, contentDescription = "当前",
+                tint = Yt.DarkText, modifier = Modifier.size(18.dp))
+        }
+    }
+}
+
+/**
+ * 手势层：
+ * - 单击：单屏进全屏 / 全屏显隐控制层（由 onTap 决定）；双击暂停/播放
+ * - 全屏分区：左 30% 上下滑亮度、右 30% 音量、中间 40% 上下滑换台
+ * - 单屏：左半亮度、右半音量
+ * - 全屏从左边缘（24–64dp 区）右滑呼出频道列表
+ * - 屏幕最边缘 24dp 留给系统手势，不处理
+ * - 锁屏时只响应点按（显隐解锁按钮）
+ */
+@Composable
+private fun PhoneGestureLayer(
+    state: AppState,
+    activity: MainActivity,
+    fullscreen: Boolean,
+    locked: Boolean,
+    enabled: Boolean = true,
+    onTap: () -> Unit,
+    onEdgeSwipe: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit = {}
+) {
+    val context = LocalContext.current
+    var indicatorLabel by remember { mutableStateOf<String?>(null) }
+    var indicatorFraction by remember { mutableStateOf<Float?>(null) }
+    var indicatorIcon by remember { mutableStateOf<ImageVector?>(null) }
+    var indicatorTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(indicatorTick) {
+        if (indicatorLabel != null) {
+            delay(900)
+            indicatorLabel = null
+            indicatorFraction = null
+            indicatorIcon = null
+        }
+    }
+    fun showIndicator(label: String, fraction: Float? = null, icon: ImageVector? = null) {
+        indicatorLabel = label
+        indicatorFraction = fraction
+        indicatorIcon = icon
+        indicatorTick++
+    }
+
+    // enabled=false（频道列表/菜单打开）时不挂任何手势检测，
+    // 子级列表与按钮的点击、滚动完全不受手势层影响
+    val gestureModifier = if (!enabled) Modifier else Modifier
+            .pointerInput(locked) {
+                detectTapGestures(
+                    onTap = { onTap() },
+                    onDoubleTap = {
+                        if (!locked) {
+                            val wasPlaying = state.isPlaying
+                            state.togglePlayPause()
+                            showIndicator(if (wasPlaying) "已暂停" else "播放")
+                        }
+                    }
+                )
+            }
+            .pointerInput(fullscreen, locked) {
+                if (locked) return@pointerInput
+                val edgePx = 24.dp.toPx()
+                val edgeZonePx = 64.dp.toPx()
+                var startX = 0f
+                var totalX = 0f
+                var totalY = 0f
+                var axis = 0 // 0 未定 1 横 2 竖
+                var stepAccum = 0f
+                var channelSwitched = false
+                var edgeTriggered = false
+                detectDragGestures(
+                    onDragStart = { offset ->
+                        startX = offset.x
+                        totalX = 0f; totalY = 0f; axis = 0
+                        stepAccum = 0f
+                        channelSwitched = false
+                        edgeTriggered = false
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        totalX += dragAmount.x
+                        totalY += dragAmount.y
+                        if (axis == 0 && (abs(totalX) > 28f || abs(totalY) > 28f)) {
+                            axis = if (abs(totalX) > abs(totalY)) 1 else 2
+                        }
+                        // 最边缘留给系统手势
+                        if (startX < edgePx || startX > size.width - edgePx) return@detectDragGestures
+                        when (axis) {
+                            1 -> {
+                                // 左边缘右滑呼出频道列表（全屏）
+                                if (fullscreen && !edgeTriggered &&
+                                    startX < edgeZonePx && totalX > 90f
+                                ) {
+                                    edgeTriggered = true
+                                    onEdgeSwipe()
+                                }
+                            }
+                            2 -> {
+                                stepAccum += dragAmount.y
+                                val zone = when {
+                                    fullscreen && startX < size.width * 0.30f -> 0
+                                    fullscreen && startX > size.width * 0.70f -> 2
+                                    fullscreen -> 1
+                                    startX > size.width / 2 -> 2
+                                    else -> 0
+                                }
+                                when (zone) {
+                                    1 -> {
+                                        if (!channelSwitched && abs(totalY) > 110f) {
+                                            channelSwitched = true
+                                            state.stepChannel(if (totalY < 0) 1 else -1)
+                                            showIndicator(
+                                                state.currentChannel?.name ?: "换台"
+                                            )
+                                        }
+                                    }
+                                    2 -> {
+                                        if (abs(stepAccum) > 48f) {
+                                            val audio = context.getSystemService(
+                                                Context.AUDIO_SERVICE
+                                            ) as AudioManager
+                                            val max = audio.getStreamMaxVolume(
+                                                AudioManager.STREAM_MUSIC
+                                            )
+                                            val cur = audio.getStreamVolume(
+                                                AudioManager.STREAM_MUSIC
+                                            )
+                                            val next = (cur + if (stepAccum < 0) 1 else -1)
+                                                .coerceIn(0, max)
+                                            audio.setStreamVolume(
+                                                AudioManager.STREAM_MUSIC, next, 0
+                                            )
+                                            val fraction =
+                                                if (max > 0) next.toFloat() / max else 0f
+                                            showIndicator(
+                                                "音量 ${(fraction * 100).toInt()}%",
+                                                fraction, PhoneIcons.Volume
+                                            )
+                                            stepAccum = 0f
+                                        }
+                                    }
+                                    else -> {
+                                        if (abs(stepAccum) > 48f) {
+                                            val window = activity.window
+                                            val lp = window.attributes
+                                            val current = if (lp.screenBrightness < 0) 0.5f
+                                            else lp.screenBrightness
+                                            val next = (current +
+                                                if (stepAccum < 0) 0.08f else -0.08f)
+                                                .coerceIn(0.05f, 1f)
+                                            lp.screenBrightness = next
+                                            window.attributes = lp
+                                            showIndicator(
+                                                "亮度 ${(next * 100).toInt()}%",
+                                                next, PhoneIcons.Brightness
+                                            )
+                                            stepAccum = 0f
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+    Box(modifier.then(gestureModifier)) {
+        content()
+        indicatorLabel?.let { label ->
+            Column(
+                Modifier.align(Alignment.Center)
+                    .clip(RoundedCornerShape(16.dp)).background(Yt.PanelSoft)
+                    .padding(horizontal = 22.dp, vertical = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                indicatorIcon?.let {
+                    Icon(it, contentDescription = null, tint = Yt.Accent,
+                        modifier = Modifier.size(30.dp))
+                }
+                Text(label, color = Yt.TextMain, fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold)
+                indicatorFraction?.let { fraction ->
+                    Box(
+                        Modifier.width(140.dp).height(5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Yt.Outline.copy(alpha = 0.45f))
+                    ) {
+                        Box(
+                            Modifier.fillMaxWidth(fraction.coerceIn(0f, 1f)).height(5.dp)
+                                .clip(RoundedCornerShape(3.dp)).background(Yt.Accent)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 频道长按菜单：收藏 / 隐藏（恢复）/ 锁定（解锁，家长锁开启时） */
+@Composable
+private fun PhoneChannelMenuDialog(
+    state: AppState,
+    channel: Channel,
+    onToast: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Column(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
+                .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ChannelLogo(channel, 44.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(channel.name, color = Yt.TextMain, fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(channel.group, color = Yt.TextSub, fontSize = 13.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                YtIconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "关闭菜单", tint = Yt.TextSub)
+                }
+            }
+            val isFavorite = state.isFavorite(channel)
+            MenuOption(
+                if (isFavorite) "取消收藏" else "收藏",
+                selected = isFavorite
+            ) {
+                state.toggleFavorite(channel)
+                onToast(
+                    if (state.isFavorite(channel)) "已收藏 ${channel.name}"
+                    else "已取消收藏 ${channel.name}"
+                )
+                onDismiss()
+            }
+            val isHidden = state.isHidden(channel)
+            MenuOption(
+                if (isHidden) "恢复显示" else "隐藏频道",
+                selected = isHidden
+            ) {
+                state.toggleHidden(channel)
+                onToast(
+                    if (state.isHidden(channel)) {
+                        "已隐藏 ${channel.name}，可在「已隐藏」分组恢复"
+                    } else {
+                        "已恢复显示 ${channel.name}"
+                    }
+                )
+                onDismiss()
+            }
+            if (state.pinEnabled) {
+                val isLockedChannel = state.lockedChannels.contains(channel.key)
+                MenuOption(
+                    if (isLockedChannel) "解锁频道" else "锁定频道",
+                    selected = isLockedChannel
+                ) {
+                    state.toggleLockedChannel(channel)
+                    onToast(
+                        if (state.lockedChannels.contains(channel.key)) {
+                            "已锁定 ${channel.name}"
+                        } else {
+                            "已解锁 ${channel.name}"
+                        }
+                    )
+                    onDismiss()
+                }
+            }
+        }
+    }
+}
+
+/** 搜索节目结果段（频道列表上方）：正在播跳直播、已播可回看、未来提示时间 */
+@Composable
+private fun PhoneProgrammeResults(
+    state: AppState,
+    query: String,
+    onToast: (String) -> Unit,
+    onPlayed: () -> Unit
+) {
+    val hits = remember(query, state.epg) {
+        runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(30)
+    }
+    Text(
+        "节目",
+        color = Yt.TextSub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+    )
+    if (hits.isEmpty()) {
+        Text(
+            "节目单里没搜到「$query」",
+            color = Yt.TextSub, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+        )
+        return
+    }
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth().height(248.dp)
+    ) {
+        itemsIndexed(
+            hits,
+            key = { i, hit -> hit.channel.key + "#" + hit.programme.startMs + "#" + i }
+        ) { _, hit ->
+            val badge = programmeBadge(state, hit.channel, hit.programme)
+            val badgeColor = when (badge) {
+                "正在播" -> Yt.Live
+                "可回看" -> Yt.Accent
+                else -> Yt.TextSub
+            }
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp)).background(Yt.BtnBg)
+                    .border(1.dp, Yt.BtnBorder, RoundedCornerShape(14.dp))
+                    .clickable {
+                        if (handleProgrammeAction(state, hit.channel, hit.programme, onToast)) {
+                            onPlayed()
+                        }
+                    }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(hit.programme.title, color = Yt.BtnText, fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "${hit.channel.name} · ${programmeWhenLabel(hit.programme)}" +
+                            "–${fmtTime(hit.programme.stopMs)}",
+                        color = Yt.TextSub, fontSize = 12.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    badge, color = badgeColor, fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clip(RoundedCornerShape(7.dp))
+                        .background(badgeColor.copy(alpha = 0.16f))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+    }
+}

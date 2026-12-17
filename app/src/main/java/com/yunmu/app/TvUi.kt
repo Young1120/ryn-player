@@ -1,0 +1,2306 @@
+package com.yunmu.app
+
+import android.view.KeyEvent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.media3.ui.AspectRatioFrameLayout
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * TV 端 UI（创维 75X12F Pro / 遥控器）v0.5.7
+ * 播放操作逻辑（参考国内主流 TV 直播 App 的播放 OSD）：
+ *  - 播放中：↓ 呼出底部快捷工具条（节目指南/收藏/回切/刷新/比例/静音/
+ *    切线路/设置/更多），在播放画面上直接操作，执行不离开画面；
+ *  - 确认键：选台覆盖层（左侧分组|频道两栏 + 右侧画面预览，纯选台无工具行）；
+ *  - ←/→ 换台（↑ 也可以上一台），菜单键直达设置，返回逐层关闭。
+ * 低频功能（刷新订阅源/音轨字幕/详情/排序/隐藏/锁定/收藏移动/返回直播）
+ * 收进工具条「更多」，每个功能只保留一个入口。
+ */
+@Composable
+fun TvApp(state: AppState, activity: MainActivity) {
+    var showSettings by remember { mutableStateOf(false) }
+    var showPanel by remember { mutableStateOf(false) }
+    var showToolbar by remember { mutableStateOf(false) }
+    var showMoreTools by remember { mutableStateOf(false) }
+    var showInfo by remember { mutableStateOf(false) }
+    var showDetail by remember { mutableStateOf(false) }
+    var showTracks by remember { mutableStateOf(false) }
+    var showExit by remember { mutableStateOf(false) }
+    var showGuide by remember { mutableStateOf(false) }
+    var showLockPin by remember { mutableStateOf(false) }
+    var showSettingsPin by remember { mutableStateOf(false) }
+    var toast by remember { mutableStateOf<String?>(null) }
+    var toastTick by remember { mutableIntStateOf(0) }
+    var muted by remember { mutableStateOf(false) }
+    var aspectMode by remember { mutableIntStateOf(state.store.tvAspectMode) }
+    var panelTimeoutSec by remember { mutableIntStateOf(state.store.tvPanelTimeoutSec) }
+    var prevIndex by remember { mutableIntStateOf(-1) }
+    var lastIndex by remember { mutableIntStateOf(-1) }
+    var lastInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var panelDialogOpen by remember { mutableStateOf(false) }
+    var panelDialogCloseTick by remember { mutableIntStateOf(0) }
+
+    fun touch() { lastInteraction = System.currentTimeMillis() }
+    fun showToast(text: String) { toast = text; toastTick++ }
+    fun aspectLabel(mode: Int) = when (mode) {
+        AspectRatioFrameLayout.RESIZE_MODE_FILL -> "铺满"
+        AspectRatioFrameLayout.RESIZE_MODE_ZOOM -> "裁剪"
+        else -> "适应"
+    }
+    fun cycleAspect() {
+        aspectMode = when (aspectMode) {
+            AspectRatioFrameLayout.RESIZE_MODE_FIT -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+            AspectRatioFrameLayout.RESIZE_MODE_FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+        state.store.tvAspectMode = aspectMode
+        showToast("画面比例：${aspectLabel(aspectMode)}")
+    }
+    fun toggleMute() {
+        muted = !muted
+        state.player.volume = if (muted) 0f else 1f
+        showToast(if (muted) "已静音" else "已恢复声音")
+    }
+    fun recallPrevious() {
+        if (prevIndex in state.channels.indices && prevIndex != state.currentIndex) {
+            state.playChannelAt(prevIndex)
+        } else {
+            showToast("还没有上一频道")
+        }
+    }
+    // 设置页家长锁门控：锁定且本次未解锁时先输 PIN，成功才进设置
+    fun requestSettings() {
+        if (state.pinEnabled && state.lockSettingsEnabled && !state.sessionUnlocked) {
+            showSettingsPin = true
+        } else {
+            showPanel = false
+            showToolbar = false
+            showMoreTools = false
+            showSettings = true
+        }
+    }
+    fun openGuide() {
+        if (state.epg == null) {
+            showToast("暂无节目单数据，无法打开节目指南")
+        } else {
+            showToolbar = false
+            showMoreTools = false
+            showGuide = true
+        }
+    }
+    fun refreshChannel() {
+        if (state.currentIndex >= 0) {
+            state.retryCurrent()
+            showToast("正在刷新当前频道…")
+        }
+    }
+    val anyOverlay = showPanel || showToolbar || showSettings || showDetail ||
+        showExit || showTracks || showGuide
+
+    // 记录上一频道（回切用）
+    LaunchedEffect(state.currentIndex) {
+        if (state.currentIndex >= 0 && state.currentIndex != lastIndex) {
+            if (lastIndex >= 0) prevIndex = lastIndex
+            lastIndex = state.currentIndex
+        }
+    }
+    // Toast 自动消失
+    LaunchedEffect(toastTick) {
+        if (toast != null) {
+            delay(2200)
+            toast = null
+        }
+    }
+    // 自动切换线路提示
+    LaunchedEffect(state.noticeEvent) {
+        if (state.noticeEvent > 0) state.switchNotice?.let { showToast(it) }
+    }
+    // 换台/切线路 -> 显示信息条，4.5 秒后自动消失
+    LaunchedEffect(state.playEvent) {
+        if (state.playEvent > 0 && !anyOverlay) {
+            showInfo = true
+            delay(4500)
+            showInfo = false
+        }
+    }
+    // 家长锁拦截：数据层触发 lockRequestEvent 时弹 PIN，验证成功续播待播频道
+    LaunchedEffect(state.lockRequestEvent) {
+        if (state.lockRequestEvent > 0) showLockPin = true
+    }
+    // 面板无操作自动关闭（时长可在设置里调，0 = 不自动关闭；节目指南打开时暂停）
+    LaunchedEffect(showPanel, lastInteraction, panelTimeoutSec, showGuide) {
+        if (showPanel && !showGuide && panelTimeoutSec > 0) {
+            delay(panelTimeoutSec * 1000L)
+            if (System.currentTimeMillis() - lastInteraction >= panelTimeoutSec * 1000L) {
+                showPanel = false
+            }
+        }
+    }
+    // 播放工具条 8 秒无操作自动关闭（「更多」弹窗打开时不关）
+    LaunchedEffect(showToolbar, lastInteraction, showMoreTools) {
+        if (showToolbar && !showMoreTools) {
+            delay(8000)
+            if (System.currentTimeMillis() - lastInteraction >= 8000) {
+                showToolbar = false
+            }
+        }
+    }
+    // 从设置返回后同步偏好（比例/面板超时可能在设置里改过）
+    LaunchedEffect(showSettings) {
+        if (!showSettings) {
+            aspectMode = state.store.tvAspectMode
+            panelTimeoutSec = state.store.tvPanelTimeoutSec
+        }
+    }
+
+    DisposableEffect(Unit) {
+        activity.keyHandler = handler@{ event ->
+            touch()
+            // PIN 弹窗 / 节目指南打开时只处理返回，其余交给焦点系统
+            if (showLockPin || showSettingsPin) {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    showLockPin = false
+                    showSettingsPin = false
+                    return@handler true
+                }
+                return@handler false
+            }
+            if (showGuide) {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    showGuide = false
+                    return@handler true
+                }
+                return@handler false
+            }
+            if (showSettings) {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK ||
+                    event.keyCode == KeyEvent.KEYCODE_MENU
+                ) {
+                    showSettings = false
+                    return@handler true
+                }
+                return@handler false
+            }
+            // 详情/退出弹窗打开时只处理返回，其余交给焦点系统选按钮。
+            if (showExit || showDetail || showTracks) {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    when {
+                        showExit -> showExit = false
+                        showTracks -> showTracks = false
+                        else -> showDetail = false
+                    }
+                    return@handler true
+                }
+                return@handler false
+            }
+            // 播放工具条打开时：←→ 移焦点、确认执行（焦点系统处理），
+            // ↑/↓ 关闭工具条回全屏，返回先关「更多」弹窗再关工具条。
+            if (showToolbar) {
+                return@handler when (event.keyCode) {
+                    KeyEvent.KEYCODE_BACK -> {
+                        if (showMoreTools) showMoreTools = false else showToolbar = false
+                        true
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (showMoreTools) false else { showToolbar = false; true }
+                    }
+                    KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_SETTINGS -> {
+                        if (showMoreTools) false else { requestSettings(); true }
+                    }
+                    else -> false
+                }
+            }
+            when (event.keyCode) {
+                // 菜单键直达设置（工具条里也有「设置」按钮，菜单键只是便利入口）
+                KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_SETTINGS -> {
+                    requestSettings(); true
+                }
+                // 播放中 ↓ 呼出快捷工具条；选台面板打开时交给焦点系统
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (showPanel) false
+                    else { showToolbar = true; showInfo = false; true }
+                }
+                // ↑ 上一台，←/→ 换台（面板打开时交给焦点系统移动）
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (showPanel) false else { state.stepChannel(-1); true }
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (showPanel) false else { state.stepChannel(-1); true }
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (showPanel) false else { state.stepChannel(1); true }
+                }
+                KeyEvent.KEYCODE_CHANNEL_UP -> {
+                    if (showPanel) false else { state.stepChannel(-1); true }
+                }
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                    if (showPanel) false else { state.stepChannel(1); true }
+                }
+                // 确认键打开选台覆盖层（纯选台）
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    if (!showPanel) { showPanel = true; showInfo = false; true } else false
+                }
+                KeyEvent.KEYCODE_BACK -> {
+                    when {
+                        showPanel && panelDialogOpen -> { panelDialogCloseTick++; true }
+                        showPanel -> { showPanel = false; true }
+                        showInfo -> { showInfo = false; true }
+                        else -> { showExit = true; true }
+                    }
+                }
+                else -> false
+            }
+        }
+        onDispose { activity.keyHandler = null }
+    }
+
+    Box(Modifier.fillMaxSize().background(Yt.Bg)) {
+        PlayerSurface(state.player, Modifier.fillMaxSize(), resizeMode = aspectMode)
+
+        // 底部渐变（信息条/面板唤出时）
+        AnimatedVisibility(
+            visible = showInfo || showPanel || showToolbar,
+            enter = fadeIn(), exit = fadeOut()
+        ) {
+            Box(Modifier.fillMaxSize().background(Yt.ScrimGradient))
+        }
+
+        // 右上时钟
+        AnimatedVisibility(
+            visible = showInfo || showPanel || showToolbar,
+            enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopEnd)
+        ) {
+            Text(
+                rememberClockText(),
+                color = Yt.TextMain, fontSize = 27.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 48.dp, vertical = 30.dp)
+                    .clip(RoundedCornerShape(16.dp)).background(Yt.PanelSoft)
+                    .border(1.dp, Yt.Outline, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 22.dp, vertical = 11.dp)
+            )
+        }
+
+        // 操作提示 Toast（顶部居中）
+        AnimatedVisibility(
+            visible = toast != null,
+            enter = fadeIn(), exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            Text(
+                toast ?: "",
+                color = Yt.TextMain, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 40.dp)
+                    .clip(RoundedCornerShape(16.dp)).background(Yt.Panel)
+                    .border(1.dp, Yt.Accent.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 28.dp, vertical = 14.dp)
+            )
+        }
+
+        // 加载中
+        if (state.loading && state.channels.isEmpty()) {
+            Column(
+                Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("云幕直播", color = Yt.TextMain, fontSize = 60.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(10.dp))
+                Text("精简 · 安全 · 直播", color = Yt.Accent, fontSize = 21.sp)
+                Spacer(Modifier.height(32.dp))
+                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(54.dp))
+                Spacer(Modifier.height(18.dp))
+                Text(state.status, color = Yt.TextSub, fontSize = 21.sp)
+            }
+        }
+
+        // 无订阅源引导 / 订阅加载失败
+        if ((state.noSources || state.loadFailed) && state.channels.isEmpty() && !state.loading && !showSettings) {
+            Box(Modifier.align(Alignment.Center).width(620.dp)) {
+                EmptyState(
+                    icon = if (state.noSources) YtIcons.Layers else Icons.Filled.Warning,
+                    title = if (state.noSources) "还没有订阅源" else "订阅源加载失败",
+                    message = if (state.noSources)
+                        "本应用不提供内容。请点下方按钮进入设置「订阅源」，添加自己的 M3U/TXT 地址，" +
+                            "例如 https://example.com/iptv.m3u，保存后即可观看。"
+                    else state.status + "\n按 ↓ 打开工具条进「设置」修改订阅地址，或检查电视网络后重试。",
+                    actionLabel = if (state.noSources) "去添加订阅源" else "重试",
+                    onAction = { if (state.noSources) requestSettings() else state.refresh() },
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+                )
+            }
+        }
+
+        // 缓冲指示（带频道名，不是黑屏无字）
+        if (state.buffering && state.channels.isNotEmpty() && state.playError == null) {
+            Column(
+                Modifier.align(Alignment.Center)
+                    .clip(RoundedCornerShape(22.dp)).background(Yt.PanelSoft)
+                    .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                    .padding(horizontal = 40.dp, vertical = 26.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(50.dp))
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "正在加载 ${state.currentChannel?.name ?: ""} · 线路 ${state.currentLine + 1}",
+                    color = Yt.TextMain, fontSize = 21.sp
+                )
+            }
+        }
+
+        // 播放失败卡片
+        state.playError?.let { err ->
+            if (!anyOverlay) {
+                Column(
+                    Modifier.align(Alignment.Center).width(600.dp)
+                        .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+                        .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
+                        .padding(26.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(Icons.Filled.Warning, contentDescription = null,
+                        tint = Yt.Warning, modifier = Modifier.size(54.dp))
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        "${state.currentChannel?.name ?: "当前频道"} $err",
+                        color = Yt.TextMain, fontSize = 27.sp, fontWeight = FontWeight.Bold
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "点下方按钮重试或切换线路；也可以按左右键换台、确认键打开选台列表、↓ 打开工具条。",
+                        color = Yt.TextSub, fontSize = 19.sp
+                    )
+                    Spacer(Modifier.height(24.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                        YtPrimaryButton(
+                            onClick = { state.retryCurrent() },
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("重试本线路", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        }
+                        if ((state.currentChannel?.lines?.size ?: 0) > 1) {
+                            YtSecondaryButton(
+                                onClick = { state.nextLine() },
+                                shape = RoundedCornerShape(14.dp)
+                            ) {
+                                Text("切换线路", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 换台信息卡（左下）
+        val ch = state.currentChannel
+        AnimatedVisibility(
+            visible = showInfo && ch != null && !anyOverlay,
+            enter = fadeIn() + slideInVertically { it / 3 },
+            exit = fadeOut() + slideOutVertically { it / 3 },
+            modifier = Modifier.align(Alignment.BottomStart)
+        ) {
+            if (ch != null) TvInfoCard(state, ch, muted, aspectLabel(aspectMode))
+        }
+
+        // 播放页选台覆盖层（左侧两栏 + 右侧画面预览）
+        AnimatedVisibility(
+            visible = showPanel && !showSettings,
+            enter = fadeIn() + slideInHorizontally { -it / 3 },
+            exit = fadeOut() + slideOutHorizontally { -it / 3 }
+        ) {
+            TvChannelPanel(
+                state = state,
+                onInteraction = { touch() },
+                onPlay = { idx -> showPanel = false; state.playChannelAt(idx) },
+                onClose = { showPanel = false },
+                onToast = { showToast(it) },
+                dialogCloseTick = panelDialogCloseTick,
+                onDialogOpenChange = { panelDialogOpen = it }
+            )
+        }
+
+        // 播放快捷工具条（↓ 呼出，底部 OSD，执行不离开播放画面）
+        AnimatedVisibility(
+            visible = showToolbar && !showSettings && !showGuide,
+            enter = fadeIn() + slideInVertically { it / 3 },
+            exit = fadeOut() + slideOutVertically { it / 3 },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            TvPlaybackToolbar(
+                state = state,
+                muted = muted,
+                aspectLabel = aspectLabel(aspectMode),
+                prevName = state.channels.getOrNull(prevIndex)?.name,
+                showMore = showMoreTools,
+                onMoreChange = { showMoreTools = it },
+                onInteraction = { touch() },
+                onGuide = { openGuide() },
+                onRecall = { showToolbar = false; recallPrevious() },
+                onRefreshChannel = { refreshChannel() },
+                onRefreshSources = {
+                    showMoreTools = false; showToolbar = false
+                    state.refresh(); showToast("正在刷新订阅源…")
+                },
+                onCycleAspect = { cycleAspect() },
+                onToggleMute = { toggleMute() },
+                onNextLine = {
+                    val lines = state.currentChannel?.lines?.size ?: 0
+                    if (lines <= 1) {
+                        showToast("当前频道只有一条线路")
+                    } else {
+                        state.nextLine()
+                        showToast("已切换到线路 ${state.currentLine + 1}/$lines")
+                    }
+                },
+                onDetail = { showMoreTools = false; showToolbar = false; showDetail = true },
+                onTracks = { showMoreTools = false; showToolbar = false; showTracks = true },
+                onSettings = { requestSettings() },
+                onToast = { showToast(it) }
+            )
+        }
+
+        // 音轨/字幕选择（工具条「更多」进入）
+        if (showTracks) {
+            TvTrackDialog(state) { showTracks = false }
+        }
+
+        // 频道详情（工具条「更多」进入）
+        if (showDetail && ch != null) {
+            TvChannelDetail(state, ch, muted, aspectLabel(aspectMode)) { showDetail = false }
+        }
+
+        // 退出确认
+        if (showExit) {
+            TvExitDialog(
+                onExit = { activity.finish() },
+                onCancel = { showExit = false }
+            )
+        }
+
+        if (showSettings) {
+            TvSettings(
+                state = state,
+                onSaveRefresh = { showSettings = false; state.refresh() },
+                onBack = { showSettings = false }
+            )
+        }
+
+        // 全屏节目指南网格（工具条进入，返回回播放画面）
+        if (showGuide) {
+            TvEpgGuide(
+                state = state,
+                onClose = { showGuide = false },
+                onToast = { showToast(it) },
+                onPlayed = { showGuide = false; showPanel = false; showToolbar = false }
+            )
+        }
+
+        // 家长锁 PIN：锁定频道拦截
+        if (showLockPin) {
+            PinEntryDialog(
+                title = "家长锁",
+                subtitle = state.pendingLockChannel?.let {
+                    "「${it.name}」已锁定，请输入 PIN 解锁播放。"
+                } ?: "请输入 PIN 解锁播放。",
+                big = true,
+                onCancel = { showLockPin = false },
+                onPin = { pin ->
+                    if (state.verifyPin(pin)) {
+                        showLockPin = false
+                        state.unlockAndPlayPending()
+                        null
+                    } else {
+                        "PIN 不正确，请重试"
+                    }
+                }
+            )
+        }
+
+        // 家长锁 PIN：设置页门控
+        if (showSettingsPin) {
+            PinEntryDialog(
+                title = "家长锁",
+                subtitle = "设置页已锁定，请输入 PIN 进入设置。",
+                big = true,
+                onCancel = { showSettingsPin = false },
+                onPin = { pin ->
+                    if (state.verifyPin(pin)) {
+                        showSettingsPin = false
+                        showPanel = false
+                        showToolbar = false
+                        showMoreTools = false
+                        showSettings = true
+                        null
+                    } else {
+                        "PIN 不正确，请重试"
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvInfoCard(state: AppState, channel: Channel, muted: Boolean, aspectLabel: String) {
+    Row(
+        Modifier.padding(start = 32.dp, bottom = 28.dp).width(640.dp)
+            .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+            .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+            .padding(20.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                "${state.currentIndex + 1}",
+                color = Yt.Accent, fontSize = 44.sp, fontWeight = FontWeight.Bold
+            )
+            Text(channel.group, color = Yt.TextSub, fontSize = 18.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.width(28.dp))
+        ChannelLogo(channel, 64.dp)
+        Spacer(Modifier.width(28.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    channel.name, color = Yt.TextMain, fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
+                )
+                if (state.isFavorite(channel)) {
+                    Spacer(Modifier.width(12.dp))
+                    Icon(Icons.Filled.Star, contentDescription = "已收藏",
+                        tint = Yt.Warning, modifier = Modifier.size(24.dp))
+                }
+            }
+            if (state.isCatchup) {
+                Text(
+                    "回看：${state.catchupProgramme?.title ?: ""}",
+                    color = Yt.Accent, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    "按 ↓ 打开工具条，在「更多」里点「返回直播」",
+                    color = Yt.TextSub, fontSize = 18.sp
+                )
+            } else {
+                NowNextText(state.epg, channel, nowSize = 18, nextSize = 15)
+            }
+        }
+        Spacer(Modifier.width(22.dp))
+        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Box(
+                Modifier.clip(RoundedCornerShape(10.dp))
+                    .background(Yt.Accent.copy(alpha = 0.16f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    "线路 ${state.currentLine + 1}/${channel.lines.size}",
+                    color = Yt.Accent, fontSize = 20.sp, fontWeight = FontWeight.SemiBold
+                )
+            }
+            state.videoInfo?.let {
+                Text(it, color = Yt.TextSub, fontSize = 18.sp)
+            }
+            Text(
+                "比例 $aspectLabel" + if (muted) " · 已静音" else "",
+                color = if (muted) Yt.Warning else Yt.TextSub, fontSize = 17.sp
+            )
+            Text(
+                "↓ 工具 · 确认选台 · ←→ 换台",
+                color = Yt.TextSub, fontSize = 15.sp
+            )
+        }
+    }
+}
+
+/** 频道详情：分辨率/码率/线路/节目 */
+@Composable
+private fun TvChannelDetail(
+    state: AppState,
+    channel: Channel,
+    muted: Boolean,
+    aspectLabel: String,
+    onClose: () -> Unit
+) {
+    val closeFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { closeFocus.requestFocus() } }
+    val (now, next) = remember(channel.key, state.epg) {
+        state.epg?.nowNext(channel) ?: (null to null)
+    }
+    Box(
+        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.50f))
+            .clickable { onClose() },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            Modifier.width(620.dp)
+                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
+                .clickable { }
+                .padding(26.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ChannelLogo(channel, 52.dp)
+                Spacer(Modifier.width(22.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "${state.currentIndex + 1} · ${channel.name}",
+                        color = Yt.TextMain, fontSize = 26.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                    Text(channel.group, color = Yt.TextSub, fontSize = 19.sp)
+                }
+                if (state.isFavorite(channel)) {
+                    Icon(Icons.Filled.Star, contentDescription = "已收藏",
+                        tint = Yt.Warning, modifier = Modifier.size(34.dp))
+                }
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Yt.Outline))
+            DetailRow("当前节目", now?.let {
+                "${fmtTime(it.startMs)}–${fmtTime(it.stopMs)}  ${it.title}"
+            } ?: "暂无节目单信息")
+            if (now != null) ProgrammeProgress(now, Modifier.fillMaxWidth(), height = 6.dp)
+            DetailRow("下一节目", next?.let {
+                "${fmtTime(it.startMs)}  ${it.title}"
+            } ?: "—")
+            DetailRow("画面", (state.videoInfo ?: "等待视频信息") + " · 比例 $aspectLabel")
+            DetailRow(
+                "线路",
+                "第 ${state.currentLine + 1} / ${channel.lines.size} 条" +
+                    if (channel.lines.size > 1) "（按 ↓ 工具条点「切线路」）" else ""
+            )
+            DetailRow("声音", if (muted) "已静音（按 ↓ 工具条点「取消静音」可恢复）" else "正常")
+            Spacer(Modifier.height(6.dp))
+            YtPrimaryButton(
+                onClick = onClose,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.focusRequester(closeFocus)
+            ) { Text("关闭（返回键）", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+@Composable
+private fun DetailRow(label: String, value: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = Yt.TextSub, fontSize = 20.sp, modifier = Modifier.width(150.dp))
+        Text(value, color = Yt.TextMain, fontSize = 21.sp,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+/** 音轨/字幕选择弹窗：方向键移动、确认选择、返回关闭，选择按频道记住 */
+@Composable
+private fun TvTrackDialog(state: AppState, onClose: () -> Unit) {
+    Box(
+        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            Modifier.width(560.dp)
+                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
+                .padding(26.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text("音轨 / 字幕", color = Yt.TextMain, fontSize = 24.sp,
+                fontWeight = FontWeight.Bold)
+            Text("方向键移动、确认选择、返回关闭；选择会按频道记住。",
+                color = Yt.TextSub, fontSize = 18.sp)
+            Spacer(Modifier.height(4.dp))
+            Text("音轨", color = Yt.Accent, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            if (state.audioTracks.isEmpty()) {
+                Text("当前频道没有可选音轨（或还没加载出来）。",
+                    color = Yt.TextSub, fontSize = 19.sp)
+            } else {
+                state.audioTracks.forEach { opt ->
+                    TvTrackOption(opt.label, opt.selected) {
+                        state.selectTrack(isAudio = true, option = opt)
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("字幕", color = Yt.Accent, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            if (state.subtitleTracks.isEmpty()) {
+                Text("当前频道没有字幕轨。", color = Yt.TextSub, fontSize = 19.sp)
+            } else {
+                TvTrackOption("关闭字幕", state.subtitlesOff) {
+                    state.selectTrack(isAudio = false, option = null)
+                }
+                state.subtitleTracks.forEach { opt ->
+                    TvTrackOption(opt.label, opt.selected && !state.subtitlesOff) {
+                        state.selectTrack(isAudio = false, option = opt)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            YtSecondaryButton(onClick = onClose, shape = RoundedCornerShape(14.dp)) {
+                Text("关闭", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvTrackOption(label: String, selected: Boolean, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (focused || selected) Yt.Selected else Yt.BtnBg)
+            .border(
+                if (focused) 3.dp else if (selected) 2.dp else 1.dp,
+                if (focused || selected) Yt.Cream else Yt.BtnBorder,
+                RoundedCornerShape(14.dp)
+            )
+            .onFocusChanged { focused = it.isFocused }
+            .focusable()
+            .clickable { onClick() }
+            .padding(horizontal = 20.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            color = if (focused || selected) Yt.OnSelected else Yt.BtnText,
+            fontSize = 21.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            modifier = Modifier.weight(1f)
+        )
+        if (selected) {
+            Icon(Icons.Filled.Star, contentDescription = "当前",
+                tint = Yt.OnSelected, modifier = Modifier.size(22.dp))
+        }
+    }
+}
+
+@Composable
+private fun TvExitDialog(onExit: () -> Unit, onCancel: () -> Unit) {
+    val cancelFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { cancelFocus.requestFocus() } }
+    Box(
+        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            Modifier.width(480.dp)
+                .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
+                .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                .padding(28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(22.dp)
+        ) {
+            Text("退出云幕直播？", color = Yt.TextMain, fontSize = 26.sp,
+                fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                YtPrimaryButton(
+                    onClick = onCancel,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.focusRequester(cancelFocus)
+                ) { Text("继续观看", fontSize = 22.sp, fontWeight = FontWeight.Bold) }
+                YtSecondaryButton(onClick = onExit, shape = RoundedCornerShape(14.dp)) {
+                    Text("退出", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 播放快捷工具条（v0.5.7）：播放中按 ↓ 呼出的底部 OSD，参考国内主流
+ * TV 直播 App。节目指南/收藏/回切/刷新/比例/静音/切线路/设置/更多
+ * 一排等宽按钮完整显示；←→ 移焦点、确认执行、返回或 8 秒无操作关闭。
+ * 比例/静音/收藏/刷新/切线路即时生效不离开画面；节目指南/设置全屏页
+ * 从这里进入、返回回播放画面；低频功能收进「更多」网格（作用于当前频道）。
+ */
+@Composable
+private fun TvPlaybackToolbar(
+    state: AppState,
+    muted: Boolean,
+    aspectLabel: String,
+    prevName: String?,
+    showMore: Boolean,
+    onMoreChange: (Boolean) -> Unit,
+    onInteraction: () -> Unit,
+    onGuide: () -> Unit,
+    onRecall: () -> Unit,
+    onRefreshChannel: () -> Unit,
+    onRefreshSources: () -> Unit,
+    onCycleAspect: () -> Unit,
+    onToggleMute: () -> Unit,
+    onNextLine: () -> Unit,
+    onDetail: () -> Unit,
+    onTracks: () -> Unit,
+    onSettings: () -> Unit,
+    onToast: (String) -> Unit
+) {
+    val channel = state.currentChannel
+    val firstFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        // 等入场动画组合完成再聚焦第一个按钮
+        delay(120)
+        runCatching { firstFocus.requestFocus() }
+    }
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            Modifier.align(Alignment.BottomCenter)
+                .padding(horizontal = 40.dp, vertical = 32.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
+                .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                .padding(horizontal = 24.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (channel != null) {
+                    ChannelLogo(channel, 40.dp)
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "${state.currentIndex + 1} · ${channel.name}",
+                                color = Yt.TextMain, fontSize = 23.sp,
+                                fontWeight = FontWeight.Bold, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            if (state.isFavorite(channel)) {
+                                Spacer(Modifier.width(10.dp))
+                                Icon(
+                                    Icons.Filled.Star, contentDescription = "已收藏",
+                                    tint = Yt.Warning, modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(14.dp))
+                            Text(
+                                "线路 ${state.currentLine + 1}/${channel.lines.size}",
+                                color = Yt.Accent, fontSize = 18.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        if (state.isCatchup) {
+                            Text(
+                                "回看：${state.catchupProgramme?.title ?: ""}",
+                                color = Yt.Accent, fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        } else {
+                            NowNextText(state.epg, channel, nowSize = 17, nextSize = 15)
+                        }
+                    }
+                } else {
+                    Text(
+                        "还没有正在播放的频道",
+                        color = Yt.TextMain, fontSize = 23.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.width(20.dp))
+                Text(
+                    "←→ 移动 · 确认执行 · 返回关闭",
+                    color = Yt.TextSub, fontSize = 16.sp
+                )
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TvToolButton(
+                    icon = Icons.Filled.DateRange, label = "节目指南",
+                    modifier = Modifier.weight(1f).focusRequester(firstFocus),
+                    cancelLeft = true,
+                    onFocus = onInteraction, onClick = onGuide
+                )
+                TvToolButton(
+                    icon = if (channel != null && state.isFavorite(channel)) {
+                        Icons.Filled.Star
+                    } else {
+                        Icons.Filled.FavoriteBorder
+                    },
+                    label = if (channel != null && state.isFavorite(channel)) {
+                        "取消收藏"
+                    } else {
+                        "收藏"
+                    },
+                    modifier = Modifier.weight(1f),
+                    onFocus = onInteraction,
+                    onClick = {
+                        if (channel == null) {
+                            onToast("还没有正在播放的频道")
+                        } else {
+                            state.toggleFavorite(channel)
+                            onToast(
+                                if (state.isFavorite(channel)) "已收藏 ${channel.name}"
+                                else "已取消收藏 ${channel.name}"
+                            )
+                        }
+                    }
+                )
+                TvToolButton(
+                    icon = YtIcons.SwapBack, label = "回切",
+                    modifier = Modifier.weight(1f),
+                    onFocus = onInteraction, onClick = onRecall
+                )
+                TvToolButton(
+                    icon = Icons.Filled.Refresh, label = "刷新",
+                    modifier = Modifier.weight(1f),
+                    onFocus = onInteraction, onClick = onRefreshChannel
+                )
+                TvToolButton(
+                    icon = YtIcons.AspectRatio, label = "比例", value = aspectLabel,
+                    modifier = Modifier.weight(1f),
+                    onFocus = onInteraction, onClick = onCycleAspect
+                )
+                TvToolButton(
+                    icon = if (muted) YtIcons.VolumeOff else YtIcons.Volume,
+                    label = if (muted) "取消静音" else "静音",
+                    modifier = Modifier.weight(1f),
+                    onFocus = onInteraction, onClick = onToggleMute
+                )
+                TvToolButton(
+                    icon = YtIcons.Layers, label = "切线路",
+                    modifier = Modifier.weight(1f),
+                    onFocus = onInteraction, onClick = onNextLine
+                )
+                TvToolButton(
+                    icon = Icons.Filled.Settings, label = "设置",
+                    modifier = Modifier.weight(1f),
+                    onFocus = onInteraction, onClick = onSettings
+                )
+                TvToolButton(
+                    icon = Icons.Filled.List, label = "更多",
+                    modifier = Modifier.weight(1f),
+                    cancelRight = true,
+                    onFocus = onInteraction, onClick = { onMoreChange(true) }
+                )
+            }
+            if (!prevName.isNullOrBlank()) {
+                Text(
+                    "回切到上一频道：$prevName",
+                    color = Yt.TextSub, fontSize = 15.sp
+                )
+            }
+        }
+
+        // 「更多」弹窗：低频功能收纳（作用于当前频道），3 列网格，返回先关弹窗
+        if (showMore) {
+            val moreFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { runCatching { moreFocus.requestFocus() } }
+            Box(
+                Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    Modifier.width(560.dp).clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
+                        .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text("更多功能", color = Yt.TextMain, fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold)
+                    val moreItems: List<Triple<ImageVector, String, () -> Unit>> = buildList {
+                        add(Triple(YtIcons.Layers, "刷新订阅源") { onRefreshSources() })
+                        add(Triple(YtIcons.Tracks, "音轨/字幕") { onTracks() })
+                        add(Triple(Icons.Filled.Info, "频道详情") { onDetail() })
+                        add(Triple(
+                            Icons.Filled.List,
+                            "排序：${sortModeLabel(state.channelSortMode)}"
+                        ) {
+                            val next = (state.channelSortMode + 1) % 3
+                            state.updateChannelSortMode(next)
+                            onToast("频道排序：${sortModeLabel(next)}")
+                        })
+                        add(Triple(
+                            if (channel != null && state.isHidden(channel)) {
+                                Icons.Filled.Check
+                            } else {
+                                Icons.Filled.Close
+                            },
+                            if (channel != null && state.isHidden(channel)) {
+                                "恢复显示"
+                            } else {
+                                "隐藏当前频道"
+                            }
+                        ) {
+                            channel?.let { ch ->
+                                state.toggleHidden(ch)
+                                onToast(
+                                    if (state.isHidden(ch)) {
+                                        "已隐藏 ${ch.name}，可在选台「已隐藏」分组恢复"
+                                    } else {
+                                        "已恢复显示 ${ch.name}"
+                                    }
+                                )
+                            }
+                        })
+                        add(Triple(
+                            Icons.Filled.Lock,
+                            if (channel != null &&
+                                state.lockedChannels.contains(channel.key)
+                            ) {
+                                "解锁当前频道"
+                            } else {
+                                "锁定当前频道"
+                            }
+                        ) {
+                            when {
+                                channel == null -> Unit
+                                !state.pinEnabled ->
+                                    onToast("请先在设置「家长锁」里设置 PIN")
+                                else -> {
+                                    state.toggleLockedChannel(channel)
+                                    onToast(
+                                        if (state.lockedChannels.contains(channel.key)) {
+                                            "已锁定 ${channel.name}"
+                                        } else {
+                                            "已解锁 ${channel.name}"
+                                        }
+                                    )
+                                }
+                            }
+                        })
+                        if (channel != null && state.isFavorite(channel)) {
+                            add(Triple(Icons.Filled.KeyboardArrowUp, "收藏上移") {
+                                state.moveFavorite(channel, -1)
+                                onToast("已上移 ${channel.name}")
+                            })
+                            add(Triple(Icons.Filled.KeyboardArrowDown, "收藏下移") {
+                                state.moveFavorite(channel, 1)
+                                onToast("已下移 ${channel.name}")
+                            })
+                        }
+                        if (state.isCatchup) {
+                            add(Triple(Icons.Filled.PlayArrow, "返回直播") {
+                                state.backToLive()
+                                onMoreChange(false)
+                                onToast("已返回直播")
+                            })
+                        }
+                    }
+                    moreItems.chunked(3).forEachIndexed { rowIdx, rowItems ->
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            rowItems.forEachIndexed { colIdx, (icon, label, action) ->
+                                TvToolButton(
+                                    icon = icon, label = label,
+                                    cancelLeft = colIdx == 0,
+                                    cancelRight = colIdx == 2,
+                                    cancelUp = rowIdx == 0,
+                                    modifier = Modifier.weight(1f)
+                                        .then(
+                                            if (rowIdx == 0 && colIdx == 0) {
+                                                Modifier.focusRequester(moreFocus)
+                                            } else {
+                                                Modifier
+                                            }
+                                        ),
+                                    onFocus = onInteraction, onClick = action
+                                )
+                            }
+                            repeat(3 - rowItems.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                    YtSecondaryButton(onClick = { onMoreChange(false) }) {
+                        Text("关闭", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 播放页选台覆盖层（v0.5.7 回归纯选台）：左侧半透明两栏（分组 | 频道），
+ * 右侧保留播放画面 + 焦点频道节目预览；工具功能全部移到播放工具条
+ * （播放中按 ↓），面板内不再放工具行。上下移动、确认换台、返回关闭。
+ */
+@Composable
+private fun TvChannelPanel(
+    state: AppState,
+    onInteraction: () -> Unit,
+    onPlay: (Int) -> Unit,
+    onClose: () -> Unit,
+    onToast: (String) -> Unit,
+    dialogCloseTick: Int = 0,
+    onDialogOpenChange: (Boolean) -> Unit = {}
+) {
+    val groups = remember(state.channels, state.hiddenChannels.toList()) { state.groups() }
+    var selectedGroup by remember { mutableStateOf("全部") }
+    var query by remember { mutableStateOf("") }
+    var showSearch by remember { mutableStateOf(false) }
+    var focusedIndex by remember { mutableIntStateOf(state.currentIndex) }
+    // 搜索弹窗打开或有搜索词时上报，返回键先关弹窗/清搜索，再关面板
+    LaunchedEffect(showSearch, query) { onDialogOpenChange(showSearch || query.isNotBlank()) }
+    LaunchedEffect(dialogCloseTick) {
+        if (dialogCloseTick > 0) {
+            if (showSearch) showSearch = false else query = ""
+        }
+    }
+
+    val visible = remember(
+        state.channels, selectedGroup, query,
+        state.favorites.toList(), state.recent.toList(),
+        state.hiddenChannels.toList(), state.channelSortMode
+    ) {
+        state.visibleChannels(selectedGroup, query)
+    }
+    val focusedChannel = state.channels.getOrNull(focusedIndex) ?: state.currentChannel
+
+    // ---- 显式焦点路径（v0.5.7 修焦点跳错）----
+    // 分组栏内 ↑↓ 只切分组、焦点留在分组栏；→ 才进频道栏；← 回分组栏；
+    // 分组栏确认键只选定分组不跳栏。不依赖 Compose 几何焦点搜索，
+    // 避免频道栏自动聚焦/列表重组时焦点被抢走。
+    val scope = rememberCoroutineScope()
+    val groupListState = rememberLazyListState()
+    val channelListState = rememberLazyListState()
+    val searchFocus = remember { FocusRequester() }
+    val groupFocusRequesters = remember(groups) { groups.map { FocusRequester() } }
+    val channelTargetFocus = remember { FocusRequester() }
+    // 频道栏目标：当前频道在列表里就定位它，否则定位第一条（保证打开必有焦点）
+    val channelTargetPos = visible.indexOfFirst { it.first == state.currentIndex }
+        .takeIf { it >= 0 } ?: 0
+
+    fun focusGroup(index: Int) {
+        onInteraction()
+        val requester = if (index < 0) searchFocus
+        else groupFocusRequesters.getOrNull(index)
+        // 已组合的条目直接聚焦（快速连按不丢步）；未组合才先滚动再聚焦
+        if (requester == null || runCatching { requester.requestFocus() }.isFailure) {
+            scope.launch {
+                if (index >= 0) groupListState.scrollToItem(index)
+                delay(60)
+                runCatching { requester?.requestFocus() }
+            }
+        }
+    }
+    fun focusChannelList() {
+        onInteraction()
+        if (visible.isEmpty()) {
+            onToast("这个分组没有频道")
+            return
+        }
+        if (runCatching { channelTargetFocus.requestFocus() }.isFailure) {
+            scope.launch {
+                channelListState.scrollToItem(channelTargetPos)
+                delay(60)
+                runCatching { channelTargetFocus.requestFocus() }
+            }
+        }
+    }
+    fun selectGroup(group: String) {
+        selectedGroup = group
+        query = ""
+        // 预览卡跟随新分组第一条，频道栏滚动回顶部，避免残留旧位置
+        focusedIndex = state.visibleChannels(group).firstOrNull()?.first
+            ?: state.currentIndex
+        scope.launch { runCatching { channelListState.scrollToItem(0) } }
+    }
+    fun groupKeyHandler(index: Int, group: String?): (KeyEvent) -> Boolean = { event ->
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (index < groups.lastIndex) focusGroup(index + 1)
+                true // 最后一组再按↓留在原地，不跳频道栏
+            }
+            KeyEvent.KEYCODE_DPAD_UP -> {
+                if (index >= 0) focusGroup(index - 1)
+                true // 搜索项再按↑留在原地
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT -> { focusChannelList(); true }
+            KeyEvent.KEYCODE_DPAD_LEFT -> true
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                if (group == null) showSearch = true else selectGroup(group)
+                true // 确认只选定分组/打开搜索，不跳栏
+            }
+            else -> false
+        }
+    }
+    // 打开面板：定位并聚焦当前频道（不在列表则第一条；列表为空聚焦搜索）
+    LaunchedEffect(Unit) {
+        if (visible.isNotEmpty()) {
+            channelListState.scrollToItem(channelTargetPos)
+            focusedIndex = visible[channelTargetPos].first
+            delay(120)
+            runCatching { channelTargetFocus.requestFocus() }
+        } else {
+            delay(120)
+            runCatching { searchFocus.requestFocus() }
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxSize()) {
+            // 左侧选台面板（半透明，播放画面在右侧继续可见）
+            Column(
+                Modifier.padding(start = 20.dp, top = 20.dp, bottom = 20.dp)
+                    .fillMaxWidth(0.38f).fillMaxHeight()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Yt.Panel)
+                    .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                    .padding(horizontal = 20.dp, vertical = 16.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(YtIcons.LiveTv, contentDescription = null, tint = Yt.Accent,
+                        modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        if (query.isNotBlank()) "搜索：$query" else selectedGroup,
+                        color = Yt.TextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("${visible.size} 个频道", color = Yt.TextSub, fontSize = 14.sp)
+                    Spacer(Modifier.width(18.dp))
+                    Text("→ 频道 · ← 分组 · 确认播放",
+                        color = Yt.TextSub, fontSize = 13.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+
+                Row(Modifier.weight(1f)) {
+                    // 分组栏（↑↓ 切分组焦点不离栏，→ 进频道栏，确认只选定）
+                    Column(Modifier.width(148.dp).fillMaxHeight()) {
+                        TvGroupItem(
+                            label = "搜索",
+                            icon = { Icon(Icons.Filled.Search, contentDescription = null,
+                                tint = Yt.Accent, modifier = Modifier.size(19.dp)) },
+                            selected = query.isNotBlank(),
+                            focusRequester = searchFocus,
+                            onPreviewKey = groupKeyHandler(-1, null),
+                            onFocus = { onInteraction() },
+                            onClick = { showSearch = true }
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        LazyColumn(
+                            state = groupListState,
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            itemsIndexed(groups, key = { _, group -> group }) { index, group ->
+                                TvGroupItem(
+                                    label = group,
+                                    count = state.visibleChannels(group).size,
+                                    locked = state.lockedGroups.contains(group),
+                                    selected = group == selectedGroup && query.isBlank(),
+                                    focusRequester = groupFocusRequesters.getOrNull(index),
+                                    onPreviewKey = groupKeyHandler(index, group),
+                                    onFocus = {
+                                        onInteraction()
+                                        if (group != selectedGroup || query.isNotBlank()) {
+                                            selectGroup(group)
+                                        }
+                                    },
+                                    onClick = { selectGroup(group) }
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.width(12.dp))
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(Yt.Outline))
+                    Spacer(Modifier.width(12.dp))
+
+                    // 频道栏（打开自动定位当前频道并聚焦）
+                    Column(Modifier.weight(1f).fillMaxHeight()) {
+                        if (visible.isEmpty()) {
+                            EmptyState(
+                                icon = YtIcons.LiveTv,
+                                title = when {
+                                    query.isNotBlank() -> "没有匹配的频道"
+                                    selectedGroup == "收藏" -> "还没有收藏"
+                                    selectedGroup == "最近" -> "还没有观看记录"
+                                    else -> "这个分组没有频道"
+                                },
+                                message = when {
+                                    query.isNotBlank() -> "换个关键词试试，或清除搜索。"
+                                    selectedGroup == "收藏" -> "播放频道后按 ↓ 打开工具条，点「收藏」即可。"
+                                    else -> "返回播放后按 ↓ 打开工具条，进「设置」添加订阅源。"
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            LazyColumn(
+                                state = channelListState,
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                itemsIndexed(
+                                    visible,
+                                    key = { _, item -> item.second.key + "#" + item.first }
+                                ) { pos, (idx, ch) ->
+                                    TvChannelItem(
+                                        state = state,
+                                        index = idx,
+                                        channel = ch,
+                                        focusRequester = if (pos == channelTargetPos) {
+                                            channelTargetFocus
+                                        } else {
+                                            null
+                                        },
+                                        onPreviewKey = { event ->
+                                            when (event.keyCode) {
+                                                // ← 回分组栏（当前分组），→ 留在原地
+                                                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                                    focusGroup(
+                                                        groups.indexOf(selectedGroup)
+                                                            .takeIf { it >= 0 } ?: 0
+                                                    )
+                                                    true
+                                                }
+                                                KeyEvent.KEYCODE_DPAD_RIGHT -> true
+                                                // 首尾不跳出频道栏（搜索时↓可进节目结果）
+                                                KeyEvent.KEYCODE_DPAD_UP -> pos == 0
+                                                KeyEvent.KEYCODE_DPAD_DOWN ->
+                                                    pos == visible.lastIndex &&
+                                                        query.isBlank()
+                                                else -> false
+                                            }
+                                        },
+                                        onFocused = { focusedIndex = idx; onInteraction() },
+                                        onPlay = { onPlay(idx) }
+                                    )
+                                }
+                            }
+                        }
+                        // 搜索时节目结果占频道栏下半部（平时不显示，保持选台界面干净）
+                        if (query.isNotBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            Box(Modifier.fillMaxWidth().height(1.dp).background(Yt.Outline))
+                            Spacer(Modifier.height(10.dp))
+                            Box(Modifier.fillMaxWidth().height(170.dp)) {
+                                TvProgrammeResults(
+                                    state = state,
+                                    query = query,
+                                    onToast = onToast,
+                                    onPlayed = onClose
+                                )
+                            }
+                        }
+                    }
+                }
+
+            }
+
+            // 右侧：播放画面继续可见，右下焦点频道节目预览（只显示当前/下一节目）
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                focusedChannel?.let { ch ->
+                    Column(
+                        Modifier.align(Alignment.BottomEnd)
+                            .padding(end = 28.dp, bottom = 28.dp)
+                            .width(300.dp)
+                            .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
+                            .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            ChannelLogo(ch, 36.dp)
+                            Spacer(Modifier.width(14.dp))
+                            Text(
+                                ch.name, color = Yt.TextMain, fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            QualityBadge(ch.name, fontSize = 14)
+                            if (state.isLocked(ch)) {
+                                Spacer(Modifier.width(8.dp))
+                                Icon(
+                                    Icons.Filled.Lock, contentDescription = "已锁定",
+                                    tint = Yt.Accent, modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                        NowNextText(state.epg, ch, nowSize = 15, nextSize = 13)
+                        Text(
+                            when {
+                                ch == state.currentChannel -> "正在播放"
+                                state.isLocked(ch) -> "已锁定，确认后输入 PIN 播放"
+                                else -> "确认键切换到此频道"
+                            },
+                            color = if (ch == state.currentChannel) Yt.Live else Yt.TextSub,
+                            fontSize = 15.sp
+                        )
+                    }
+                }
+            }
+        }
+
+
+        // 搜索弹窗
+        if (showSearch) {
+            val fieldFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { runCatching { fieldFocus.requestFocus() } }
+            Box(
+                Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    Modifier.width(560.dp).clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
+                        .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
+                ) {
+                    Text("搜索频道与节目", color = Yt.TextMain, fontSize = 24.sp,
+                        fontWeight = FontWeight.Bold)
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        label = { Text("频道名、分组或节目名", fontSize = 19.sp) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Yt.Accent,
+                            unfocusedBorderColor = Yt.Outline,
+                            focusedLabelColor = Yt.Accent,
+                            unfocusedLabelColor = Yt.TextSub,
+                            focusedTextColor = Yt.TextMain,
+                            unfocusedTextColor = Yt.TextMain,
+                            cursorColor = Yt.Accent,
+                            focusedContainerColor = Yt.Card,
+                            unfocusedContainerColor = Yt.Card
+                        ),
+                        modifier = Modifier.fillMaxWidth().focusRequester(fieldFocus)
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        YtPrimaryButton(onClick = {
+                            showSearch = false
+                            focusedIndex = visible.firstOrNull()?.first ?: focusedIndex
+                            scope.launch { delay(80); focusChannelList() }
+                        }) {
+                            Text("查看结果", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        }
+                        YtSecondaryButton(
+                            onClick = {
+                                query = ""; showSearch = false
+                                scope.launch { delay(80); focusGroup(-1) }
+                            }
+                        ) {
+                            Text("清除搜索", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 选台工具按钮（v0.5.5 统一配色规范）：未选中次按钮底+奶油字+浅橙描边；
+ * 聚焦橙底+深棕字+奶油 3dp 粗描边+放大。图标与文字同色随状态切换，不写死颜色。
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun TvToolButton(
+    icon: ImageVector,
+    label: String,
+    value: String? = null,
+    modifier: Modifier = Modifier,
+    cancelLeft: Boolean = false,
+    cancelRight: Boolean = false,
+    cancelUp: Boolean = false,
+    onFocus: () -> Unit,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.05f else 1f, label = "toolScale")
+    val content = if (focused) Yt.OnSelected else Yt.BtnText
+    Column(
+        modifier
+            .focusProperties {
+                if (cancelLeft) left = FocusRequester.Cancel
+                if (cancelRight) right = FocusRequester.Cancel
+                if (cancelUp) up = FocusRequester.Cancel
+            }
+            .height(68.dp)
+            .graphicsLayer {
+                scaleX = scale; scaleY = scale
+                shadowElevation = if (focused) 6f else 0f
+            }
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (focused) Yt.Selected else Yt.BtnBg)
+            .border(
+                if (focused) 3.dp else 1.dp,
+                if (focused) Yt.FocusBorder else Yt.BorderSoft,
+                RoundedCornerShape(16.dp)
+            )
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocus() }
+            .focusable()
+            .clickable { onClick() }
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(icon, contentDescription = label, tint = content, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.height(4.dp))
+        Text(
+            if (value.isNullOrBlank()) label else "$label·$value",
+            color = content, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun TvGroupItem(
+    label: String,
+    count: Int? = null,
+    selected: Boolean,
+    locked: Boolean = false,
+    icon: (@Composable () -> Unit)? = null,
+    focusRequester: FocusRequester? = null,
+    onPreviewKey: ((KeyEvent) -> Boolean)? = null,
+    onFocus: () -> Unit,
+    onClick: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.04f else 1f, label = "groupScale")
+    Row(
+        Modifier.fillMaxWidth()
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (focused || selected) Yt.Selected else Yt.BtnBg)
+            .border(
+                if (focused) 3.dp else if (selected) 2.dp else 1.dp,
+                if (focused || selected) Yt.Cream else Yt.BtnBorder,
+                RoundedCornerShape(16.dp)
+            )
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocus() }
+            .then(
+                if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                else Modifier
+            )
+            .onPreviewKeyEvent { event ->
+                event.type == KeyEventType.KeyDown &&
+                    (onPreviewKey?.invoke(event.nativeKeyEvent) ?: false)
+            }
+            .focusable()
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (icon != null) {
+            icon()
+            Spacer(Modifier.width(12.dp))
+        }
+        Text(
+            label,
+            color = if (focused || selected) Yt.OnSelected else Yt.BtnText,
+            fontSize = 19.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1, overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (locked) {
+            Icon(Icons.Filled.Lock, contentDescription = "分组已锁定",
+                tint = if (focused || selected) Yt.OnSelected else Yt.Accent, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+        }
+        if (count != null) {
+            Text("$count", color = if (focused || selected) Yt.OnSelected else Yt.TextSub, fontSize = 15.sp)
+        }
+    }
+}
+
+@Composable
+private fun TvChannelItem(
+    state: AppState,
+    index: Int,
+    channel: Channel,
+    focusRequester: FocusRequester?,
+    onPreviewKey: ((KeyEvent) -> Boolean)? = null,
+    onFocused: () -> Unit,
+    onPlay: () -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.035f else 1f, label = "channelScale")
+    val isCurrent = index == state.currentIndex
+    val (now, _) = remember(channel.key, state.epg) {
+        state.epg?.nowNext(channel) ?: (null to null)
+    }
+    Row(
+        Modifier.fillMaxWidth()
+            .graphicsLayer {
+                scaleX = scale; scaleY = scale
+                shadowElevation = if (focused) 6f else 0f
+            }
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (focused) Yt.Selected else Yt.BtnBg)
+            .border(
+                if (focused) 3.dp else 1.dp,
+                if (focused) Yt.Cream else Yt.BtnBorder,
+                RoundedCornerShape(18.dp)
+            )
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocused() }
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onPreviewKeyEvent { event ->
+                event.type == KeyEventType.KeyDown &&
+                    (onPreviewKey?.invoke(event.nativeKeyEvent) ?: false)
+            }
+            .clickable { onPlay() }
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "${index + 1}",
+            color = if (focused) Yt.OnSelected else if (isCurrent) Yt.Live else Yt.TextSub,
+            fontSize = 17.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.width(36.dp)
+        )
+        ChannelLogo(channel, 40.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    channel.name,
+                    color = if (focused) Yt.OnSelected else Yt.BtnText,
+                    fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(Modifier.width(8.dp))
+                QualityBadge(channel.name, fontSize = 12)
+                if (state.isFavorite(channel)) {
+                    Spacer(Modifier.width(8.dp))
+                    Icon(Icons.Filled.Star, contentDescription = "已收藏",
+                        tint = Yt.Warning, modifier = Modifier.size(21.dp))
+                }
+                if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
+                    Spacer(Modifier.width(8.dp))
+                    Icon(Icons.Filled.Lock, contentDescription = "已锁定",
+                        tint = Yt.Accent, modifier = Modifier.size(20.dp))
+                }
+                if (isCurrent) {
+                    Spacer(Modifier.width(10.dp))
+                    Box(
+                        Modifier.clip(RoundedCornerShape(8.dp))
+                            .background(Yt.Live.copy(alpha = 0.18f))
+                            .padding(horizontal = 10.dp, vertical = 3.dp)
+                    ) {
+                        Text("播放中", color = Yt.Live, fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Text(
+                now?.title ?: channel.group,
+                color = if (focused) Yt.OnSelected else Yt.TextSub, fontSize = 14.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            if (now != null && (focused || isCurrent)) {
+                ProgrammeProgress(now, Modifier.fillMaxWidth(), height = 4.dp)
+            }
+        }
+        if (channel.lines.size > 1) {
+            Spacer(Modifier.width(10.dp))
+            Text("${channel.lines.size} 线路", color = if (focused) Yt.OnSelected else Yt.TextSub, fontSize = 14.sp)
+        }
+    }
+}
+
+@Composable
+private fun TvProgrammeResults(
+    state: AppState,
+    query: String,
+    onToast: (String) -> Unit,
+    onPlayed: () -> Unit
+) {
+    val hits = remember(query, state.epg) {
+        runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(60)
+    }
+    Column(Modifier.fillMaxSize()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.DateRange, contentDescription = null, tint = Yt.Accent,
+                modifier = Modifier.size(26.dp))
+            Spacer(Modifier.width(10.dp))
+            Text("节目结果", color = Yt.Accent, fontSize = 19.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f))
+            Text("${hits.size} 个节目", color = Yt.TextSub, fontSize = 17.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+        if (hits.isEmpty()) {
+            EmptyState(
+                icon = Icons.Filled.Search,
+                title = "没有匹配的节目",
+                message = "节目单里没搜到「$query」，频道结果在中间栏。",
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                itemsIndexed(
+                    hits,
+                    key = { i, hit -> hit.channel.key + "#" + hit.programme.startMs + "#" + i }
+                ) { _, hit ->
+                    val badge = programmeBadge(state, hit.channel, hit.programme)
+                    var focused by remember { mutableStateOf(false) }
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (focused) Yt.Selected else Yt.BtnBg)
+                            .border(
+                                if (focused) 3.dp else 1.dp,
+                                if (focused) Yt.Cream else Yt.BtnBorder,
+                                RoundedCornerShape(16.dp)
+                            )
+                            .onFocusChanged { focused = it.isFocused }
+                            .focusable()
+                            .clickable {
+                                if (handleProgrammeAction(
+                                        state, hit.channel, hit.programme, onToast
+                                    )
+                                ) onPlayed()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(hit.programme.title, color = if (focused) Yt.OnSelected else Yt.BtnText, fontSize = 21.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                "${hit.channel.name} · ${programmeWhenLabel(hit.programme)}" +
+                                    "–${fmtTime(hit.programme.stopMs)}",
+                                color = if (focused) Yt.OnSelected else Yt.TextSub, fontSize = 17.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        val badgeColor = when (badge) {
+                            "正在播" -> Yt.Live
+                            "可回看" -> Yt.Accent
+                            else -> Yt.TextSub
+                        }
+                        Text(
+                            badge, color = badgeColor, fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                                .background(badgeColor.copy(alpha = 0.16f))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvGuideChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    YtChip(
+        selected = selected,
+        onClick = onClick,
+        modifier = Modifier.padding(horizontal = 0.dp)
+    ) {
+        Text(
+            label,
+            color = ytChipContentColor(selected),
+            fontSize = 20.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 22.dp, vertical = 11.dp)
+        )
+    }
+}
+
+/**
+ * 全屏 EPG 网格指南：左侧频道列固定，右侧时间轴节目块（3dp/分钟），
+ * 焦点移动自动横向滚动，当前时间竖线，正在播高亮并自动定位。
+ * 节目块确认：正在播→直播，已播可回看→回看，其余提示。
+ */
+@Composable
+private fun TvEpgGuide(
+    state: AppState,
+    onClose: () -> Unit,
+    onToast: (String) -> Unit,
+    onPlayed: () -> Unit
+) {
+    val offsets = remember(state.epg) {
+        state.epg?.availableDayOffsets()?.takeIf { it.isNotEmpty() } ?: listOf(0)
+    }
+    var selectedOffset by remember {
+        mutableIntStateOf(if (0 in offsets) 0 else offsets.first())
+    }
+    val channels = remember(state.channels, state.hiddenChannels.toList(), state.channelSortMode) {
+        state.visibleChannels("全部")
+    }
+    val density = LocalDensity.current
+    val hScroll = rememberScrollState()
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val pxPerMinute = 3f
+    val gridWidthDp = 1440f * pxPerMinute
+    val channelColDp = 248f
+    fun minuteToPx(minute: Int): Int = (minute * pxPerMinute * density.density).toInt()
+
+    val dayStartMs = remember(selectedOffset) {
+        val cal = java.util.Calendar.getInstance()
+        cal.set(java.util.Calendar.HOUR_OF_DAY, 0)
+        cal.set(java.util.Calendar.MINUTE, 0)
+        cal.set(java.util.Calendar.SECOND, 0)
+        cal.set(java.util.Calendar.MILLISECOND, 0)
+        cal.add(java.util.Calendar.DAY_OF_YEAR, selectedOffset)
+        cal.timeInMillis
+    }
+    val nowMs = System.currentTimeMillis()
+    val nowMinute = ((nowMs - dayStartMs) / 60_000L).toInt().coerceIn(0, 1439)
+
+    // 打开/切日期时定位：今天定位当前时间附近，其它天定位早上 7 点
+    LaunchedEffect(selectedOffset) {
+        val targetMinute = if (selectedOffset == 0) {
+            (nowMinute - 30).coerceAtLeast(0)
+        } else {
+            7 * 60
+        }
+        hScroll.scrollTo(minuteToPx(targetMinute))
+    }
+    // 初始聚焦当前频道的正在播节目块（没有则聚焦其频道名），并滚动到该行
+    val targetPos = channels.indexOfFirst { it.first == state.currentIndex }
+        .takeIf { it >= 0 } ?: 0
+    val targetChannel = channels.getOrNull(targetPos)?.second
+    val targetHasNow = remember(state.epg, targetChannel?.key) {
+        targetChannel != null &&
+            (state.epg?.schedule(targetChannel, 0)?.any {
+                nowMs in it.startMs until it.stopMs
+            } == true)
+    }
+    val initialFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        if (targetPos > 0) listState.scrollToItem(targetPos)
+        delay(200)
+        runCatching { initialFocus.requestFocus() }
+    }
+
+    Box(Modifier.fillMaxSize().background(Yt.Bg).padding(horizontal = 40.dp, vertical = 26.dp)) {
+        Column(Modifier.fillMaxSize()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Filled.DateRange, contentDescription = null, tint = Yt.Accent,
+                    modifier = Modifier.size(34.dp))
+                Spacer(Modifier.width(12.dp))
+                Text("节目指南", color = Yt.TextMain, fontSize = 31.sp,
+                    fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(30.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    offsets.forEach { offset ->
+                        TvGuideChip(epgDayLabel(offset), offset == selectedOffset) {
+                            selectedOffset = offset
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "方向键浏览 · 确认播放/回看 · 返回关闭",
+                    color = Yt.TextSub, fontSize = 17.sp
+                )
+                Spacer(Modifier.width(18.dp))
+                TvGuideChip("关闭指南", selected = false) { onClose() }
+            }
+            Spacer(Modifier.height(16.dp))
+            if (channels.isEmpty() || state.epg == null) {
+                EmptyState(
+                    icon = Icons.Filled.DateRange,
+                    title = "暂无节目指南",
+                    message = "没有可显示的频道或节目单数据，不影响正常播放。",
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                )
+            } else {
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    val viewportDp = (maxWidth.value - channelColDp).coerceAtLeast(200f)
+                    val scrollDp = hScroll.value / density.density
+                    Column(Modifier.fillMaxSize()) {
+                        // 时间标尺
+                        Row(Modifier.fillMaxWidth().height(36.dp)) {
+                            Box(Modifier.width(channelColDp.dp).fillMaxHeight()) {
+                                Text("频道", color = Yt.TextSub, fontSize = 17.sp,
+                                    modifier = Modifier.align(Alignment.CenterStart)
+                                        .padding(start = 14.dp))
+                            }
+                            Box(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(8.dp))) {
+                                Row(
+                                    Modifier.width(gridWidthDp.dp).fillMaxHeight()
+                                        .offset { IntOffset(-hScroll.value, 0) }
+                                ) {
+                                    repeat(24) { hour ->
+                                        Box(
+                                            Modifier.width((60 * pxPerMinute).dp)
+                                                .fillMaxHeight()
+                                        ) {
+                                            Text(
+                                                "$hour:00",
+                                                color = if (selectedOffset == 0 &&
+                                                    hour == nowMinute / 60
+                                                ) Yt.Live else Yt.TextSub,
+                                                fontSize = 16.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(start = 8.dp)
+                                            )
+                                            Box(
+                                                Modifier.align(Alignment.BottomStart)
+                                                    .width(1.dp).height(10.dp)
+                                                    .background(Yt.Outline)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                itemsIndexed(
+                                    channels,
+                                    key = { _, item -> item.second.key + "#" + item.first }
+                                ) { pos, (index, channel) ->
+                                    val schedule = remember(
+                                        channel.key, selectedOffset, state.epg
+                                    ) {
+                                        state.epg?.schedule(channel, selectedOffset)
+                                            ?: emptyList()
+                                    }
+                                    val canCatchup = state.canCatchup(channel)
+                                    Row(Modifier.fillMaxWidth().height(92.dp)) {
+                                        // 左侧频道名列（固定，确认播放直播）
+                                        var labelFocused by remember { mutableStateOf(false) }
+                                        Row(
+                                            Modifier.width(channelColDp.dp).fillMaxHeight()
+                                                .clip(RoundedCornerShape(16.dp))
+                                                .background(
+                                                    if (labelFocused) Yt.Selected else Yt.BtnBg
+                                                )
+                                                .border(
+                                                    if (labelFocused) 3.dp else 1.dp,
+                                                    if (labelFocused) Yt.Cream else Yt.BtnBorder,
+                                                    RoundedCornerShape(16.dp)
+                                                )
+                                                .onFocusChanged { labelFocused = it.isFocused }
+                                                .then(
+                                                    if (pos == targetPos && !targetHasNow) {
+                                                        Modifier.focusRequester(initialFocus)
+                                                    } else {
+                                                        Modifier
+                                                    }
+                                                )
+                                                .focusable()
+                                                .clickable {
+                                                    state.playChannelAt(index)
+                                                    onPlayed()
+                                                }
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            ChannelLogo(channel, 52.dp)
+                                            Spacer(Modifier.width(12.dp))
+                                            Column(Modifier.weight(1f)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Text(
+                                                        channel.name, color = if (labelFocused) Yt.OnSelected else Yt.BtnText,
+                                                        fontSize = 21.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Icon(
+                                                            Icons.Filled.Lock,
+                                                            contentDescription = "已锁定",
+                                                            tint = Yt.Accent,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    channel.group, color = if (labelFocused) Yt.OnSelected else Yt.TextSub,
+                                                    fontSize = 15.sp, maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.width(8.dp))
+                                        // 右侧时间轴节目块
+                                        Box(
+                                            Modifier.weight(1f).fillMaxHeight()
+                                                .clip(RoundedCornerShape(12.dp))
+                                        ) {
+                                            Box(
+                                                Modifier.width(gridWidthDp.dp).fillMaxHeight()
+                                                    .offset { IntOffset(-hScroll.value, 0) }
+                                            ) {
+                                                if (schedule.isEmpty()) {
+                                                    Text(
+                                                        "暂无节目单",
+                                                        color = Yt.TextSub, fontSize = 17.sp,
+                                                        modifier = Modifier
+                                                            .offset(x = (scrollDp + 18f).dp)
+                                                            .padding(top = 32.dp)
+                                                    )
+                                                }
+                                                schedule.forEach { programme ->
+                                                    val startMinute = (
+                                                        (programme.startMs - dayStartMs) / 60_000L
+                                                        ).toInt().coerceIn(0, 1439)
+                                                    val endMinute = (
+                                                        (programme.stopMs - dayStartMs) / 60_000L
+                                                        ).toInt().coerceIn(startMinute + 5, 1440)
+                                                    val startX = startMinute * pxPerMinute
+                                                    val blockWidth =
+                                                        (endMinute - startMinute) * pxPerMinute
+                                                    // 只组合视口附近的块，焦点路径不跳到屏幕外
+                                                    if (startX + blockWidth < scrollDp - 160f ||
+                                                        startX > scrollDp + viewportDp + 560f
+                                                    ) {
+                                                        return@forEach
+                                                    }
+                                                    val isNow = nowMs in
+                                                        programme.startMs until programme.stopMs
+                                                    val isPast = programme.stopMs <= nowMs
+                                                    androidx.compose.runtime.key(
+                                                        programme.startMs, selectedOffset
+                                                    ) {
+                                                    var blockFocused by remember {
+                                                        mutableStateOf(false)
+                                                    }
+                                                    Column(
+                                                        Modifier.offset(x = startX.dp)
+                                                            .width(blockWidth.dp)
+                                                            .fillMaxHeight()
+                                                            .padding(3.dp)
+                                                            .clip(RoundedCornerShape(14.dp))
+                                                            .background(
+                                                                if (blockFocused) Yt.Selected
+                                                                else Yt.BtnBg
+                                                            )
+                                                            .border(
+                                                                if (blockFocused) 3.dp else 1.dp,
+                                                                if (blockFocused) Yt.Cream
+                                                                else Yt.BtnBorder,
+                                                                RoundedCornerShape(14.dp)
+                                                            )
+                                                            .onFocusChanged { focusState ->
+                                                                blockFocused = focusState.isFocused
+                                                                if (focusState.isFocused) {
+                                                                    val startPx =
+                                                                        minuteToPx(startMinute)
+                                                                    val viewPx = (
+                                                                        viewportDp * density.density
+                                                                        ).toInt()
+                                                                    if (startPx <
+                                                                        hScroll.value + minuteToPx(20) ||
+                                                                        startPx > hScroll.value +
+                                                                        viewPx - minuteToPx(120)
+                                                                    ) {
+                                                                        scope.launch {
+                                                                            hScroll.animateScrollTo(
+                                                                                (startPx -
+                                                                                    minuteToPx(40))
+                                                                                    .coerceAtLeast(0)
+                                                                            )
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            .then(
+                                                                if (pos == targetPos && isNow &&
+                                                                    selectedOffset == 0
+                                                                ) {
+                                                                    Modifier.focusRequester(
+                                                                        initialFocus
+                                                                    )
+                                                                } else {
+                                                                    Modifier
+                                                                }
+                                                            )
+                                                            .focusable()
+                                                            .clickable {
+                                                                if (handleProgrammeAction(
+                                                                        state, channel,
+                                                                        programme, onToast
+                                                                    )
+                                                                ) onPlayed()
+                                                            }
+                                                            .padding(
+                                                                horizontal = 12.dp,
+                                                                vertical = 8.dp
+                                                            ),
+                                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                                    ) {
+                                                        Row(
+                                                            verticalAlignment =
+                                                                Alignment.CenterVertically
+                                                        ) {
+                                                            Text(
+                                                                "${fmtTime(programme.startMs)}" +
+                                                                    "–${fmtTime(programme.stopMs)}",
+                                                                color = when {
+                                                                    blockFocused -> Yt.OnSelected
+                                                                    isNow -> Yt.Accent
+                                                                    isPast -> Yt.TextSub.copy(alpha = 0.65f)
+                                                                    else -> Yt.TextSub
+                                                                },
+                                                                fontSize = 15.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                maxLines = 1
+                                                            )
+                                                            if (isNow || (isPast && canCatchup)) {
+                                                                Spacer(Modifier.width(8.dp))
+                                                                Text(
+                                                                    if (isNow) "正在播" else "回看",
+                                                                    color = if (isNow) {
+                                                                        Yt.Live
+                                                                    } else {
+                                                                        Yt.Accent
+                                                                    },
+                                                                    fontSize = 13.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    maxLines = 1,
+                                                                    modifier = Modifier
+                                                                        .clip(RoundedCornerShape(7.dp))
+                                                                        .background(
+                                                                            (if (isNow) Yt.Live
+                                                                            else Yt.Accent)
+                                                                                .copy(alpha = 0.18f)
+                                                                        )
+                                                                        .padding(
+                                                                            horizontal = 7.dp,
+                                                                            vertical = 2.dp
+                                                                        )
+                                                                )
+                                                            }
+                                                        }
+                                                        Text(
+                                                            programme.title,
+                                                            color = when {
+                                                                blockFocused -> Yt.OnSelected
+                                                                isPast && !isNow ->
+                                                                    Yt.TextSub.copy(alpha = 0.75f)
+                                                                else -> Yt.BtnText
+                                                            },
+                                                            fontSize = 19.sp,
+                                                            fontWeight = if (isNow) {
+                                                                FontWeight.Bold
+                                                            } else {
+                                                                FontWeight.Normal
+                                                            },
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // 当前时间竖线（仅今天）
+                            if (selectedOffset == 0) {
+                                val lineX = channelColDp + 8f +
+                                    nowMinute * pxPerMinute - scrollDp
+                                if (lineX in channelColDp..(channelColDp + viewportDp)) {
+                                    Box(
+                                        Modifier.offset(x = lineX.dp)
+                                            .width(2.dp).fillMaxHeight()
+                                            .background(Yt.Live)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- TV 版暖深棕主题：避免全浅色在大屏上刺眼，橙色焦点高对比 -->
+    <style name="Theme.Yunmu" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#241611</item>
+        <item name="android:colorAccent">#FF8A3D</item>
+        <item name="android:statusBarColor">#241611</item>
+        <item name="android:navigationBarColor">#241611</item>
+    </style>
+</resources>
