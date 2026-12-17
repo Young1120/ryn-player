@@ -28,6 +28,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -626,7 +627,18 @@ fun NowNextText(
     showProgress: Boolean = true,
     modifier: Modifier = Modifier
 ) {
-    val (now, next) = remember(channel.key, epg) { epg?.nowNext(channel) ?: (null to null) }
+    // 分钟 tick：跨节目边界自动刷新当前/下一节目，不用等换台或重组
+    var minuteTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            // 对齐到下一分钟边界再 tick，刷新时机贴合节目切换
+            delay(60_000L - System.currentTimeMillis() % 60_000L)
+            minuteTick++
+        }
+    }
+    val (now, next) = remember(channel.key, epg, minuteTick) {
+        epg?.nowNext(channel) ?: (null to null)
+    }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (now != null) {
             Text(

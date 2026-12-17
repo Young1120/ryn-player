@@ -268,6 +268,22 @@ class EpgData(
     private val byChannelId: Map<String, List<Programme>>,
     private val idToNames: Map<String, List<String>>
 ) {
+    // 预建 normalizedName -> 节目单索引：findList 不再每次全遍历+逐个 normalize（大 EPG 卡顿）
+    private val byNormalizedName: Map<String, List<Programme>> = run {
+        val map = LinkedHashMap<String, List<Programme>>()
+        for ((id, names) in idToNames) {
+            val list = byChannelId[id] ?: continue
+            // 先到者优先，与旧全遍历顺序一致（不用 putIfAbsent，minSdk 23 无此 API）
+            val idKey = normalizeName(id)
+            if (idKey !in map) map[idKey] = list
+            names.forEach {
+                val key = normalizeName(it)
+                if (key !in map) map[key] = list
+            }
+        }
+        map
+    }
+
     fun nowNext(channel: Channel, nowMs: Long = System.currentTimeMillis()): Pair<Programme?, Programme?> {
         val list = findList(channel) ?: return null to null
         var current: Programme? = null
@@ -333,13 +349,7 @@ class EpgData(
     private fun findList(channel: Channel): List<Programme>? {
         channel.tvgId?.let { byChannelId[it]?.let { l -> return l } }
         byChannelId[channel.name]?.let { return it }
-        val norm = normalizeName(channel.name)
-        for ((id, names) in idToNames) {
-            if (names.any { normalizeName(it) == norm } || normalizeName(id) == norm) {
-                byChannelId[id]?.let { return it }
-            }
-        }
-        return null
+        return byNormalizedName[normalizeName(channel.name)]
     }
 }
 
@@ -426,6 +436,15 @@ data class SourceConfig(
     val name: String,
     val url: String,
     val enabled: Boolean = true
+)
+
+
+/** 节目预约记录（Store JSON 存储与备份共用） */
+data class ReminderRecord(
+    val channelKey: String,
+    val channelName: String,
+    val title: String,
+    val startMs: Long
 )
 
 class Store(context: Context) {
@@ -540,11 +559,54 @@ class Store(context: Context) {
         get() = prefs.getBoolean("prefer_software_decoder", false)
         set(v) = prefs.edit().putBoolean("prefer_software_decoder", v).apply()
 
-    fun loadReminders(): List<String> =
-        prefs.getStringSet("programme_reminders", emptySet())?.toList() ?: emptyList()
+    /**
+     * 节目预约：JSON 数组存 programme_reminders_json（标题/频道名含 tab 也不错位）；
+     * 读取兼容旧版 programme_reminders 的 tab 分隔 StringSet，下次保存自动迁移并清旧键。
+     */
+    fun loadReminders(): List<ReminderRecord> {
+        prefs.getString("programme_reminders_json", null)?.let { json ->
+            return runCatching {
+                val arr = JSONArray(json)
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    ReminderRecord(
+                        channelKey = o.optString("channelKey"),
+                        channelName = o.optString("channelName"),
+                        title = o.optString("title"),
+                        startMs = o.optLong("startMs")
+                    ).takeIf { it.channelKey.isNotBlank() && it.startMs > 0 }
+                }
+            }.getOrDefault(emptyList())
+        }
+        // 旧格式：channelKey\tchannelName\ttitle\tstartMs（标题含 tab 时中间段拼回）
+        return prefs.getStringSet("programme_reminders", emptySet())
+            ?.mapNotNull { line ->
+                val parts = line.split("\t")
+                if (parts.size < 4) null else ReminderRecord(
+                    channelKey = parts[0],
+                    channelName = parts[1],
+                    title = parts.subList(2, parts.lastIndex).joinToString("\t"),
+                    startMs = parts.last().toLongOrNull() ?: return@mapNotNull null
+                )
+            } ?: emptyList()
+    }
 
-    fun saveReminders(lines: List<String>) =
-        prefs.edit().putStringSet("programme_reminders", lines.toSet()).apply()
+    fun saveReminders(records: List<ReminderRecord>) {
+        val arr = JSONArray()
+        records.forEach { r ->
+            arr.put(
+                JSONObject()
+                    .put("channelKey", r.channelKey)
+                    .put("channelName", r.channelName)
+                    .put("title", r.title)
+                    .put("startMs", r.startMs)
+            )
+        }
+        prefs.edit()
+            .putString("programme_reminders_json", arr.toString())
+            .remove("programme_reminders")
+            .apply()
+    }
 
     /** 每频道记住的好线路：频道 key -> 线路 URL（存 URL 不存序号，订阅更新后顺序变化也不错位） */
     fun preferredLineUrl(channelKey: String): String? {
@@ -849,7 +911,8 @@ object Fetcher {
     ): String {
         // 手动跟随重定向（最多 5 次）：HttpURLConnection 不跟 http↔https 跨协议跳转
         var current = url
-        var conn = open(current, userAgent, headers)
+        var currentHeaders = headers
+        var conn = open(current, userAgent, currentHeaders)
         var redirects = 0
         while (true) {
             val code = conn.responseCode
@@ -859,8 +922,13 @@ object Fetcher {
                 if (location.isNullOrBlank() || ++redirects > 5) {
                     throw HttpStatusException(code)
                 }
-                current = URL(URL(current), location).toString()
-                conn = open(current, userAgent, headers)
+                val next = URL(URL(current), location)
+                // 跨 host 跳转只保留 UA，不把 Referer 等自定义头带给第三方
+                if (!next.host.equals(URL(current).host, ignoreCase = true)) {
+                    currentHeaders = emptyMap()
+                }
+                current = next.toString()
+                conn = open(current, userAgent, currentHeaders)
                 continue
             }
             break

@@ -1,6 +1,6 @@
 {
-  "version": "0.5.16",
-  "name": "云幕直播 v0.5.16",
-  "notes": "全面审计整改：崩溃、焦点、导入限长、删除确认、PIN冷却、断流切线等全部修复。",
+  "version": "0.5.17",
+  "name": "云幕直播 v0.5.17",
+  "notes": "遗留问题全部修复：全屏按钮可读、EPG性能、画中画、预约标记等。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }

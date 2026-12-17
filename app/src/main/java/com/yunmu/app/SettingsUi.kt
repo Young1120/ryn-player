@@ -94,6 +94,14 @@ class SettingsForm(
 
     fun persistSources() = store.saveSources(sources)
 
+    /** EPG 自动采用开关即改即存并刷新，不用等「保存并刷新」 */
+    fun applyEpgAutoEnabled(enabled: Boolean) {
+        epgAutoEnabled = enabled
+        store.epgAutoEnabled = enabled
+        message = "正在刷新频道…"
+        onSourcesChanged()
+    }
+
     fun toggleSource(index: Int, enabled: Boolean) {
         sources[index] = sources[index].copy(enabled = enabled)
         persistSources()
@@ -863,7 +871,7 @@ private fun EpgAutoRow(state: AppState, form: SettingsForm, big: Boolean) {
         }
         YtSwitch(
             checked = form.epgAutoEnabled,
-            onCheckedChange = { form.epgAutoEnabled = it }
+            onCheckedChange = { form.applyEpgAutoEnabled(it) }
         )
     }
 }
@@ -872,6 +880,8 @@ private fun EpgAutoRow(state: AppState, form: SettingsForm, big: Boolean) {
 @Composable
 fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
     val form = remember { SettingsForm(state.store) { state.refresh() } }
+    // 退出设置自动保存文本字段（EPG/UA/Referer），不用记得点「保存并刷新」
+    DisposableEffect(form) { onDispose { form.saveAll() } }
     var section by remember { mutableStateOf(0) }
     val sections = listOf("订阅源", "节目单", "请求头", "播放", "家长锁", "备份恢复", "关于", "版权与免责")
 
@@ -898,7 +908,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                             if (focused || section == i) Yt.Cream else Yt.BtnBorder,
                             RoundedCornerShape(16.dp)
                         )
-                        .onFocusChanged { focused = it.isFocused; if (it.isFocused) section = i }
+                        .onFocusChanged { focused = it.isFocused } // 焦点只高亮，确认键才切页，避免路过分类就跳页丢位置
                         .focusable()
                         .clickable { section = i }
                         .padding(horizontal = 18.dp, vertical = 12.dp),
@@ -916,7 +926,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
             }
             }
             Spacer(Modifier.height(12.dp))
-            Text("上下选择分类 · 返回键回到播放", color = Yt.TextSub, fontSize = 16.sp)
+            Text("上下移动 · 确认切换分类 · 返回键回到播放", color = Yt.TextSub, fontSize = 16.sp)
         }
         Spacer(Modifier.width(44.dp))
         Column(
@@ -1130,6 +1140,8 @@ private fun TvSettingCycleRow(label: String, value: String, onClick: () -> Unit)
 @Composable
 fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
     val form = remember { SettingsForm(state.store) { state.refresh() } }
+    // 退出设置自动保存文本字段（EPG/UA/Referer），切标签/返回都不丢
+    DisposableEffect(form) { onDispose { form.saveAll() } }
     var showDeclaration by remember { mutableStateOf(false) }
     BackHandler(enabled = showDeclaration) { showDeclaration = false }
     if (showDeclaration) {

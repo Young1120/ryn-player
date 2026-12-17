@@ -175,9 +175,12 @@ class AppState(
         .setRenderersFactory(
             DefaultRenderersFactory(context).setEnableDecoderFallback(true)
                 .setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-                    val all = MediaCodecUtil.getDecoderInfos(
-                        mimeType, requiresSecureDecoder, requiresTunnelingDecoder
-                    )
+                    // 个别设备查询解码器会抛异常，兜底空表让渲染器走默认/兜底逻辑，不崩溃
+                    val all = runCatching {
+                        MediaCodecUtil.getDecoderInfos(
+                            mimeType, requiresSecureDecoder, requiresTunnelingDecoder
+                        )
+                    }.getOrDefault(emptyList())
                     if (store.preferSoftwareDecoder) {
                         // 兼容优先：系统软件解码器排前（治硬解花屏/没声音），硬件兜底
                         all.sortedByDescending { info ->
@@ -209,7 +212,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.16"
+        const val CURRENT_VERSION = "0.5.17"
     }
 
     // ---- 自动切换线路状态 ----
@@ -483,19 +486,17 @@ class AppState(
             it.channelKey == channel.key && it.startMs == programme.startMs
         } else reminders + Reminder(channel.key, channel.name, programme.title, programme.startMs)
         store.saveReminders(reminders.map {
-            "${it.channelKey}\t${it.channelName}\t${it.title}\t${it.startMs}"
+            ReminderRecord(it.channelKey, it.channelName, it.title, it.startMs)
         })
         return !exists
     }
 
-    private fun loadReminders() {
+    /** 从 Store 重读预约并重启提醒任务（备份恢复后也走这里同步） */
+    fun loadReminders() {
         val now = System.currentTimeMillis()
-        reminders = store.loadReminders().mapNotNull { line ->
-            val parts = line.split("\t")
-            if (parts.size < 4) null else Reminder(
-                parts[0], parts[1], parts[2], parts[3].toLongOrNull() ?: return@mapNotNull null
-            )
-        }.filter { it.startMs > now - 60_000 }
+        reminders = store.loadReminders()
+            .map { Reminder(it.channelKey, it.channelName, it.title, it.startMs) }
+            .filter { it.startMs > now - 60_000 }
         reminderJob?.cancel()
         reminderJob = scope.launch {
             while (true) {
@@ -506,7 +507,7 @@ class AppState(
                     due.forEach { notifySwitch("预约节目「${it.title}」即将开始（${it.channelName}）") }
                     reminders = reminders - due.toSet()
                     store.saveReminders(reminders.map {
-                        "${it.channelKey}\t${it.channelName}\t${it.title}\t${it.startMs}"
+                        ReminderRecord(it.channelKey, it.channelName, it.title, it.startMs)
                     })
                 }
             }
@@ -663,6 +664,14 @@ class AppState(
         lockSettingsEnabled = store.lockSettings
         autoCheckUpdateEnabled = store.autoCheckUpdate
         autoSwitchEnabled = store.autoSwitchLine
+        // 同步解码方式与预约提醒；恢复后本次解锁作废，家长锁重新生效
+        preferSoftwareDecoder = store.preferSoftwareDecoder
+        loadReminders()
+        sessionUnlocked = false
+        if (!pinEnabled && (lockedGroups.isNotEmpty() || lockedChannels.isNotEmpty())) {
+            // 备份不含 PIN：有锁定记录但本机没设 PIN 时锁不生效，提醒重设
+            notifySwitch("已恢复锁定记录，请在设置里重新设置家长锁 PIN")
+        }
         refresh()
     }
 
@@ -885,11 +894,11 @@ class AppState(
         if (!silent) updateMessage = null
         updateJob = scope.launch {
             try {
-                // 多端点兜底：version.json 国内镜像优先，GitHub API 最后
-                // 三个端点都查取最高版本：镜像缓存可能陈旧，首个有结果就停会漏新版
+                // 多端点兜底：version.json 国内镜像优先，GitHub API 最后。
+                // 手动检查三端点都查取最高版本（镜像缓存可能陈旧）；
+                // silent 启动检查首个端点成功即停，少打请求、快进快出。
                 var release: UpdateCheck.Release? = null
                 val errors = mutableListOf<String>()
-                var lastError: Exception? = null
                 for (url in UpdateCheck.endpoints()) {
                     try {
                         val json = withContext(Dispatchers.IO) {
@@ -907,9 +916,9 @@ class AppState(
                         ) {
                             release = found
                         }
+                        if (silent && found != null) break
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException) throw e
-                        lastError = e
                         errors += FetchErrors.describe(e)
                     }
                 }
@@ -920,7 +929,6 @@ class AppState(
                     updateInfo = null
                     if (!silent) updateMessage = "已是最新版本（$CURRENT_VERSION）"
                 } else if (!silent) {
-                    lastError?.let {  }
                     updateMessage = "检查更新失败：${UpdateCheck.failureMessage(errors)}"
                 }
             } finally {
@@ -1121,8 +1129,23 @@ class AppState(
         "云南","陕西","甘肃","青海","内蒙古","广西","西藏","宁夏","新疆","香港","澳门","台湾"
     )
 
-    private fun regionOf(channel: Channel): String? =
-        regionNames.firstOrNull { channel.name.contains(it) || channel.group.contains(it) }
+    // 地区识别缓存：channels 列表引用变化时整表重算，groups/visibleChannels 不再逐个扫省份表
+    private var regionCacheFor: List<Channel>? = null
+    private var regionCache: Map<Channel, String?> = emptyMap()
+
+    private fun regionOf(channel: Channel): String? {
+        if (regionCacheFor !== channels) {
+            regionCacheFor = channels
+            regionCache = channels.associateWith { ch ->
+                // 优先分组匹配（分组更准），分组无地区再看频道名
+                regionNames.firstOrNull { ch.group.contains(it) }
+                    ?: regionNames.firstOrNull { ch.name.contains(it) }
+            }
+        }
+        return regionCache[channel]
+            ?: regionNames.firstOrNull { channel.group.contains(it) }
+            ?: regionNames.firstOrNull { channel.name.contains(it) }
+    }
 
     fun groups(): List<String> {
         val regions = channels.mapNotNull { regionOf(it) }.groupingBy { it }.eachCount()

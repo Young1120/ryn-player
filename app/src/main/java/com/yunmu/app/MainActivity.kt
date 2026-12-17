@@ -18,7 +18,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.core.view.WindowCompat
@@ -38,6 +41,18 @@ class MainActivity : ComponentActivity() {
 
     var isTvDevice: Boolean = false
         private set
+
+    /** 是否在画中画小窗（手机端据此只渲染播放画面，不挤整套界面） */
+    var inPip by mutableStateOf(false)
+        private set
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+    }
 
     fun enterPip() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -83,7 +98,7 @@ class MainActivity : ComponentActivity() {
 
                 Box(Modifier.fillMaxSize().background(Yt.Bg)) {
                     if (isTvDevice) TvApp(state, this@MainActivity)
-                    else PhoneApp(state, this@MainActivity)
+                    else PhoneApp(state, this@MainActivity, inPip = inPip)
                 }
             }
         }

@@ -55,6 +55,19 @@ object Backup {
             .put("lockedGroups", JSONArray(store.loadLockedGroups().toList()))
             .put("lockedChannels", JSONArray(store.loadLockedChannels().toList()))
             .put("recent", JSONArray(recent))
+            .put(
+                "reminders", JSONArray().also { arr ->
+                    store.loadReminders().forEach { r ->
+                        arr.put(
+                            JSONObject()
+                                .put("channelKey", r.channelKey)
+                                .put("channelName", r.channelName)
+                                .put("title", r.title)
+                                .put("startMs", r.startMs)
+                        )
+                    }
+                }
+            )
             .put("preferredLines", JSONObject(store.loadPreferredLines()))
             .put("trackPrefs", JSONObject(store.loadTrackPrefs()))
             .put(
@@ -65,6 +78,7 @@ object Backup {
                     .put("tvAspectMode", store.tvAspectMode)
                     .put("autoCheckUpdate", store.autoCheckUpdate)
                     .put("lockSettings", store.lockSettings)
+                    .put("preferSoftwareDecoder", store.preferSoftwareDecoder)
                     // PIN 的 hash/salt 不导出，恢复后需重新设置 PIN
             )
         return root.toString(2)
@@ -149,7 +163,24 @@ object Backup {
             store.tvAspectMode = s.optInt("tvAspectMode", 0)
             store.autoCheckUpdate = s.optBoolean("autoCheckUpdate", false)
             store.lockSettings = s.optBoolean("lockSettings", false)
+            // 旧备份无此字段时保留本机现值，不误改解码方式
+            if (s.has("preferSoftwareDecoder")) {
+                store.preferSoftwareDecoder = s.optBoolean("preferSoftwareDecoder", false)
+            }
             // PIN 不在备份内，不触碰现有 pin_salt/pin_hash
+        }
+        // 预约提醒：备份带了才覆盖恢复（旧备份无此字段保留本机预约）
+        root.optJSONArray("reminders")?.let { arr ->
+            val records = (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                ReminderRecord(
+                    channelKey = o.optString("channelKey"),
+                    channelName = o.optString("channelName"),
+                    title = o.optString("title"),
+                    startMs = o.optLong("startMs")
+                ).takeIf { it.channelKey.isNotBlank() && it.startMs > 0 }
+            }
+            store.saveReminders(records)
         }
         return sources.size
     }

@@ -89,8 +89,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.ui.AspectRatioFrameLayout
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * TV 端 UI（创维 75X12F Pro / 遥控器）v0.5.7
@@ -1945,8 +1947,12 @@ private fun TvProgrammeResults(
     onToast: (String) -> Unit,
     onPlayed: () -> Unit
 ) {
-    val hits = remember(query, state.epg) {
-        runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(60)
+    var hits by remember { mutableStateOf<List<ProgrammeHit>>(emptyList()) }
+    LaunchedEffect(query, state.epg) {
+        delay(300) // 防抖：逐字输入不逐字全量搜索
+        hits = withContext(Dispatchers.Default) {
+            runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(60)
+        }
     }
     Column(Modifier.fillMaxSize()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2386,6 +2392,25 @@ private fun TvEpgGuide(
                                                                 fontWeight = FontWeight.SemiBold,
                                                                 maxLines = 1
                                                             )
+                                                            if (state.isReminded(channel, programme)) {
+                                                                Spacer(Modifier.width(8.dp))
+                                                                Text(
+                                                                    "已预约",
+                                                                    color = Yt.Accent,
+                                                                    fontSize = 13.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    maxLines = 1,
+                                                                    modifier = Modifier
+                                                                        .clip(RoundedCornerShape(7.dp))
+                                                                        .background(
+                                                                            Yt.Accent.copy(alpha = 0.18f)
+                                                                        )
+                                                                        .padding(
+                                                                            horizontal = 7.dp,
+                                                                            vertical = 2.dp
+                                                                        )
+                                                                )
+                                                            }
                                                             if (isNow || (isPast && canCatchup)) {
                                                                 Spacer(Modifier.width(8.dp))
                                                                 Text(

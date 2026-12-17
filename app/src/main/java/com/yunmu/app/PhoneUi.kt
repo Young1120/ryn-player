@@ -111,8 +111,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import androidx.compose.runtime.DisposableEffect
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /**
@@ -280,7 +283,7 @@ private object PhoneIcons {
 }
 
 @Composable
-fun PhoneApp(state: AppState, activity: MainActivity) {
+fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -327,12 +330,20 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
     }
 
     // 静音 / 截图 / 分享（信息条实用按钮）
+    val scope = rememberCoroutineScope()
     var muted by remember { mutableStateOf(false) }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     fun toggleMute() {
         muted = !muted
         state.player.volume = if (muted) 0f else 1f
         showToast(if (muted) "已静音" else "已恢复声音")
+    }
+    // 音量手势自动取消静音，避免调了系统音量仍无声
+    fun unmuteForVolumeGesture() {
+        if (muted) {
+            muted = false
+            state.player.volume = 1f
+        }
     }
     fun shareChannel() {
         val ch = state.currentChannel
@@ -370,25 +381,40 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
                 showToast("截图失败")
                 return@request
             }
-            runCatching {
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME,
-                        "yunmu_${System.currentTimeMillis()}.png")
-                    put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/YunmuLive")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
+            // 压缩+写相册走 IO 线程，不卡主线程；失败删掉半成品 uri 并清 IS_PENDING
+            scope.launch {
+                var uri: android.net.Uri? = null
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Images.Media.DISPLAY_NAME,
+                                "yunmu_${System.currentTimeMillis()}.png")
+                            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/YunmuLive")
+                            put(MediaStore.Images.Media.IS_PENDING, 1)
+                        }
+                        uri = activity.contentResolver.insert(
+                            MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+                        ) ?: error("insert failed")
+                        activity.contentResolver.openOutputStream(uri!!)?.use { out ->
+                            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                error("compress failed")
+                            }
+                        } ?: error("open failed")
+                        values.clear()
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                        activity.contentResolver.update(uri!!, values, null, null)
+                    }
+                }.onSuccess {
+                    showToast("截图已保存到相册 Pictures/YunmuLive")
+                }.onFailure {
+                    uri?.let { u ->
+                        runCatching { activity.contentResolver.delete(u, null, null) }
+                    }
+                    showToast("截图保存失败")
                 }
-                val uri = activity.contentResolver.insert(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
-                ) ?: error("insert failed")
-                activity.contentResolver.openOutputStream(uri)?.use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                } ?: error("open failed")
-                values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                activity.contentResolver.update(uri, values, null, null)
-                showToast("截图已保存到相册 Pictures/YunmuLive")
-            }.onFailure { showToast("截图保存失败") }
+                bitmap.recycle()
+            }
         }, Handler(Looper.getMainLooper()))
     }
 
@@ -525,7 +551,10 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
     }
 
     Box(Modifier.fillMaxSize().background(Yt.Bg)) {
-        if (fullscreen) {
+        if (inPip) {
+            // 画中画小窗只渲染播放画面，整套界面不挤进小窗
+            PlayerSurface(state.player, Modifier.fillMaxSize(), resizeMode) { playerView = it }
+        } else if (fullscreen) {
             PhoneFullscreen(
                 state = state,
                 activity = activity,
@@ -551,7 +580,8 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
                 onToast = { showToast(it) },
                 onLock = { locked = true; showUnlock = false; showFsControls = false },
                 onUnlock = { locked = false; showUnlock = false; showFsControls = true; controlsTick++ },
-                onMenu = { menu = it }
+                onMenu = { menu = it },
+                onVolumeGesture = { unmuteForVolumeGesture() }
             )
         } else {
             Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -611,6 +641,7 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
                                 gesturesEnabled = menu == null,
                                 onPlayerView = { playerView = it },
                                 onEnterFullscreen = { enterFullscreen() },
+                                onVolumeGesture = { unmuteForVolumeGesture() },
                                 modifier = Modifier.fillMaxWidth().height(playerHeight)
                             )
                             PhoneInfoBar(
@@ -639,6 +670,7 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
                         gesturesEnabled = menu == null,
                         onPlayerView = { playerView = it },
                         onEnterFullscreen = { enterFullscreen() },
+                        onVolumeGesture = { unmuteForVolumeGesture() },
                         modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                     )
                     PhoneInfoBar(state, muted, { toggleMute() }, { shareChannel() }, { captureScreenshot() })
@@ -658,7 +690,7 @@ fun PhoneApp(state: AppState, activity: MainActivity) {
         }
 
         // 菜单层（画面比例 / 睡眠定时 / 线路选择），单屏与全屏共用
-        menu?.let { m ->
+        if (!inPip) menu?.let { m ->
             PhoneMenuSheet(
                 menu = m,
                 state = state,
@@ -752,6 +784,7 @@ private fun PhonePlayerArea(
     gesturesEnabled: Boolean,
     onPlayerView: (PlayerView) -> Unit,
     onEnterFullscreen: () -> Unit,
+    onVolumeGesture: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // 播放意图按 playWhenReady 判断：缓冲中 isPlaying 为 false，
@@ -770,6 +803,7 @@ private fun PhonePlayerArea(
             fullscreen = false,
             locked = false,
             enabled = gesturesEnabled,
+            onVolumeGesture = onVolumeGesture,
             onTap = onEnterFullscreen,
             onEdgeSwipe = {},
             onTogglePlayPause = { togglePlay() },
@@ -1612,6 +1646,13 @@ private fun PhoneScheduleList(
                         when {
                             isNow -> Text("直播中", color = Yt.Live, fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold)
+                            state.isReminded(ch, programme) -> Text(
+                                "已预约", color = Yt.Accent, fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clip(RoundedCornerShape(7.dp))
+                                    .background(Yt.Accent.copy(alpha = 0.16f))
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
                             canCatchup -> Row(
                                 Modifier.clip(RoundedCornerShape(10.dp))
                                     .background(Yt.BtnBg)
@@ -1791,6 +1832,7 @@ private fun PhoneEpgGrid(
                                             when {
                                                 isNow -> " · 正在播"
                                                 isPast && canCatchup -> " · 回看"
+                                                state.isReminded(channel, programme) -> " · 已预约"
                                                 else -> ""
                                             },
                                         color = when {
@@ -2027,7 +2069,8 @@ private fun PhoneFullscreen(
     onToast: (String) -> Unit,
     onLock: () -> Unit,
     onUnlock: () -> Unit,
-    onMenu: (PhoneMenu) -> Unit
+    onMenu: (PhoneMenu) -> Unit,
+    onVolumeGesture: () -> Unit = {}
 ) {
     // 播放意图按 playWhenReady 判断，缓冲中也能暂停、图标不误显（同单屏）
     var playIntent by remember { mutableStateOf(state.player.playWhenReady) }
@@ -2055,12 +2098,17 @@ private fun PhoneFullscreen(
             fullscreen = true,
             locked = locked,
             enabled = gesturesEnabled && !listOpen,
+            onVolumeGesture = onVolumeGesture,
             onTap = onTapScreen,
             onEdgeSwipe = { if (!locked) onOpenList() },
             onTogglePlayPause = { togglePlay() },
             modifier = Modifier.fillMaxSize()
         ) {
         PhonePlayerOverlays(state)
+
+        // 频道列表只在打开瞬间定位到当前台，浏览中自动切线不把列表拽回去
+        var locateKey by remember { mutableIntStateOf(0) }
+        LaunchedEffect(listOpen) { if (listOpen) locateKey++ }
 
         // 切台提示条
         AnimatedVisibility(
@@ -2134,7 +2182,7 @@ private fun PhoneFullscreen(
                     FsButton(
                         PhoneIcons.SleepTimer,
                         if (sleepRemainMin > 0) "${sleepRemainMin}分" else "睡眠",
-                        tint = if (sleepRemainMin > 0) Yt.Accent else Yt.BtnText
+                        tint = if (sleepRemainMin > 0) Yt.Accent else Yt.OnDark
                     ) { onInteract(); onMenu(PhoneMenu.Sleep) }
                     FsButton(PhoneIcons.AspectRatio, "比例") {
                         onInteract(); onMenu(PhoneMenu.Aspect)
@@ -2205,7 +2253,7 @@ private fun PhoneFullscreen(
                             if (state.isFavorite(ch)) Icons.Filled.Favorite
                             else Icons.Filled.FavoriteBorder,
                             "收藏",
-                            tint = if (state.isFavorite(ch)) Yt.Error else Yt.BtnText,
+                            tint = if (state.isFavorite(ch)) Yt.Error else Yt.OnDark,
                             modifier = Modifier.weight(1f)
                         ) { onInteract(); state.toggleFavorite(ch) }
                     }
@@ -2282,7 +2330,7 @@ private fun PhoneFullscreen(
                             },
                             modifier = Modifier.weight(1f),
                             onToast = onToast,
-                            scrollToCurrentKey = if (listOpen) state.playEvent + 1 else 0
+                            scrollToCurrentKey = locateKey
                         )
                     }
                 }
@@ -2296,7 +2344,8 @@ private fun PhoneFullscreen(
 private fun FsButton(
     icon: ImageVector,
     label: String,
-    tint: Color = Yt.BtnText,
+    // 全屏控制层透明底：默认白色图标/文字，深棕 BtnText 在画面上看不清
+    tint: Color = Yt.OnDark,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
@@ -2484,6 +2533,7 @@ private fun PhoneGestureLayer(
     onTap: () -> Unit,
     onEdgeSwipe: () -> Unit,
     onTogglePlayPause: () -> Unit = { togglePlayByIntent(state) },
+    onVolumeGesture: () -> Unit = {},
     modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit = {}
 ) {
@@ -2499,6 +2549,19 @@ private fun PhoneGestureLayer(
             indicatorLabel = null
             indicatorFraction = null
             indicatorIcon = null
+        }
+    }
+    // 离开手势层（退出全屏/关闭播放页）恢复系统自动亮度，不把手动亮度留给整个 App
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching {
+                val window = activity.window
+                val lp = window.attributes
+                if (lp.screenBrightness >= 0f) {
+                    lp.screenBrightness = -1f // BRIGHTNESS_OVERRIDE_NONE
+                    window.attributes = lp
+                }
+            }
         }
     }
     fun showIndicator(label: String, fraction: Float? = null, icon: ImageVector? = null) {
@@ -2528,6 +2591,12 @@ private fun PhoneGestureLayer(
                 if (locked) return@pointerInput
                 val edgePx = 24.dp.toPx()
                 val edgeZonePx = 64.dp.toPx()
+                // 手势阈值用 dp 换算，高分屏不至于过灵敏
+                val axisThresholdPx = 18.dp.toPx()
+                val edgeSwipePx = 56.dp.toPx()
+                val channelSwipePx = 68.dp.toPx()
+                val volumeStepPx = 30.dp.toPx()
+                val brightnessStepPx = 30.dp.toPx()
                 var startX = 0f
                 var totalX = 0f
                 var totalY = 0f
@@ -2547,7 +2616,7 @@ private fun PhoneGestureLayer(
                         change.consume()
                         totalX += dragAmount.x
                         totalY += dragAmount.y
-                        if (axis == 0 && (abs(totalX) > 28f || abs(totalY) > 28f)) {
+                        if (axis == 0 && (abs(totalX) > axisThresholdPx || abs(totalY) > axisThresholdPx)) {
                             axis = if (abs(totalX) > abs(totalY)) 1 else 2
                         }
                         // 最边缘留给系统手势
@@ -2556,7 +2625,7 @@ private fun PhoneGestureLayer(
                             1 -> {
                                 // 左边缘右滑呼出频道列表（全屏）
                                 if (fullscreen && !edgeTriggered &&
-                                    startX < edgeZonePx && totalX > 90f
+                                    startX < edgeZonePx && totalX > edgeSwipePx
                                 ) {
                                     edgeTriggered = true
                                     onEdgeSwipe()
@@ -2573,7 +2642,7 @@ private fun PhoneGestureLayer(
                                 }
                                 when (zone) {
                                     1 -> {
-                                        if (!channelSwitched && abs(totalY) > 110f) {
+                                        if (!channelSwitched && abs(totalY) > channelSwipePx) {
                                             channelSwitched = true
                                             state.stepChannel(if (totalY < 0) 1 else -1)
                                             showIndicator(
@@ -2582,7 +2651,8 @@ private fun PhoneGestureLayer(
                                         }
                                     }
                                     2 -> {
-                                        if (abs(stepAccum) > 48f) {
+                                        if (abs(stepAccum) > volumeStepPx) {
+                                            onVolumeGesture()
                                             val audio = context.getSystemService(
                                                 Context.AUDIO_SERVICE
                                             ) as AudioManager
@@ -2607,7 +2677,7 @@ private fun PhoneGestureLayer(
                                         }
                                     }
                                     else -> {
-                                        if (abs(stepAccum) > 48f) {
+                                        if (abs(stepAccum) > brightnessStepPx) {
                                             val window = activity.window
                                             val lp = window.attributes
                                             val current = if (lp.screenBrightness < 0) 0.5f
@@ -2749,8 +2819,12 @@ private fun PhoneProgrammeResults(
     onToast: (String) -> Unit,
     onPlayed: () -> Unit
 ) {
-    val hits = remember(query, state.epg) {
-        runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(30)
+    var hits by remember { mutableStateOf<List<ProgrammeHit>>(emptyList()) }
+    LaunchedEffect(query, state.epg) {
+        delay(300) // 防抖：逐字输入不逐字全量搜索
+        hits = withContext(Dispatchers.Default) {
+            runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(30)
+        }
     }
     Text(
         "节目",
