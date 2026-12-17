@@ -22,6 +22,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 
 /**
@@ -162,7 +165,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.8"
+        const val CURRENT_VERSION = "0.5.9"
     }
 
     // ---- 自动切换线路状态 ----
@@ -1135,32 +1138,45 @@ class AppState(
         var fresh: List<Channel> = emptyList()
         var freshSkipped = 0
         var freshAutoEpg: Pair<String, String>? = null
-        for (src in sources) {
-            try {
-                val text = withContext(Dispatchers.IO) {
-                    if (store.isLocalSource(src.url)) {
-                        store.readLocalSource(src.url)
-                            ?: throw IllegalStateException("本地文件不存在")
-                    } else {
-                        Fetcher.fetchText(src.url, store.globalUserAgent).also {
-                            store.writeCache(src.url, it)
+        // 多源并行拉取：串行时后一个源要等前面全部完成（慢源/镜像重试可达数十秒），
+        // 期间界面只有缓存里第一个源的频道，看起来像只有第一个源生效。
+        val perSourceCounts = mutableListOf<String>()
+        val results = coroutineScope {
+            sources.map { src ->
+                async {
+                    try {
+                        val text = withContext(Dispatchers.IO) {
+                            if (store.isLocalSource(src.url)) {
+                                store.readLocalSource(src.url)
+                                    ?: throw IllegalStateException("本地文件不存在")
+                            } else {
+                                Fetcher.fetchText(src.url, store.globalUserAgent).also {
+                                    store.writeCache(src.url, it)
+                                }
+                            }
                         }
+                        src to withContext(Dispatchers.Default) {
+                            PlaylistParser.parse(text, src.name)
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        synchronized(errors) {
+                            errors += "${src.name}：${e.message ?: e.javaClass.simpleName}"
+                        }
+                        ErrorLog.recordError("订阅", "订阅「${src.name}」拉取失败：${src.url}", e)
+                        null
                     }
                 }
-                val result = withContext(Dispatchers.Default) {
-                    PlaylistParser.parse(text, src.name)
-                }
-                fresh = PlaylistParser.merge(fresh + result.channels)
-                freshSkipped += result.skippedScript
-                if (freshAutoEpg == null) {
-                    result.epgUrl?.takeIf { it.isNotBlank() }
-                        ?.let { freshAutoEpg = it to src.name }
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                errors += "${src.name}：${e.message ?: e.javaClass.simpleName}"
-                ErrorLog.recordError("订阅", "订阅「${src.name}」拉取失败：${src.url}", e)
+            }.awaitAll()
+        }
+        for ((src, result) in results.filterNotNull()) {
+            fresh = PlaylistParser.merge(fresh + result.channels)
+            freshSkipped += result.skippedScript
+            perSourceCounts += "${src.name} ${result.channels.size} 个"
+            if (freshAutoEpg == null) {
+                result.epgUrl?.takeIf { it.isNotBlank() }
+                    ?.let { freshAutoEpg = it to src.name }
             }
         }
         if (fresh.isNotEmpty()) {
@@ -1181,7 +1197,7 @@ class AppState(
                 noticeEvent++
             }
             status = buildString {
-                append("已加载 ${fresh.size} 个频道")
+                append("已加载 ${fresh.size} 个频道（${perSourceCounts.joinToString("、")}，同名频道合并为多线路）")
                 if (decision.playingRemoved) append("；原播放频道已不在新订阅中，继续播放不中断")
                 if (skipped > 0) append("，跳过 $skipped 条脚本频道（javascript://）")
                 if (errors.isNotEmpty()) append("；部分源失败：${errors.joinToString("；")}")

@@ -1,6 +1,6 @@
 {
-  "version": "0.5.8",
-  "name": "云幕直播 v0.5.8",
+  "version": "0.5.9",
+  "name": "云幕直播 v0.5.9",
   "notes": "按钮颜色真正统一：同一端所有按钮未选中同底同字同描边，选中/聚焦橙底+深棕字+奶油粗边；更新检查走国内镜像兜底。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }

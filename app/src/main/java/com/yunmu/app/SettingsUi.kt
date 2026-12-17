@@ -165,8 +165,82 @@ private fun YtTextField(
     modifier: Modifier = Modifier,
     fontSize: Int = 16,
     placeholder: String? = null,
-    password: Boolean = false
+    password: Boolean = false,
+    clickToEdit: Boolean = false
 ) {
+    if (clickToEdit) {
+        // TV 端：遥控器焦点落到输入框会直接弹系统输入法，移动焦点就被打断；
+        // 改为只读展示，焦点只高亮，按确认键才弹编辑框，确认/取消后焦点回到原处不再弹。
+        var editing by remember { mutableStateOf(false) }
+        var focused by remember { mutableStateOf(false) }
+        val shape = RoundedCornerShape(14.dp)
+        Box(
+            modifier
+                .clip(shape)
+                .background(Yt.Card)
+                .border(if (focused) 3.dp else 1.dp, if (focused) Yt.Accent else Yt.Outline, shape)
+                .onFocusChanged { focused = it.isFocused }
+                .clickable { editing = true }
+                .focusable()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
+            Column {
+                Text(label, fontSize = (fontSize - 3).sp,
+                    color = if (focused) Yt.Accent else Yt.TextSub)
+                Text(
+                    value.ifBlank { placeholder ?: "按确认键输入" },
+                    fontSize = fontSize.sp,
+                    color = if (value.isBlank()) Yt.TextSub else Yt.TextMain,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        if (editing) {
+            var draft by remember { mutableStateOf(value) }
+            val fieldFocus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { fieldFocus.requestFocus() }
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { editing = false },
+                properties = androidx.compose.ui.window.DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    decorFitsSystemWindows = false
+                )
+            ) {
+                Box(
+                    Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.72f))
+                        .imePadding().padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().widthIn(max = 760.dp)
+                            .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
+                            .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
+                            .padding(32.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        Text(label, color = Yt.TextMain, fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold)
+                        YtTextField(draft, { draft = it }, label,
+                            Modifier.fillMaxWidth().focusRequester(fieldFocus),
+                            fontSize = fontSize, placeholder = placeholder,
+                            password = password)
+                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            YtPrimaryButton(onClick = {
+                                onValueChange(draft); editing = false
+                            }) {
+                                Text("确认", fontSize = fontSize.sp,
+                                    fontWeight = FontWeight.Bold)
+                            }
+                            YtSecondaryButton(onClick = { editing = false }) {
+                                Text("取消", fontSize = fontSize.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
@@ -510,13 +584,19 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
             }
         }
     }
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onClose,
+        properties = androidx.compose.ui.window.DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
     Box(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp))
-            .background(Yt.Bg.copy(alpha = 0.72f)).padding(16.dp),
+        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.72f)).padding(16.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
-            Modifier.fillMaxWidth().widthIn(max = if (big) 620.dp else 340.dp)
+            Modifier.fillMaxWidth().widthIn(max = if (big) 520.dp else 340.dp)
                 .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
                 .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
                 .clickable(
@@ -525,18 +605,18 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
                     },
                     indication = null
                 ) { }
-                .padding(if (big) 36.dp else 24.dp),
+                .padding(if (big) 28.dp else 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("扫码添加订阅", color = Yt.TextMain,
-                fontSize = if (big) 30.sp else 22.sp, fontWeight = FontWeight.Bold)
+                fontSize = if (big) 26.sp else 22.sp, fontWeight = FontWeight.Bold)
             Text(status, color = Yt.TextSub,
                 fontSize = if (big) 19.sp else 15.sp, lineHeight = if (big) 27.sp else 21.sp)
             pushUrl?.let { url ->
                 QrCodeView(
                     url,
-                    Modifier.size(if (big) 340.dp else 240.dp)
+                    Modifier.size(if (big) 260.dp else 240.dp)
                         .clip(RoundedCornerShape(16.dp))
                 )
                 Text(url, color = Yt.Accent, fontSize = if (big) 19.sp else 14.sp,
@@ -550,6 +630,7 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
                 Text("取消", fontSize = if (big) 20.sp else 16.sp)
             }
         }
+    }
     }
 }
 
@@ -830,16 +911,19 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                     EpgAutoRow(state, form, big = true)
                     YtTextField(form.epgUrl, { form.epgUrl = it }, "EPG 地址",
                         Modifier.fillMaxWidth(), fontSize = 19,
-                        placeholder = "https://example.com/epg.xml（可留空）")
+                        placeholder = "https://example.com/epg.xml（可留空）",
+                        clickToEdit = true)
                     Text("节目单用于显示当前/下一节目和节目指南里的当天节目表，加载失败不影响播放。",
                         color = Yt.TextSub, fontSize = 18.sp, lineHeight = 26.sp)
                 }
                 2 -> {
                     SectionTitle(Icons.Filled.Info, "全局请求头", big = true)
                     YtTextField(form.globalUa, { form.globalUa = it },
-                        "User-Agent（频道自带时优先用频道的）", Modifier.fillMaxWidth(), fontSize = 19)
+                        "User-Agent（频道自带时优先用频道的）", Modifier.fillMaxWidth(), fontSize = 19,
+                        clickToEdit = true)
                     YtTextField(form.globalReferer, { form.globalReferer = it },
-                        "Referer（可留空）", Modifier.fillMaxWidth(), fontSize = 19)
+                        "Referer（可留空）", Modifier.fillMaxWidth(), fontSize = 19,
+                        clickToEdit = true)
                 }
                 3 -> {
                     SectionTitle(Icons.Filled.Info, "播放", big = true)
@@ -1411,10 +1495,10 @@ private fun SourceAddForm(form: SettingsForm, big: Boolean) {
     if (big) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             YtTextField(form.newName, { form.newName = it }, "新源名称",
-                Modifier.width(300.dp), fontSize = fs)
+                Modifier.width(300.dp), fontSize = fs, clickToEdit = true)
             YtTextField(form.newUrl, { form.newUrl = it }, "订阅地址",
                 Modifier.weight(1f), fontSize = fs,
-                placeholder = "https://example.com/iptv.m3u")
+                placeholder = "https://example.com/iptv.m3u", clickToEdit = true)
         }
     } else {
         YtTextField(form.newName, { form.newName = it }, "新源名称",
