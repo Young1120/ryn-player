@@ -742,8 +742,7 @@ private fun PhonePlayerArea(
         // 底部渐变 + 快捷按钮
         Row(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .background(Yt.ScrimGradientDark)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             YtIconButton(onClick = { state.togglePlayPause() }) {
@@ -864,7 +863,7 @@ private fun PhoneInfoBar(
     // 实用按钮行：刷新频道 / 静音 / 分享 / 截图（收藏在频道行与全屏，回切在全屏，不重复）
     Row(
         Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         InfoAction(Icons.Filled.Refresh, "刷新频道", Modifier.weight(1f)) {
             state.retryCurrent()
@@ -890,7 +889,7 @@ private fun InfoAction(
     onClick: () -> Unit
 ) {
     Column(
-        modifier.height(52.dp)
+        modifier.height(62.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(Yt.BtnBg)
             .border(1.dp, Yt.BorderSoft, RoundedCornerShape(14.dp))
@@ -898,8 +897,9 @@ private fun InfoAction(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
-        Text(label, color = tint, fontSize = 11.sp, maxLines = 1,
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(25.dp))
+        Spacer(Modifier.height(3.dp))
+        Text(label, color = tint, fontSize = 12.sp, maxLines = 1,
             overflow = TextOverflow.Ellipsis)
     }
 }
@@ -916,7 +916,7 @@ private fun PhoneTabBar(tab: PhoneTab, onTabChange: (PhoneTab) -> Unit) {
         PhoneTab.entries.forEach { item ->
             val selected = item == tab
             Row(
-                Modifier.weight(1f).height(48.dp)
+                Modifier.weight(1f).height(56.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (selected) Yt.Selected else Yt.BtnBg)
                     .border(if (selected) 2.dp else 1.dp, if (selected) Yt.Cream else Yt.BtnBorder, RoundedCornerShape(12.dp))
@@ -1909,19 +1909,19 @@ private fun PhonePlayerOverlays(state: AppState) {
                     YtPrimaryButton(
                         onClick = { state.retryCurrent() },
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(48.dp)
+                        modifier = Modifier.weight(1f).height(56.dp)
                     ) { Text("重试", fontWeight = FontWeight.Bold, maxLines = 1) }
                     if ((state.currentChannel?.lines?.size ?: 0) > 1) {
                         YtSecondaryButton(
                             onClick = { state.nextLine() },
                             shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.weight(1f).height(48.dp)
+                            modifier = Modifier.weight(1f).height(56.dp)
                         ) { Text("切换线路", fontWeight = FontWeight.Bold, maxLines = 1) }
                     }
                     YtSecondaryButton(
                         onClick = { state.stepChannel(1) },
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).height(48.dp)
+                        modifier = Modifier.weight(1f).height(56.dp)
                     ) { Text("下一台", fontWeight = FontWeight.Bold, maxLines = 1) }
                 }
             }
@@ -1992,8 +1992,7 @@ private fun PhoneFullscreen(
         ) {
             state.currentChannel?.let { ch ->
                 Row(
-                    Modifier.clip(RoundedCornerShape(14.dp)).background(Yt.PanelSoft)
-                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     ChannelLogo(ch, 36.dp)
@@ -2021,12 +2020,7 @@ private fun PhoneFullscreen(
                 // 顶部：返回 + 台名/节目 + 睡眠/比例/锁屏/画中画
                 Row(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Yt.ScrimStrong, Yt.Transparent)
-                            )
-                        )
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
+.padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     YtIconButton(onClick = onExit, modifier = Modifier.size(52.dp)) {
@@ -2079,12 +2073,7 @@ private fun PhoneFullscreen(
                 // 底部：上一台/暂停/下一台/回切/线路/收藏/列表/退出全屏
                 Row(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(Yt.Transparent, Yt.ScrimStrong)
-                            )
-                        )
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+.padding(horizontal = 18.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -2094,9 +2083,7 @@ private fun PhoneFullscreen(
                         onInteract(); state.stepChannel(-1)
                     }
                     Column(
-                        Modifier.size(64.dp).clip(CircleShape)
-                            .background(Yt.BtnBg)
-                            .border(1.dp, Yt.BtnBorder, CircleShape)
+                        Modifier.size(72.dp).clip(CircleShape)
                             .clickable { onInteract(); state.togglePlayPause() },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center
@@ -2141,10 +2128,8 @@ private fun PhoneFullscreen(
         if (locked && showUnlock) {
             Column(
                 Modifier.align(Alignment.Center)
-                    .clip(RoundedCornerShape(20.dp)).background(Yt.BtnBg)
-                    .border(1.dp, Yt.BtnBorder, RoundedCornerShape(20.dp))
                     .clickable { onUnlock() }
-                    .padding(horizontal = 30.dp, vertical = 20.dp),
+                    .padding(horizontal = 36.dp, vertical = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Icon(PhoneIcons.LockOpen, contentDescription = "解锁",
@@ -2223,16 +2208,14 @@ private fun FsButton(
     onClick: () -> Unit
 ) {
     Column(
-        Modifier.width(62.dp).height(56.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Yt.BtnBg)
-            .border(1.dp, Yt.BtnBorder, RoundedCornerShape(14.dp))
+        Modifier.width(70.dp).height(64.dp)
             .clickable { onClick() },
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(25.dp))
-        Text(label, color = tint, fontSize = 11.sp, maxLines = 1)
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(29.dp))
+        Spacer(Modifier.height(3.dp))
+        Text(label, color = tint, fontSize = 12.sp, maxLines = 1)
     }
 }
 

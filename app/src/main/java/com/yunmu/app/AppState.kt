@@ -208,7 +208,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.13"
+        const val CURRENT_VERSION = "0.5.14"
     }
 
     // ---- 自动切换线路状态 ----

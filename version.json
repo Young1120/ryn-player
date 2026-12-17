@@ -1,6 +1,6 @@
 {
-  "version": "0.5.13",
-  "name": "云幕直播 v0.5.13",
-  "notes": "修复手机端打开闪退；含地区分类与节目预约提醒。",
+  "version": "0.5.14",
+  "name": "云幕直播 v0.5.14",
+  "notes": "手机端按钮放大美化，播放界面控制层透明无色块。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }
