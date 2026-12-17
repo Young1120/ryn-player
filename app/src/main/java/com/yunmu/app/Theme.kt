@@ -613,6 +613,10 @@ fun PlayerSurface(
             it.player = player
             it.resizeMode = resizeMode
         },
+        onRelease = { view ->
+            // 解绑播放器，避免旧 PlayerView 持有 player 导致画面/资源泄漏
+            view.player = null
+        },
         modifier = modifier.background(Yt.VideoBg)
     )
 }

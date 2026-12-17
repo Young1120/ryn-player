@@ -191,8 +191,9 @@ fun TvApp(state: AppState, activity: MainActivity) {
             showToast("正在刷新当前频道…")
         }
     }
+    // PIN 弹窗也算覆盖层：失败卡不抢焦点、信息条不叠在 PIN 上
     val anyOverlay = showPanel || showToolbar || showSettings || showDetail ||
-        showExit || showTracks || showGuide
+        showExit || showTracks || showGuide || showLockPin || showSettingsPin
 
     // 记录上一频道（回切用，按 key 记录）
     LaunchedEffect(state.currentChannel?.key) {
@@ -1358,11 +1359,6 @@ private fun TvChannelPanel(
     var focusedIndex by remember { mutableIntStateOf(state.currentIndex) }
     // 搜索弹窗打开或有搜索词时上报，返回键先关弹窗/清搜索，再关面板
     LaunchedEffect(showSearch, query) { onDialogOpenChange(showSearch || query.isNotBlank()) }
-    LaunchedEffect(dialogCloseTick) {
-        if (dialogCloseTick > 0) {
-            if (showSearch) showSearch = false else query = ""
-        }
-    }
 
     val visible = remember(
         state.channels, selectedGroup, query,
@@ -1398,6 +1394,16 @@ private fun TvChannelPanel(
                 delay(60)
                 runCatching { requester?.requestFocus() }
             }
+        }
+    }
+    LaunchedEffect(dialogCloseTick) {
+        if (dialogCloseTick > 0) {
+            if (showSearch) {
+                showSearch = false
+                // 返回关搜索弹窗后焦点恢复到搜索项，不丢焦点
+                delay(80)
+                focusGroup(-1)
+            } else query = ""
         }
     }
     fun focusChannelList() {
@@ -1948,11 +1954,15 @@ private fun TvProgrammeResults(
     onPlayed: () -> Unit
 ) {
     var hits by remember { mutableStateOf<List<ProgrammeHit>>(emptyList()) }
+    var searching by remember { mutableStateOf(true) }
     LaunchedEffect(query, state.epg) {
+        searching = true // 防抖期间显示搜索中，不拿旧结果/空结果误报
+        hits = emptyList()
         delay(300) // 防抖：逐字输入不逐字全量搜索
         hits = withContext(Dispatchers.Default) {
             runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(60)
         }
+        searching = false
     }
     Column(Modifier.fillMaxSize()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1961,10 +1971,20 @@ private fun TvProgrammeResults(
             Spacer(Modifier.width(10.dp))
             Text("节目结果", color = Yt.Accent, fontSize = 19.sp, fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f))
-            Text("${hits.size} 个节目", color = Yt.TextSub, fontSize = 17.sp)
+            Text(
+                if (searching) "搜索中…" else "${hits.size} 个节目",
+                color = Yt.TextSub, fontSize = 17.sp
+            )
         }
         Spacer(Modifier.height(12.dp))
-        if (hits.isEmpty()) {
+        if (searching) {
+            EmptyState(
+                icon = Icons.Filled.Search,
+                title = "搜索中…",
+                message = "正在节目单里查找「$query」。",
+                modifier = Modifier.fillMaxSize()
+            )
+        } else if (hits.isEmpty()) {
             EmptyState(
                 icon = Icons.Filled.Search,
                 title = "没有匹配的节目",
@@ -2014,6 +2034,16 @@ private fun TvProgrammeResults(
                             )
                         }
                         Spacer(Modifier.width(10.dp))
+                        if (state.isReminded(hit.channel, hit.programme)) {
+                            Text(
+                                "已预约", color = Yt.Accent, fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                                    .background(Yt.Accent.copy(alpha = 0.16f))
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
                         val badgeColor = when (badge) {
                             "正在播" -> Yt.Live
                             "可回看" -> Yt.Accent

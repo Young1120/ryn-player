@@ -75,7 +75,11 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** 设置表单状态，TV / 手机两套布局共用 */
 class SettingsForm(
@@ -156,12 +160,40 @@ class SettingsForm(
         }
     }
 
-    fun saveAll() {
+    // 文本字段改动标记：退出设置自动保存后据此刷新生效
+    private var textDirty = false
+
+    /** 文本字段即改即存（EPG/UA/Referer），进程被杀/切后台也不丢 */
+    fun updateEpgUrl(value: String) {
+        if (value != epgUrl) textDirty = true
+        epgUrl = value
+        store.epgUrl = value.trim()
+    }
+
+    fun updateGlobalUa(value: String) {
+        if (value != globalUa) textDirty = true
+        globalUa = value
+        store.globalUserAgent = value.trim().ifBlank { Store.DEFAULT_UA }
+    }
+
+    fun updateGlobalReferer(value: String) {
+        if (value != globalReferer) textDirty = true
+        globalReferer = value
+        store.globalReferer = value.trim()
+    }
+
+    /**
+     * 保存全部；[notify]=true（退出设置自动保存）且文本改过时触发刷新立即生效。
+     * 「保存并刷新」按钮走 onSaveRefresh，传 notify=false 避免重复刷新。
+     */
+    fun saveAll(notify: Boolean = true) {
         store.epgUrl = epgUrl.trim()
         store.epgAutoEnabled = epgAutoEnabled
         store.globalUserAgent = globalUa.trim().ifBlank { Store.DEFAULT_UA }
         store.globalReferer = globalReferer.trim()
         persistSources()
+        if (notify && textDirty) onSourcesChanged()
+        textDirty = false
     }
 }
 
@@ -278,6 +310,26 @@ private fun YtTextField(
     )
 }
 
+/** 地址脱敏展示：只显示协议+域名+路径，query（可能含 token）打码 */
+private fun maskUrlForDisplay(url: String): String {
+    val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return url
+    val host = uri.host ?: return url.substringBefore('?')
+    val port = if (uri.port > 0) ":${uri.port}" else ""
+    val query = if (!uri.rawQuery.isNullOrBlank()) "?•••" else ""
+    return "${uri.scheme}://$host$port${uri.path.orEmpty()}$query"
+}
+
+/** 打开文件选择器/外跳前标记：本次离开不进画中画 */
+private fun suppressPip(context: android.content.Context) {
+    // LocalContext 可能是 ContextWrapper，逐层解包找 MainActivity
+    var ctx: android.content.Context? = context
+    while (ctx is android.content.ContextWrapper) {
+        if (ctx is MainActivity) break
+        ctx = ctx.baseContext
+    }
+    (ctx as? MainActivity)?.suppressPip = true
+}
+
 @Composable
 private fun SourceRow(
     source: SourceConfig,
@@ -307,7 +359,7 @@ private fun SourceRow(
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
                 if (source.url.startsWith(Store.LOCAL_PREFIX)) "本地文件导入"
-                else source.url,
+                else maskUrlForDisplay(source.url),
                 color = Yt.TextSub,
                 fontSize = if (big) 16.sp else 13.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
@@ -317,7 +369,8 @@ private fun SourceRow(
             checked = source.enabled,
             onCheckedChange = onToggle
         )
-        var confirmDelete by remember { mutableStateOf(false) }
+        // 按订阅地址+名称记确认状态：删一条后列表移位不会串到下一条误删
+        var confirmDelete by remember(source.url, source.name) { mutableStateOf(false) }
         if (confirmDelete) {
             YtSecondaryButton(onClick = onDelete, shape = RoundedCornerShape(12.dp)) {
                 Text("确认删除", color = Yt.Error,
@@ -460,6 +513,7 @@ private fun UpdateCheckBlock(state: AppState, big: Boolean) {
             }
             YtPrimaryButton(
                 onClick = {
+                    suppressPip(context) // 跳浏览器下载不进画中画
                     runCatching {
                         context.startActivity(
                             Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl))
@@ -659,20 +713,28 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
 @Composable
 private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showPush by remember { mutableStateOf(false) }
     fun handlePicked(uri: Uri?) {
         if (uri == null) return
-        runCatching {
-            val name = queryDisplayName(context, uri)
-                ?.substringBeforeLast(".")?.ifBlank { null } ?: "本地文件"
-            val bytes = readLimited(context, uri, 10 * 1024 * 1024)
-                ?: error("无法读取文件")
-            val text = bytes.toString(Charsets.UTF_8)
-            if (!text.contains("#EXTINF") && !text.contains(",#genre#") &&
-                !text.contains("://")
-            ) error("不是有效的 m3u/txt 订阅文件")
-            form.addLocalSource(name, text)
-        }.onFailure {  form.message = "文件导入失败：${it.message}" }
+        // 读文件走 IO 线程，不卡主线程；回主线程再改表单状态
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val name = queryDisplayName(context, uri)
+                        ?.substringBeforeLast(".")?.ifBlank { null } ?: "本地文件"
+                    val bytes = readLimited(context, uri, 10 * 1024 * 1024)
+                        ?: error("无法读取文件")
+                    val text = bytes.toString(Charsets.UTF_8)
+                    if (!text.contains("#EXTINF") && !text.contains(",#genre#") &&
+                        !text.contains("://")
+                    ) error("不是有效的 m3u/txt 订阅文件")
+                    name to text
+                }
+            }.onSuccess { (name, text) ->
+                form.addLocalSource(name, text)
+            }.onFailure { form.message = "文件导入失败：${it.message}" }
+        }
     }
     val fileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -692,6 +754,7 @@ private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
         }
         YtSecondaryButton(
             onClick = {
+                suppressPip(context) // 打开文件选择器不进画中画
                 runCatching {
                     fileLauncher.launch(arrayOf("*/*"))
                 }.onFailure {
@@ -741,30 +804,43 @@ private fun queryDisplayName(context: android.content.Context, uri: Uri): String
 @Composable
 private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var pendingImport by remember { mutableStateOf<Pair<String, Backup.Summary>?>(null) }
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val json = Backup.export(state.store, state.favorites, state.recent)
-            context.contentResolver.openOutputStream(uri)?.use {
-                it.write(json.toByteArray(Charsets.UTF_8))
-            } ?: error("无法写入文件")
-            form.message = "备份已导出（订阅、收藏、设置、好线路）。"
-        }.onFailure {  form.message = "导出失败：${it.message}" }
+        // 导出组装+写文件走 IO 线程
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val json = Backup.export(state.store, state.favorites, state.recent)
+                    context.contentResolver.openOutputStream(uri)?.use {
+                        it.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("无法写入文件")
+                }
+            }.onSuccess {
+                form.message = "备份已导出（订阅、收藏、设置、好线路）。"
+            }.onFailure { form.message = "导出失败：${it.message}" }
+        }
     }
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
-        runCatching {
-            val bytes = readLimited(context, uri, 20 * 1024 * 1024)
-                ?: error("无法读取文件")
-            val text = bytes.toString(Charsets.UTF_8)
-            val summary = Backup.inspect(text) ?: error("不是云幕直播的备份文件")
-            pendingImport = text to summary
-        }.onFailure {  form.message = "导入失败：${it.message}" }
+        // 读备份+校验走 IO 线程
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    val bytes = readLimited(context, uri, 20 * 1024 * 1024)
+                        ?: error("无法读取文件")
+                    val text = bytes.toString(Charsets.UTF_8)
+                    val summary = Backup.inspect(text) ?: error("不是云幕直播的备份文件")
+                    text to summary
+                }
+            }.onSuccess { pendingImport = it }
+                .onFailure { form.message = "导入失败：${it.message}" }
+        }
     }
     Text(
         "把订阅源、EPG 地址、收藏、最近观看、设置与记住的好线路导出为 JSON 文件，" +
@@ -776,6 +852,7 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         YtPrimaryButton(
             onClick = {
+                suppressPip(context)
                 runCatching { exportLauncher.launch("yunmu-backup.json") }
                     .onFailure { form.message = "这台设备没有文件选择器，无法导出。" }
             },
@@ -786,6 +863,7 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
         }
         YtSecondaryButton(
             onClick = {
+                suppressPip(context)
                 runCatching { importLauncher.launch(arrayOf("*/*")) }
                     .onFailure { form.message = "这台设备没有文件选择器，无法导入。" }
             },
@@ -819,13 +897,21 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     YtPrimaryButton(
                         onClick = {
-                            runCatching {
-                                val count = Backup.import(state.store, text)
-                                form.reloadFromStore()
-                                state.applyRestoredBackup()
-                                form.message = "已恢复 $count 个订阅源，正在刷新…"
-                            }.onFailure {  form.message = "恢复失败：${it.message}" }
                             pendingImport = null
+                            // 恢复写入走 IO 线程，完成后回主线程同步界面状态
+                            scope.launch {
+                                runCatching {
+                                    withContext(Dispatchers.IO) {
+                                        Backup.import(state.store, text)
+                                    }
+                                }.onSuccess { count ->
+                                    form.reloadFromStore()
+                                    state.applyRestoredBackup()
+                                    form.message = "已恢复 $count 个订阅源，正在刷新…"
+                                }.onFailure {
+                                    form.message = "恢复失败：${it.message}"
+                                }
+                            }
                         },
                         shape = RoundedCornerShape(14.dp)
                     ) {
@@ -864,7 +950,9 @@ private fun EpgAutoRow(state: AppState, form: SettingsForm, big: Boolean) {
             )
             Text(
                 "当前节目单来源：${state.epgUrlOrigin}" +
-                    if (state.epgUrlInUse.isNotBlank()) "\n${state.epgUrlInUse}" else "",
+                    if (state.epgUrlInUse.isNotBlank()) {
+                        "\n${maskUrlForDisplay(state.epgUrlInUse)}"
+                    } else "",
                 color = Yt.Accent, fontSize = if (big) 17.sp else 13.sp,
                 lineHeight = if (big) 24.sp else 18.sp
             )
@@ -884,6 +972,12 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
     DisposableEffect(form) { onDispose { form.saveAll() } }
     var section by remember { mutableStateOf(0) }
     val sections = listOf("订阅源", "节目单", "请求头", "播放", "家长锁", "备份恢复", "关于", "版权与免责")
+    // 打开设置初始焦点落第一个分类，遥控器立刻可操作
+    val firstSectionFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(80)
+        runCatching { firstSectionFocus.requestFocus() }
+    }
 
     Row(Modifier.fillMaxSize().background(Yt.Bg).padding(36.dp)) {
         Column(Modifier.width(284.dp).fillMaxHeight()) {
@@ -909,6 +1003,10 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                             RoundedCornerShape(16.dp)
                         )
                         .onFocusChanged { focused = it.isFocused } // 焦点只高亮，确认键才切页，避免路过分类就跳页丢位置
+                        .then(
+                            if (i == 0) Modifier.focusRequester(firstSectionFocus)
+                            else Modifier
+                        )
                         .focusable()
                         .clickable { section = i }
                         .padding(horizontal = 18.dp, vertical = 12.dp),
@@ -944,9 +1042,11 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                         )
                     }
                     form.sources.forEachIndexed { i, src ->
+                        key(src.url + "|" + src.name) {
                         SourceRow(src, big = true,
                             onToggle = { form.toggleSource(i, it) },
                             onDelete = { form.deleteSource(i) })
+                        }
                     }
                     SourceAddForm(form, big = true)
                     SourceAddButtons(form, big = true)
@@ -957,7 +1057,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                 1 -> {
                     SectionTitle(Icons.Filled.Info, "节目单 EPG（XMLTV，可留空）", big = true)
                     EpgAutoRow(state, form, big = true)
-                    YtTextField(form.epgUrl, { form.epgUrl = it }, "EPG 地址",
+                    YtTextField(form.epgUrl, { form.updateEpgUrl(it) }, "EPG 地址",
                         Modifier.fillMaxWidth(), fontSize = 19,
                         placeholder = "https://example.com/epg.xml（可留空）",
                         clickToEdit = true)
@@ -966,10 +1066,10 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                 }
                 2 -> {
                     SectionTitle(Icons.Filled.Info, "全局请求头", big = true)
-                    YtTextField(form.globalUa, { form.globalUa = it },
+                    YtTextField(form.globalUa, { form.updateGlobalUa(it) },
                         "User-Agent（频道自带时优先用频道的）", Modifier.fillMaxWidth(), fontSize = 19,
                         clickToEdit = true)
-                    YtTextField(form.globalReferer, { form.globalReferer = it },
+                    YtTextField(form.globalReferer, { form.updateGlobalReferer(it) },
                         "Referer（可留空）", Modifier.fillMaxWidth(), fontSize = 19,
                         clickToEdit = true)
                 }
@@ -1008,7 +1108,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                 YtPrimaryButton(
-                    onClick = { form.saveAll(); onSaveRefresh() },
+                    onClick = { form.saveAll(notify = false); onSaveRefresh() },
                     shape = RoundedCornerShape(16.dp)
                 ) {
                     Icon(Icons.Filled.Refresh, contentDescription = null)
@@ -1190,9 +1290,11 @@ fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit
                 )
             }
             form.sources.forEachIndexed { i, src ->
-                SourceRow(src, big = false,
-                    onToggle = { form.toggleSource(i, it) },
-                    onDelete = { form.deleteSource(i) })
+                key(src.url + "|" + src.name) {
+                    SourceRow(src, big = false,
+                        onToggle = { form.toggleSource(i, it) },
+                        onDelete = { form.deleteSource(i) })
+                }
             }
             SourceAddForm(form, big = false)
 
@@ -1201,21 +1303,21 @@ fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit
             Spacer(Modifier.height(6.dp))
             SectionTitle(Icons.Filled.Info, "节目单 EPG（XMLTV，可留空）", big = false)
             EpgAutoRow(state, form, big = false)
-            YtTextField(form.epgUrl, { form.epgUrl = it }, "EPG 地址", Modifier.fillMaxWidth(),
+            YtTextField(form.epgUrl, { form.updateEpgUrl(it) }, "EPG 地址", Modifier.fillMaxWidth(),
                 placeholder = "https://example.com/epg.xml（可留空）")
 
             Spacer(Modifier.height(6.dp))
             SectionTitle(Icons.Filled.Info, "全局请求头", big = false)
-            YtTextField(form.globalUa, { form.globalUa = it },
+            YtTextField(form.globalUa, { form.updateGlobalUa(it) },
                 "User-Agent（频道自带时优先用频道的）", Modifier.fillMaxWidth())
-            YtTextField(form.globalReferer, { form.globalReferer = it },
+            YtTextField(form.globalReferer, { form.updateGlobalReferer(it) },
                 "Referer（可留空）", Modifier.fillMaxWidth())
 
             if (form.message.isNotEmpty()) {
                 Text(form.message, color = Yt.Warning, fontSize = 15.sp)
             }
             YtPrimaryButton(
-                onClick = { form.saveAll(); onSaveRefresh() },
+                onClick = { form.saveAll(notify = false); onSaveRefresh() },
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth().height(52.dp)
             ) {

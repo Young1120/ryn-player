@@ -104,7 +104,7 @@ object Backup {
         if (recoverable == 0) return null
         return Summary(
             sourceCount = recoverable,
-            favoriteCount = root.optJSONArray("favorites")?.length() ?: 0,
+            favoriteCount = jsonStringList(root.optJSONArray("favorites")).size,
             exportedAt = root.optString("exportedAt", "未知时间")
         )
     }
@@ -187,7 +187,10 @@ object Backup {
 
     private fun jsonStringList(arr: JSONArray?): List<String> {
         if (arr == null) return emptyList()
-        return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+        // 导入去重（保序）：收藏/最近/顺序等重复项不重复入列
+        return (0 until arr.length())
+            .mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+            .distinct()
     }
 
     private fun jsonStringMap(obj: JSONObject?): Map<String, String> {

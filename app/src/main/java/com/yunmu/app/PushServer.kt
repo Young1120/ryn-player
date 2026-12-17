@@ -199,6 +199,12 @@ class PushServer(
                     } catch (_: SocketTimeoutException) {
                         return false
                     }
+                    // 请求体完整性：实际读到的字节少于 Content-Length 说明连接中断，
+                    // 不拿残缺表单当完整订阅处理
+                    if (read < contentLength) {
+                        respond(400, formPage(token, "内容未发送完整，请重新填写。"))
+                        return false
+                    }
                     // 畸形表单（如 %zz）会让 URLDecoder 抛 IllegalArgumentException，
                     // 回 400 表单页让用户重填，不让异常冒泡杀掉服务线程
                     val fields = try {
@@ -241,6 +247,13 @@ class PushServer(
             while (interfaces.hasMoreElements()) {
                 val ni = interfaces.nextElement()
                 if (!ni.isUp || ni.isLoopback) continue
+                // 排除虚拟网卡（VPN/隧道）：扫码地址给到 tun/wg 地址手机连不上
+                val ifName = ni.name?.lowercase() ?: ""
+                if (ifName.startsWith("tun") || ifName.startsWith("tap") ||
+                    ifName.startsWith("utun") || ifName.startsWith("wg") ||
+                    ifName.startsWith("ppp") || ifName.startsWith("ipsec") ||
+                    ni.isVirtual
+                ) continue
                 val addrs = ni.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()

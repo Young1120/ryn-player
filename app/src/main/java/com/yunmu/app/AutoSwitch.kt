@@ -69,7 +69,8 @@ object PlaybackUrls {
             path.endsWith(".m3u8") || path.endsWith(".m3u") || path.contains(".m3u8/") -> MIME_HLS
             path.endsWith(".mpd") -> MIME_DASH
             path.endsWith(".ism") || path.endsWith(".isml") ||
-                path.contains(".ism/") -> "application/vnd.ms-sstr+xml"
+                path.contains(".ism/") || path.contains(".isml/") ||
+                path.endsWith("/manifest") -> "application/vnd.ms-sstr+xml"
             path.endsWith(".ts") || path.endsWith(".mp4") || path.endsWith(".mkv") ||
                 path.endsWith(".flv") || path.endsWith(".mov") || path.endsWith(".mp3") ||
                 path.endsWith(".aac") -> null

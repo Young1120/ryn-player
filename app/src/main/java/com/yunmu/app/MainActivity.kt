@@ -36,8 +36,18 @@ class MainActivity : ComponentActivity() {
     /** TV UI 注册的遥控器按键处理；返回 true 表示已消费 */
     var keyHandler: ((KeyEvent) -> Boolean)? = null
 
-    /** 是否正在播放（决定手机端是否进画中画） */
+    /** 是否正在播放/缓冲（playWhenReady，决定手机端是否进画中画） */
     var isPlayingProvider: (() -> Boolean)? = null
+
+    /** 退后台暂停/回前台恢复（TV 与手机共用） */
+    var pauseProvider: (() -> Unit)? = null
+    var resumeProvider: (() -> Unit)? = null
+
+    /** 打开文件选择器/分享面板时置 true，本次离开不进画中画 */
+    var suppressPip: Boolean = false
+
+    /** 是否因退后台被我们暂停（回前台据此恢复，用户手动暂停不误恢复） */
+    private var pausedByBackground = false
 
     var isTvDevice: Boolean = false
         private set
@@ -68,7 +78,26 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (!isTvDevice && isPlayingProvider?.invoke() == true) enterPip()
+        // 文件选择器/分享面板打开时不进画中画；缓冲中（playWhenReady）也进
+        if (!isTvDevice && !suppressPip && isPlayingProvider?.invoke() == true) enterPip()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // 退后台暂停（画中画小窗中除外）；TV 同样暂停，不在后台继续出声/耗流量
+        if (!isInPictureInPictureMode && isPlayingProvider?.invoke() == true) {
+            pausedByBackground = true
+            pauseProvider?.invoke()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        suppressPip = false // 回到前台清标记，下次离开恢复画中画判断
+        if (pausedByBackground && !isInPictureInPictureMode) {
+            pausedByBackground = false
+            resumeProvider?.invoke()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -88,9 +117,14 @@ class MainActivity : ComponentActivity() {
                 val scope = rememberCoroutineScope()
                 val state = remember { AppState(applicationContext, scope) }
                 DisposableEffect(Unit) {
-                    isPlayingProvider = { state.player.isPlaying }
+                    // playWhenReady：缓冲中 isPlaying=false 但用户意图是播放，应进 PiP/退后台暂停
+                    isPlayingProvider = { state.player.playWhenReady }
+                    pauseProvider = { state.player.pause() }
+                    resumeProvider = { state.player.play() }
                     onDispose {
                         isPlayingProvider = null
+                        pauseProvider = null
+                        resumeProvider = null
                         state.release()
                     }
                 }

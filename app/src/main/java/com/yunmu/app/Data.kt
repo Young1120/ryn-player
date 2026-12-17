@@ -49,9 +49,12 @@ data class ParseResult(
     val epgUrl: String? = null
 )
 
+// 规范化正则预编译：normalizeName 在频道/EPG 匹配中高频调用，不再每次编译
+private val normalizeRegex = Regex("[\\s\\-_/()（）\\[\\]]")
+
 fun normalizeName(name: String): String {
     val normalized = name.trim().lowercase(Locale.ROOT)
-        .replace(Regex("[\\s\\-_/()（）\\[\\]]"), "")
+        .replace(normalizeRegex, "")
         .replace("频道", "")
         .replace("hd", "")
         .replace("高清", "")
@@ -64,6 +67,35 @@ object PlaylistParser {
     private val attrRegex = Regex("""([\w-]+)="([^"]*)"""")
     // udp/rtp 组播播放器不支持，解析时直接跳过（计入 skippedOther），不浪费切线次数
     private val allowedSchemes = setOf("http", "https", "rtsp", "rtmp")
+
+    /**
+     * 解析 m3u pipe 头：url|User-Agent=xxx&Referer=yyy（部分源把请求头拼在地址后）。
+     * 返回 (纯地址, UA, Referer)；无 pipe 或 pipe 后不是已知头时原样返回。
+     * 值可含 = 号，按首个 = 切分；% 编码尝试解码，失败保留原值。
+     */
+    fun splitPipeHeaders(raw: String): Triple<String, String?, String?> {
+        val pipe = raw.indexOf('|')
+        if (pipe <= 0) return Triple(raw, null, null)
+        val tail = raw.substring(pipe + 1)
+        if (!tail.contains('=')) return Triple(raw, null, null)
+        var ua: String? = null
+        var referer: String? = null
+        var recognized = false
+        tail.split('&').forEach { part ->
+            val kv = part.split('=', limit = 2)
+            if (kv.size != 2) return@forEach
+            val value = runCatching {
+                java.net.URLDecoder.decode(kv[1], "UTF-8")
+            }.getOrDefault(kv[1]).takeIf { it.isNotBlank() }
+            when (kv[0].trim().lowercase(Locale.ROOT)) {
+                "user-agent" -> { ua = value; recognized = true }
+                "referer", "referrer" -> { referer = value; recognized = true }
+            }
+        }
+        // pipe 后全是未知参数时不当请求头，避免截断合法地址
+        return if (recognized) Triple(raw.substring(0, pipe), ua, referer)
+        else Triple(raw, null, null)
+    }
 
     fun parse(text: String, sourceName: String = ""): ParseResult {
         val trimmed = text.trimStart('\uFEFF', ' ', '\n', '\r', '\t')
@@ -147,7 +179,8 @@ object PlaylistParser {
                 }
                 line.startsWith("#") -> Unit
                 else -> {
-                    val url = line
+                    // pipe 头先剥离：纯地址播放，UA/Referer 存频道级头（EXTINF 声明优先）
+                    val (url, pipeUa, pipeReferer) = splitPipeHeaders(line)
                     val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
                     when {
                         scheme == "javascript" -> skippedScript++
@@ -161,7 +194,7 @@ object PlaylistParser {
                                 tvgId = pendingTvgId
                             )
                             ch.lines += StreamLine(
-                                url, pendingUa, pendingReferer, sourceName,
+                                url, pendingUa ?: pipeUa, pendingReferer ?: pipeReferer, sourceName,
                                 catchupDays = pendingCatchupDays ?: globalCatchupDays ?: 0,
                                 catchupSource = pendingCatchupSource ?: globalCatchupSource,
                                 catchupType = pendingCatchupType ?: globalCatchupType
@@ -229,12 +262,15 @@ object PlaylistParser {
                 continue
             }
             val ch = Channel(name = name, group = group)
-            for (url in urls) {
+            for (rawUrl in urls) {
+                val (url, pipeUa, pipeReferer) = splitPipeHeaders(rawUrl)
                 val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
                 when {
                     scheme == "javascript" -> skippedScript++
                     scheme !in allowedSchemes -> skippedOther++
-                    else -> ch.lines += StreamLine(url, sourceName = sourceName)
+                    else -> ch.lines += StreamLine(
+                        url, pipeUa, pipeReferer, sourceName = sourceName
+                    )
                 }
             }
             if (ch.lines.isNotEmpty()) raw += ch
@@ -347,7 +383,11 @@ class EpgData(
     }
 
     private fun findList(channel: Channel): List<Programme>? {
-        channel.tvgId?.let { byChannelId[it]?.let { l -> return l } }
+        channel.tvgId?.let { id ->
+            byChannelId[id]?.let { return it }
+            // tvg-id 本身已入 normalized 索引：大小写/符号差异也能直查
+            byNormalizedName[normalizeName(id)]?.let { return it }
+        }
         byChannelId[channel.name]?.let { return it }
         return byNormalizedName[normalizeName(channel.name)]
     }
@@ -374,6 +414,10 @@ object EpgParser {
         val byId = mutableMapOf<String, MutableList<Programme>>()
         val idToNames = mutableMapOf<String, MutableList<String>>()
         val parser = Xml.newPullParser()
+        // CDATA 段按普通文本交付（标题常包 CDATA）；不支持该特性的解析器忽略即可
+        runCatching {
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+        }
         parser.setInput(input, null)
         var event = parser.eventType
         var currentChannelId: String? = null
@@ -384,6 +428,8 @@ object EpgParser {
         var inTitle = false
         var inDisplayName = false
         while (event != XmlPullParser.END_DOCUMENT) {
+          // 单条节目/频道异常只跳过该条，不让整份 EPG 解析失败
+          try {
             when (event) {
                 XmlPullParser.START_TAG -> when (parser.name) {
                     "channel" -> currentChannelId = parser.getAttributeValue(null, "id")
@@ -396,10 +442,12 @@ object EpgParser {
                     }
                     "title" -> inTitle = true
                 }
-                XmlPullParser.TEXT -> {
+                // CDATA 与普通文本同等处理（部分解析器单独报 CDSECT 事件）
+                XmlPullParser.TEXT, XmlPullParser.CDSECT -> {
                     val text = parser.text?.trim().orEmpty()
                     if (text.isNotEmpty()) {
-                        if (inTitle) progTitle = text
+                        // 标题可能被拆成文本+CDATA 多段，拼接而非覆盖
+                        if (inTitle) progTitle = (progTitle ?: "") + text
                         if (inDisplayName && currentChannelId != null) {
                             idToNames.getOrPut(currentChannelId!!) { mutableListOf() } += text
                         }
@@ -421,7 +469,14 @@ object EpgParser {
                     }
                 }
             }
-            event = parser.next()
+          } catch (_: Exception) {
+            // 跳过异常条目，继续解析后续节目
+            inTitle = false; inDisplayName = false
+          }
+            event = try { parser.next() } catch (_: Exception) {
+                // 解析器本身损坏则停在已解析部分，不整份丢弃
+                XmlPullParser.END_DOCUMENT
+            }
         }
         byId.values.forEach { it.sortBy { p -> p.startMs } }
         return EpgData(byId, idToNames)
@@ -729,6 +784,16 @@ class Store(context: Context) {
         get() = prefs.getString("pin_hash", "") ?: ""
         set(v) = prefs.edit().putString("pin_hash", v).apply()
 
+    /** salt+hash 同一次 apply 原子写入，避免进程被杀时只落一半导致 PIN 永远验不过 */
+    fun savePin(salt: String, hash: String) {
+        prefs.edit().putString("pin_salt", salt).putString("pin_hash", hash).apply()
+    }
+
+    /** 清除 PIN 同样原子写入 */
+    fun clearPin() {
+        prefs.edit().putString("pin_salt", "").putString("pin_hash", "").apply()
+    }
+
     /** PIN 连续输错次数与锁定截止时间（错 5 次锁 60 秒，防暴力尝试） */
     var pinFailCount: Int
         get() = prefs.getInt("pin_fail_count", 0)
@@ -786,7 +851,17 @@ class Store(context: Context) {
         cacheFile(url).takeIf { it.exists() && it.length() > 0 }?.readText(Charsets.UTF_8)
 
     fun writeCache(url: String, text: String) {
-        runCatching { cacheFile(url).writeText(text, Charsets.UTF_8) }
+        // 原子写：先写临时文件再 rename，进程被杀/断电不留半截缓存
+        runCatching {
+            val target = cacheFile(url)
+            val tmp = File(cacheDir, target.name + ".tmp")
+            tmp.writeText(text, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                // 个别文件系统 rename 覆盖失败时退回直写
+                target.writeText(text, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
     }
 }
 
@@ -803,6 +878,9 @@ object MirrorUrls {
     fun candidates(url: String): List<String> {
         val trimmed = url.trim()
         val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return listOf(trimmed)
+        // 地址带 query（可能含 token/签名）时不走 jsDelivr 镜像，
+        // 避免把凭证泄露给第三方 CDN，只直连原地址
+        if (!parsed.query.isNullOrBlank()) return listOf(trimmed)
         val host = parsed.host.lowercase(Locale.ROOT)
         val segments = parsed.path.split('/').filter { it.isNotEmpty() }
         val query = parsed.query?.let { "?$it" } ?: ""
@@ -851,6 +929,8 @@ object Fetcher {
     // 无镜像时对超时/IO 错误重试一次。总时长有界，不会无限挂起。
     private const val CONNECT_TIMEOUT_MS = 8_000
     private const val READ_TIMEOUT_MS = 15_000
+    // 整体总时限：镜像逐个试+重定向+慢读也不能无限拖（单次超时只是分段上限）
+    private const val TOTAL_DEADLINE_MS = 30_000L
 
     fun fetchText(
         url: String,
@@ -878,11 +958,16 @@ object Fetcher {
         val attempts = if (candidates.size > 1) candidates else listOf(url, url)
         var lastError: Exception? = null
         val triedHosts = mutableListOf<String>()
+        val deadline = System.currentTimeMillis() + TOTAL_DEADLINE_MS
         for ((index, candidate) in attempts.withIndex()) {
+            if (System.currentTimeMillis() >= deadline) {
+                lastError = SocketTimeoutException("拉取超过总时限")
+                break
+            }
             val host = runCatching { URL(candidate).host }.getOrDefault(candidate)
             if (host !in triedHosts) triedHosts += host
             try {
-                return fetchOnce(candidate, userAgent, headers)
+                return fetchOnce(candidate, userAgent, headers, deadline)
             } catch (e: HttpStatusException) {
                 // HTTP 状态错误：镜像可能仍有缓存，继续试下一个；无镜像不重试 4xx/5xx
                 lastError = e
@@ -907,14 +992,21 @@ object Fetcher {
     private fun fetchOnce(
         url: String,
         userAgent: String,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        deadline: Long = Long.MAX_VALUE
     ): String {
+        fun checkDeadline() {
+            if (System.currentTimeMillis() >= deadline) {
+                throw SocketTimeoutException("拉取超过总时限")
+            }
+        }
         // 手动跟随重定向（最多 5 次）：HttpURLConnection 不跟 http↔https 跨协议跳转
         var current = url
         var currentHeaders = headers
         var conn = open(current, userAgent, currentHeaders)
         var redirects = 0
         while (true) {
+            checkDeadline()
             val code = conn.responseCode
             if (code in 301..308 && code != 304) {
                 val location = conn.getHeaderField("Location")
@@ -942,6 +1034,7 @@ object Fetcher {
             val buf = ByteArray(64 * 1024)
             var total = 0
             while (true) {
+                checkDeadline()
                 val n = stream.read(buf)
                 if (n < 0) break
                 total += n

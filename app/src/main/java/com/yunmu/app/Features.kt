@@ -47,7 +47,10 @@ object Catchup {
 
         val template = line.catchupSource?.takeIf { it.isNotBlank() }
         if (template != null) {
-            return fillTemplate(template, programmeStartMs, startSec, nowSec, durationSec, durationMin)
+            return fillTemplate(
+                template, programmeStartMs, programmeStopMs,
+                startSec, nowSec, durationSec, durationMin
+            )
         }
 
         return when (line.catchupType?.trim()?.lowercase(Locale.ROOT)) {
@@ -66,6 +69,7 @@ object Catchup {
     private fun fillTemplate(
         template: String,
         startMs: Long,
+        stopMs: Long,
         startSec: Long,
         nowSec: Long,
         durationSec: Long,
@@ -78,8 +82,12 @@ object Catchup {
                 SimpleDateFormat(match.groupValues[1], Locale.ROOT).format(Date(startMs))
             }.getOrElse { match.value }
         }
+        val endSec = stopMs / 1000
         result = result
             .replace("\${start}", startSec.toString())
+            .replace("\${end}", endSec.toString())
+            .replace("{end}", endSec.toString())
+            .replace("\${stop}", endSec.toString())
             .replace("{utc}", startSec.toString())
             .replace("{timestamp}", startSec.toString())
             .replace("{durationMin}", durationMin.toString())
@@ -98,11 +106,17 @@ object Catchup {
         return result
     }
 
-    /** 给 URL 拼查询串：已有 ? 用 &，已以 ? 或 & 结尾则直接拼 */
-    private fun appendQuery(url: String, query: String): String = when {
-        url.endsWith("?") || url.endsWith("&") -> url + query
-        url.contains("?") -> "$url&$query"
-        else -> "$url?$query"
+    /** 给 URL 拼查询串：拼在 #fragment 之前，已有 ? 用 &，已以 ? 或 & 结尾则直接拼 */
+    private fun appendQuery(url: String, query: String): String {
+        val hash = url.indexOf('#')
+        val base = if (hash >= 0) url.substring(0, hash) else url
+        val fragment = if (hash >= 0) url.substring(hash) else ""
+        val joined = when {
+            base.endsWith("?") || base.endsWith("&") -> base + query
+            base.contains("?") -> "$base&$query"
+            else -> "$base?$query"
+        }
+        return joined + fragment
     }
 }
 
@@ -223,9 +237,12 @@ object UpdateCheck {
             tag = tag,
             name = root.optString("name").trim().ifBlank { "云幕直播 $tag" },
             notes = root.optString("notes"),
-            htmlUrl = root.optString("url").trim()
-                .ifBlank { root.optString("downloadUrl").trim() }
-                .ifBlank { "https://github.com/$REPO/releases" },
+            // 下载/发布页地址只允许 https，防 version.json 被篡改指向 http 钓鱼页
+            htmlUrl = listOf(
+                root.optString("url").trim(),
+                root.optString("downloadUrl").trim()
+            ).firstOrNull { it.startsWith("https://") }
+                ?: "https://github.com/$REPO/releases",
             isNewer = isNewerVersion(tag, currentVersion)
         )
     }
@@ -269,7 +286,9 @@ object UpdateCheck {
             tag = tag,
             name = root.optString("name").trim().ifBlank { tag },
             notes = root.optString("body"),
-            htmlUrl = root.optString("html_url").trim(),
+            htmlUrl = root.optString("html_url").trim()
+                .takeIf { it.startsWith("https://") }
+                ?: "https://github.com/$REPO/releases",
             isNewer = isNewerVersion(tag, currentVersion)
         )
     }

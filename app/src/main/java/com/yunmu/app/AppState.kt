@@ -212,7 +212,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.17"
+        const val CURRENT_VERSION = "0.5.18"
     }
 
     // ---- 自动切换线路状态 ----
@@ -504,7 +504,16 @@ class AppState(
                 val t = System.currentTimeMillis()
                 val due = reminders.filter { it.startMs in t - 60_000..t + 60_000 }
                 if (due.isNotEmpty()) {
-                    due.forEach { notifySwitch("预约节目「${it.title}」即将开始（${it.channelName}）") }
+                    // 同分钟多条预约合并一条提示列全部，避免逐条覆盖只看到最后一条
+                    notifySwitch(
+                        if (due.size == 1) {
+                            "预约节目「${due[0].title}」即将开始（${due[0].channelName}）"
+                        } else {
+                            "预约节目即将开始：" + due.joinToString("；") {
+                                "「${it.title}」（${it.channelName}）"
+                            }
+                        }
+                    )
                     reminders = reminders - due.toSet()
                     store.saveReminders(reminders.map {
                         ReminderRecord(it.channelKey, it.channelName, it.title, it.startMs)
@@ -647,12 +656,12 @@ class AppState(
         val storedFavorites = store.loadStringSet("favorites")
         val restoredOrder = store.loadFavoriteOrder()
         favorites.clear()
-        favorites.addAll(restoredOrder.filter { it in storedFavorites })
+        favorites.addAll(restoredOrder.distinct().filter { it in storedFavorites })
         favorites.addAll(storedFavorites.filter { it !in favorites })
         favoriteOrder.clear()
         favoriteOrder.addAll(favorites)
         recent.clear()
-        recent.addAll(store.loadRecent())
+        recent.addAll(store.loadRecent().distinct())
         hiddenChannels.clear()
         hiddenChannels.addAll(store.loadHiddenChannels())
         lockedGroups.clear()
@@ -734,8 +743,7 @@ class AppState(
     fun setPin(pin: String): Boolean {
         if (!PinLock.isValidPin(pin)) return false
         val salt = PinLock.newSalt()
-        store.pinSalt = salt
-        store.pinHash = PinLock.hash(pin, salt)
+        store.savePin(salt, PinLock.hash(pin, salt)) // salt+hash 原子同写
         pinEnabled = true
         sessionUnlocked = true
         store.pinFailCount = 0
@@ -745,8 +753,7 @@ class AppState(
 
     /** 清除 PIN 与锁定状态（锁定的分组/频道记录保留，重新设置 PIN 后继续生效） */
     fun clearPin() {
-        store.pinSalt = ""
-        store.pinHash = ""
+        store.clearPin() // 原子清除
         pinEnabled = false
         sessionUnlocked = false
         pendingLockChannel = null
@@ -1142,13 +1149,16 @@ class AppState(
                     ?: regionNames.firstOrNull { ch.name.contains(it) }
             }
         }
-        return regionCache[channel]
-            ?: regionNames.firstOrNull { channel.group.contains(it) }
+        // 用 containsKey 区分「缓存为 null（无地区）」与「未缓存」，null 不再每次重算
+        if (regionCache.containsKey(channel)) return regionCache[channel]
+        return regionNames.firstOrNull { channel.group.contains(it) }
             ?: regionNames.firstOrNull { channel.name.contains(it) }
     }
 
     fun groups(): List<String> {
-        val regions = channels.mapNotNull { regionOf(it) }.groupingBy { it }.eachCount()
+        // 地区分组只计可见频道：隐藏频道凑数成组会出现点开为空的分组
+        val regions = channels.filter { !isHidden(it) }
+            .mapNotNull { regionOf(it) }.groupingBy { it }.eachCount()
             .filterValues { it >= 3 }.keys.sorted()
             .map { "地区·$it" }
         return (listOf("全部", "收藏", "最近", "已隐藏") + regions +

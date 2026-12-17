@@ -354,6 +354,7 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
             append(ch.name)
             if (!nowTitle.isNullOrBlank()) append(" · $nowTitle")
         }
+        activity.suppressPip = true // 打开分享面板不进画中画
         runCatching {
             val intent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
@@ -362,7 +363,9 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
             activity.startActivity(Intent.createChooser(intent, "分享频道"))
         }.onFailure { showToast("分享失败") }
     }
+    var capturingScreenshot by remember { mutableStateOf(false) }
     fun captureScreenshot() {
+        if (capturingScreenshot) return // 防重入：连点不并发截多张
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             showToast("截图保存到相册需 Android 10 以上")
             return
@@ -372,12 +375,22 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
             showToast("画面还没准备好，稍后再截")
             return
         }
-        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        capturingScreenshot = true
+        val bitmap = try {
+            Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        } catch (_: Exception) {
+            capturingScreenshot = false
+            showToast("截图失败")
+            return
+        }
         val loc = IntArray(2)
         view.getLocationInWindow(loc)
         val rect = Rect(loc[0], loc[1], loc[0] + view.width, loc[1] + view.height)
+        try {
         PixelCopy.request(activity.window, rect, bitmap, { result ->
             if (result != PixelCopy.SUCCESS) {
+                bitmap.recycle() // 失败也回收，不留大图占内存
+                capturingScreenshot = false
                 showToast("截图失败")
                 return@request
             }
@@ -414,8 +427,14 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                     showToast("截图保存失败")
                 }
                 bitmap.recycle()
+                capturingScreenshot = false
             }
         }, Handler(Looper.getMainLooper()))
+        } catch (_: Exception) {
+            bitmap.recycle()
+            capturingScreenshot = false
+            showToast("截图失败")
+        }
     }
 
     // 回切上一频道：记频道 key 不记下标，刷新重排后按 key 重新找位置
@@ -481,8 +500,9 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
 
-    // 横置自动全屏 / 竖回退出全屏
-    LaunchedEffect(isLandscape) {
+    // 横置自动全屏 / 竖回退出全屏（画中画期间不触发，避免小窗状态被全屏逻辑改乱）
+    LaunchedEffect(isLandscape, inPip) {
+        if (inPip) return@LaunchedEffect
         if (isLandscape) {
             if (!fullscreen && !autoFullscreenSuppressed) enterFullscreen()
         } else {
@@ -2820,17 +2840,29 @@ private fun PhoneProgrammeResults(
     onPlayed: () -> Unit
 ) {
     var hits by remember { mutableStateOf<List<ProgrammeHit>>(emptyList()) }
+    var searching by remember { mutableStateOf(true) }
     LaunchedEffect(query, state.epg) {
+        searching = true // 防抖期间显示搜索中，不误报没搜到
+        hits = emptyList()
         delay(300) // 防抖：逐字输入不逐字全量搜索
         hits = withContext(Dispatchers.Default) {
             runCatching { state.searchProgrammes(query) }.getOrDefault(emptyList()).take(30)
         }
+        searching = false
     }
     Text(
         "节目",
         color = Yt.TextSub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
     )
+    if (searching) {
+        Text(
+            "搜索中…",
+            color = Yt.TextSub, fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+        )
+        return
+    }
     if (hits.isEmpty()) {
         Text(
             "节目单里没搜到「$query」",
@@ -2878,6 +2910,16 @@ private fun PhoneProgrammeResults(
                     )
                 }
                 Spacer(Modifier.width(8.dp))
+                if (state.isReminded(hit.channel, hit.programme)) {
+                    Text(
+                        "已预约", color = Yt.Accent, fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clip(RoundedCornerShape(7.dp))
+                            .background(Yt.Accent.copy(alpha = 0.16f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
                 Text(
                     badge, color = badgeColor, fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
