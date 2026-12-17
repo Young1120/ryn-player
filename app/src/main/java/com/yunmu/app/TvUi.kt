@@ -6,6 +6,7 @@
 package com.yunmu.app
 
 import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -287,6 +288,21 @@ fun TvApp(state: AppState, activity: MainActivity) {
         showExit || showTracks || showGuide || showLockPin || showSettingsPin ||
         showCatchupEnded
 
+    // 覆盖层状态登记给 MainActivity：媒体键换台前查它（PIN/设置/搜索/
+    // 选台面板/工具条/弹窗打开时不换台；panelDialogOpen 含面板内搜索弹窗）
+    DisposableEffect(showPanel, showToolbar, showSettings, showDetail, showExit,
+        showTracks, showGuide, showLockPin, showSettingsPin, showCatchupEnded,
+        panelDialogOpen
+    ) {
+        activity.overlayOpenProvider = { anyOverlay || panelDialogOpen }
+        onDispose { activity.overlayOpenProvider = null }
+    }
+
+    // 设置页返回分层：子弹窗（设置内 Dialog/内联确认）的 BackHandler
+    // 比本页的后注册、先触发；无子弹窗时才由本页关设置页。
+    // keyHandler 里返回键不再直接关设置（见下），否则子弹窗永远抢不到返回键。
+    BackHandler(enabled = showSettings) { closeSettings() }
+
     // 静音状态恢复（rememberSaveable）后同步到播放器音量
     LaunchedEffect(Unit) {
         if (muted) state.player.volume = 0f
@@ -368,20 +384,23 @@ fun TvApp(state: AppState, activity: MainActivity) {
     }
     // 面板无操作自动关闭（时长可在设置里调，0 = 不自动关闭；
     // 节目指南或搜索弹窗打开/有搜索词时暂停，搜索中不被自动关掉）
+    // 超时关闭也走 closePanel()：有关闭后焦点恢复（失败卡/无订阅卡），
+    // 不直接改 showPanel，否则遥控器焦点丢在半空
     LaunchedEffect(showPanel, lastInteraction, panelTimeoutSec, showGuide, panelDialogOpen) {
         if (showPanel && !showGuide && !panelDialogOpen && panelTimeoutSec > 0) {
             delay(panelTimeoutSec * 1000L)
             if (System.currentTimeMillis() - lastInteraction >= panelTimeoutSec * 1000L) {
-                showPanel = false
+                closePanel()
             }
         }
     }
-    // 播放工具条 8 秒无操作自动关闭（「更多」弹窗打开时不关）
+    // 播放工具条 8 秒无操作自动关闭（「更多」弹窗打开时不关），
+    // 同样走 closeToolbar() 恢复焦点，不直接改 showToolbar
     LaunchedEffect(showToolbar, lastInteraction, showMoreTools) {
         if (showToolbar && !showMoreTools) {
             delay(8000)
             if (System.currentTimeMillis() - lastInteraction >= 8000) {
-                showToolbar = false
+                closeToolbar()
             }
         }
     }
@@ -396,8 +415,12 @@ fun TvApp(state: AppState, activity: MainActivity) {
     DisposableEffect(Unit) {
         activity.keyHandler = handler@{ event ->
             touch()
-            // 媒体键/音量键不拦截：交给系统（本应用无 MediaSession，
-            // 播放/暂停走工具条与回看进度条）
+            // 注意：媒体键到不了这里——MainActivity.dispatchKeyEvent 先调
+            // handleMediaKey（MEDIA_NEXT/PREVIOUS 直接换台）才调 keyHandler，
+            // 音量键也提前放行给系统；下面只是兜底，覆盖层打开时
+            // 媒体键仍会换台。想在覆盖层时禁媒体键换台，得改 MainActivity：
+            // 在 handleMediaKey 之前先问 keyHandler，或加覆盖层抑制判断，
+            // TvUi/PhoneUi 这侧改不动（不在本次可改文件内）。
             when (event.keyCode) {
                 KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
                 KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_MEDIA_PLAY,
@@ -448,9 +471,11 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 return@handler false
             }
             if (showSettings) {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK ||
-                    event.keyCode == KeyEvent.KEYCODE_MENU
-                ) {
+                // 返回键不直接关设置页：放行给返回键分发链，设置内子弹窗
+                // （Dialog 自带窗口/内联弹窗的 BackHandler）先关自己，
+                // 无子弹窗时 TvApp 的 BackHandler 再关设置页。
+                // 菜单键不是弹窗关闭键，仍直接关设置。
+                if (event.keyCode == KeyEvent.KEYCODE_MENU) {
                     closeSettings()
                     return@handler true
                 }
@@ -1994,7 +2019,14 @@ private fun TvChannelPanel(
     val groupListState = rememberLazyListState()
     val channelListState = rememberLazyListState()
     val searchFocus = remember { FocusRequester() }
-    val groupFocusRequesters = remember(groups) { groups.map { FocusRequester() } }
+    // 分组 FocusRequester 按分组名持有：订阅源增减/重排只影响变动的分组，
+    // 不随整个 groups 列表重建（旧代码 remember(groups) 会整组换新，
+    // 已组合分组的焦点节点被丢，遥控器焦点凭空消失）。
+    // 分组名唯一（groups() 已 distinct），可直接当 key；已删分组的旧项
+    // 只是闲置的小对象，随面板关闭丢弃，不单独清理。
+    val groupFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    fun groupFocusRequester(group: String): FocusRequester =
+        groupFocusRequesters.getOrPut(group) { FocusRequester() }
     val channelTargetFocus = remember { FocusRequester() }
     // 频道栏目标：当前频道在列表里就定位它，否则定位第一条（保证打开必有焦点）
     val channelTargetPos = visible.indexOfFirst { it.first == state.currentIndex }
@@ -2003,13 +2035,16 @@ private fun TvChannelPanel(
     fun focusGroup(index: Int) {
         onInteraction()
         val requester = if (index < 0) searchFocus
-        else groupFocusRequesters.getOrNull(index)
-        // 已组合的条目直接聚焦（快速连按不丢步）；未组合才先滚动再聚焦
-        if (requester == null || runCatching { requester.requestFocus() }.isFailure) {
+        else groups.getOrNull(index)?.let { groupFocusRequester(it) }
+        // requestFocus 返回 false（节点尚未组合/暂不可聚焦）与抛异常一样
+        // 都算没拿到焦点：先滚动再延迟重试一次；旧代码只判 isFailure，
+        // false 不抛异常就被当成功，焦点直接丢了
+        val gotFocus = runCatching { requester?.requestFocus(); true }.getOrDefault(false)
+        if (requester == null || !gotFocus) {
             scope.launch {
                 if (index >= 0) groupListState.scrollToItem(index)
                 delay(60)
-                runCatching { requester?.requestFocus() }
+                runCatching { requester?.requestFocus(); true }
             }
         }
     }
@@ -2029,12 +2064,13 @@ private fun TvChannelPanel(
             onToast("这个分组没有频道，已停留在分组栏")
             return
         }
-        if (runCatching { channelTargetFocus.requestFocus() }.isFailure) {
+        // 同 focusGroup：返回 false 也算没拿到焦点，先滚动再延迟重试一次
+        if (!runCatching { channelTargetFocus.requestFocus(); true }.getOrDefault(false)) {
             scope.launch {
                 channelListState.scrollToItem(channelTargetPos)
                 delay(60)
                 // 定位失败也要有反馈，不静默无反应
-                if (runCatching { channelTargetFocus.requestFocus() }.isFailure) {
+                if (!runCatching { channelTargetFocus.requestFocus(); true }.getOrDefault(false)) {
                     onToast("定位频道失败，请用方向键移动选择")
                 }
             }
@@ -2099,10 +2135,17 @@ private fun TvChannelPanel(
             channelListState.scrollToItem(channelTargetPos)
             focusedIndex = visible[channelTargetPos].first
             delay(120)
-            runCatching { channelTargetFocus.requestFocus() }
+            // 返回 false（目标行尚未组合）也延迟重试一次，不只判异常
+            if (!runCatching { channelTargetFocus.requestFocus(); true }.getOrDefault(false)) {
+                delay(120)
+                runCatching { channelTargetFocus.requestFocus(); true }
+            }
         } else {
             delay(120)
-            runCatching { searchFocus.requestFocus() }
+            if (!runCatching { searchFocus.requestFocus(); true }.getOrDefault(false)) {
+                delay(120)
+                runCatching { searchFocus.requestFocus(); true }
+            }
         }
     }
 
@@ -2153,13 +2196,15 @@ private fun TvChannelPanel(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
-                            itemsIndexed(groups, key = { index, group -> "$index-$group" }) { index, group ->
+                            // key 只用分组名：重排/增减时条目身份不随下标变，
+                            // 否则整列重组连带焦点节点一起丢
+                            itemsIndexed(groups, key = { _, group -> group }) { index, group ->
                                 TvGroupItem(
                                     label = group,
                                     count = state.visibleChannels(group).size,
                                     locked = state.lockedGroups.contains(group),
                                     selected = group == selectedGroup && query.isBlank(),
-                                    focusRequester = groupFocusRequesters.getOrNull(index),
+                                    focusRequester = groupFocusRequester(group),
                                     onPreviewKey = groupKeyHandler(index, group),
                                     onFocus = {
                                         onInteraction()
@@ -2859,11 +2904,26 @@ private fun TvEpgGuide(
     val targetPos = channels.indexOfFirst { it.first == state.currentIndex }
         .takeIf { it >= 0 } ?: 0
     val targetChannel = channels.getOrNull(targetPos)?.second
-    val targetHasNow = remember(state.epg, targetChannel?.key) {
-        targetChannel != null &&
-            (state.epg?.schedule(targetChannel, 0)?.any {
-                nowMs in it.startMs until it.stopMs
-            } == true)
+    // 初始焦点目标按所选日期算，不只看今天：
+    // 今天取正在播的节目块；其它天取该天 7 点后第一个节目块
+    // （指南切到其它天默认滚到 7 点，7 点前的块可能被视口裁剪出组合，
+    // 挂上去也拿不到焦点）；都没有则落频道名列。
+    val targetScheduleOnDay = remember(state.epg, targetChannel?.key, selectedOffset) {
+        targetChannel?.let { state.epg?.schedule(it, selectedOffset) } ?: emptyList()
+    }
+    val targetHasFocusProgramme = remember(targetScheduleOnDay, selectedOffset) {
+        if (selectedOffset == 0) {
+            targetScheduleOnDay.any { nowMs in it.startMs until it.stopMs }
+        } else {
+            targetScheduleOnDay.any { (it.startMs - dayStartMs) / 60_000L >= 7 * 60 }
+        }
+    }
+    // 非今天日期的初始焦点节目：该天 7 点后第一个节目块的 startMs
+    val targetDayFirstFocusStartMs = remember(targetScheduleOnDay, selectedOffset) {
+        if (selectedOffset == 0) null
+        else targetScheduleOnDay
+            .filter { (it.startMs - dayStartMs) / 60_000L >= 7 * 60 }
+            .minByOrNull { it.startMs }?.startMs
     }
     // 当天可见频道是否真有节目（EPG 有数据但全在隐藏频道时同样算空）
     val hasProgrammes = remember(channels, selectedOffset, state.epg) {
@@ -3025,7 +3085,7 @@ private fun TvEpgGuide(
                                                 )
                                                 .onFocusChanged { labelFocused = it.isFocused }
                                                 .then(
-                                                    if (pos == targetPos && !targetHasNow) {
+                                                    if (pos == targetPos && !targetHasFocusProgramme) {
                                                         Modifier.focusRequester(initialFocus)
                                                     } else {
                                                         Modifier
@@ -3169,8 +3229,15 @@ private fun TvEpgGuide(
                                                                 }
                                                             }
                                                             .then(
-                                                                if (pos == targetPos && isNow &&
-                                                                    selectedOffset == 0
+                                                                // 今天挂正在播的块；其它天挂 7 点后第一个块，
+                                                                // 旧代码只认 selectedOffset == 0，非今天日期
+                                                                // 没有任何节点挂 initialFocus，焦点直接丢了
+                                                                if (pos == targetPos &&
+                                                                    ((selectedOffset == 0 && isNow) ||
+                                                                        (selectedOffset != 0 &&
+                                                                            programme.startMs ==
+                                                                            targetDayFirstFocusStartMs)
+                                                                    )
                                                                 ) {
                                                                     Modifier.focusRequester(
                                                                         initialFocus

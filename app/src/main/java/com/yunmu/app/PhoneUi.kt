@@ -1,10 +1,8 @@
 package com.yunmu.app
 
-import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
@@ -588,27 +586,17 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
         }
         wasSettingsPin = showSettingsPin
     }
-    // 耳机拔出/蓝牙断开自动暂停（UI 侧注册系统广播；播放器未开 handleAudioBecomingNoisy）
-    DisposableEffect(activity) {
-        val receiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context?, intent: Intent?) {
-                if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
-                    state.player.playWhenReady
-                ) {
-                    state.player.pause()
-                    showToast("耳机已断开，已暂停播放")
-                }
-            }
+    // 覆盖层状态登记给 MainActivity：媒体键换台前查它（PIN/设置/搜索/
+    // 全屏列表/菜单/锁屏提示打开时不换台）
+    DisposableEffect(showLockPin, showSettingsPin, menu, searchOpen, fsListOpen, showUnlock) {
+        activity.overlayOpenProvider = {
+            showLockPin || showSettingsPin || menu != null || searchOpen ||
+                fsListOpen || showUnlock
         }
-        runCatching {
-            ContextCompat.registerReceiver(
-                activity, receiver,
-                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
-        }
-        onDispose { runCatching { activity.unregisterReceiver(receiver) } }
+        onDispose { activity.overlayOpenProvider = null }
     }
+    // 耳机拔出只走 MainActivity 一路广播（AppState.onAudioBecomingNoisy），
+    // 此处不再重复注册，防一次拔出触发两次暂停/两次提示
     // 回看播完提示：监听 STATE_ENDED，仅回看时弹（直播结束不打扰）
     var catchupEnded by remember { mutableStateOf(false) }
     DisposableEffect(state.player) {
@@ -1462,7 +1450,7 @@ private fun PhoneTabContent(
                 val keyboard = LocalSoftwareKeyboardController.current
                 LaunchedEffect(Unit) {
                     delay(80)
-                    runCatching { searchFocus.requestFocus() }
+                    runCatching { searchFocus.requestFocus(); true }
                     keyboard?.show()
                 }
                 OutlinedTextField(
@@ -2804,16 +2792,6 @@ private fun PhoneFullscreen(
             }
         }
 
-        // 全屏回看拖动条（与控制层同显隐，位于底部按钮上方）
-        if (state.isCatchup && showControls && !locked && !listOpen) {
-            CatchupSeekBar(
-                state, onToast,
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .padding(horizontal = 28.dp, vertical = 92.dp),
-                dark = true
-            )
-        }
-
         // 锁屏：只留解锁按钮，点按画面显隐
         if (locked && showUnlock) {
             Column(
@@ -2896,6 +2874,20 @@ private fun PhoneFullscreen(
                 }
             }
         }
+        }
+        // 全屏回看拖动条：必须放在手势层外面（与它平级，后画在上层），
+        // 不在 PhoneGestureLayer 的 content 里。旧位置在手势层内，
+        // 手势层的 detectDragGestures 在父级先消费拖动，Slider 拖不动，
+        // 点按还会同时触发手势层的 onTap 显隐控制层。
+        // 移出来后拖动条区域的指针事件不再进手势层，横拖只动进度；
+        // 与控制层同显隐，位于底部按钮上方。
+        if (state.isCatchup && showControls && !locked && !listOpen) {
+            CatchupSeekBar(
+                state, onToast,
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .padding(horizontal = 28.dp, vertical = 92.dp),
+                dark = true
+            )
         }
     }
 }
@@ -3098,9 +3090,14 @@ private fun PhoneMenuSheet(
 }
 
 @Composable
-private fun MenuOption(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun MenuOption(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
     Row(
-        Modifier.fillMaxWidth().height(52.dp)
+        modifier.fillMaxWidth().height(52.dp)
             .clip(RoundedCornerShape(14.dp))
             .background(if (selected) Yt.Selected else Yt.BtnBg)
             .border(
@@ -3355,6 +3352,14 @@ private fun PhoneChannelMenuDialog(
     onDismiss: () -> Unit
 ) {
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        // 长按菜单初始焦点：打开后落第一项（收藏/取消收藏），
+        // 外接键盘/无障碍不用先摸到焦点，方向键直接能动；
+        // 旧代码没有任何节点可聚焦，键盘用户打开菜单后无处落点
+        val firstOptionFocus = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            delay(80)
+            runCatching { firstOptionFocus.requestFocus() }
+        }
         Column(
             Modifier.fillMaxWidth()
                 .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
@@ -3379,7 +3384,8 @@ private fun PhoneChannelMenuDialog(
             val isFavorite = state.isFavorite(channel)
             MenuOption(
                 if (isFavorite) "取消收藏" else "收藏",
-                selected = isFavorite
+                selected = isFavorite,
+                modifier = Modifier.focusRequester(firstOptionFocus).focusable()
             ) {
                 state.toggleFavorite(channel)
                 onToast(

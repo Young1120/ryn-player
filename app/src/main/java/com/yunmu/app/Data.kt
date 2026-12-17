@@ -6,11 +6,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.IDN
+import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
@@ -79,7 +81,10 @@ data class ParseResult(
     val skippedOther: Int,
     val epgUrl: String? = null,
     /** 自动 EPG 全部候选地址（x-tvg-url 可逗号/分号分隔多个，已过滤私有地址）；epgUrl 为首个 */
-    val epgUrls: List<String> = emptyList()
+    val epgUrls: List<String> = emptyList(),
+    /** 跳过的 rtmps:// 线路数：播放器无 rtmps 支持，解析层直接跳过并计数明示，
+     * 不静默降级成 rtmp（rtmps 降级会把加密流当明文发，既连不上也泄漏意图） */
+    val skippedRtmps: Int = 0
 )
 
 /**
@@ -131,6 +136,49 @@ object UrlSafety {
             a >= 224                                                  // 组播/保留
     }
 
+    /** 主机是否为 IP 字面量（v4 宽松写法或含冒号的 v6），域名返回 false */
+    fun isLiteralIp(rawHost: String): Boolean {
+        val host = rawHost.trim().lowercase(Locale.ROOT).trim('[', ']').trimEnd('.')
+        if (host.isEmpty()) return false
+        if (host.contains(':')) return true
+        return parseIpv4Loose(host) != null
+    }
+
+    /**
+     * 解析出的地址是否为私有/保留地址（DNS 重绑定校验用）：
+     * 回环、链路本地、站点本地、组播、通配地址一律视为私有；
+     * IPv4 映射的 IPv6 地址（::ffff:a.b.c.d）按内嵌的 IPv4 判定，
+     * 否则映射形式的 127.0.0.1 会漏网。
+     */
+    fun isPrivateAddress(address: InetAddress): Boolean {
+        val bytes = address.address
+        // ::ffff:a.b.c.d 映射：取末 4 字节按 IPv4 判定
+        if (bytes.size == 16 && bytes.slice(0..9).all { it == 0.toByte() } &&
+            bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()
+        ) {
+            val v4 = bytes.slice(12..15).map { it.toInt() and 0xFF }
+            return isPrivateHost("${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}")
+        }
+        return address.isLoopbackAddress || address.isLinkLocalAddress ||
+            address.isSiteLocalAddress || address.isMulticastAddress ||
+            address.isAnyLocalAddress
+    }
+
+    /**
+     * 域名解析结果是否全部为公网地址：任一解析地址私有即返回 false；
+     * DNS 解析失败也返回 false（调用方按失败处理，不放行）。
+     * 字面 IP 不走 DNS，直接按 isPrivateHost 判定。
+     */
+    fun resolvedAddressesArePublic(rawHost: String): Boolean {
+        val host = rawHost.trim().lowercase(Locale.ROOT).trim('[', ']').trimEnd('.')
+        if (host.isEmpty()) return false
+        if (isLiteralIp(host)) return !isPrivateHost(host)
+        val addresses = runCatching { InetAddress.getAllByName(host) }.getOrNull()
+            ?: return false
+        if (addresses.isEmpty()) return false
+        return addresses.none { isPrivateAddress(it) }
+    }
+
     /**
      * 宽松解析 IPv4 字面量：点分十进制外，也认单整数、十六进制、八进制写法
      * （2130706433 / 0x7f000001 / 0177.0.0.1 都是 127.0.0.1，浏览器与系统解析器会认）。
@@ -158,14 +206,36 @@ object UrlSafety {
         return IntArray(4) { values[it].toInt() }
     }
 
-    /** 两地址是否同站（同主机或互为子域，按末两段近似注册域） */
+    /**
+     * 两地址是否同站（同主机或互为子域，按注册域判断）。
+     * 末两段近似法会把 github.io / co.uk 这类公共后缀下的不同站
+     * （a.github.io 与 b.github.io）误判为同站，Referer 路径与查询串
+     * （可能带 token）就会被带给第三方；此处用公共后缀表精确算注册域。
+     */
+    private val publicSuffixes = setOf(
+        "github.io", "gitlab.io", "co.uk", "org.uk", "ac.uk", "gov.uk",
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+        "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp",
+        "co.kr", "or.kr", "com.br", "com.mx", "com.tr", "co.in",
+        "pages.dev", "web.app", "firebaseapp.com", "herokuapp.com",
+        "netlify.app", "vercel.app", "onrender.com", "workers.dev"
+    )
+
     fun isSameSite(a: String, b: String): Boolean {
         val ha = runCatching { URL(a.trim()).host }.getOrNull()?.lowercase(Locale.ROOT)
         val hb = runCatching { URL(b.trim()).host }.getOrNull()?.lowercase(Locale.ROOT)
         if (ha.isNullOrBlank() || hb.isNullOrBlank()) return false
         if (ha == hb) return true
-        fun registrable(h: String) = h.split('.').takeLast(2).joinToString(".")
-        return registrable(ha) == registrable(hb)
+        return registrableDomain(ha) == registrableDomain(hb)
+    }
+
+    /** 注册域：公共后缀（如 github.io/co.uk）再往上取一段，普通域取末两段 */
+    fun registrableDomain(host: String): String {
+        val parts = host.lowercase(Locale.ROOT).split('.').filter { it.isNotEmpty() }
+        if (parts.size <= 2) return parts.joinToString(".")
+        val lastTwo = parts.takeLast(2).joinToString(".")
+        return if (lastTwo in publicSuffixes) parts.takeLast(3).joinToString(".")
+        else lastTwo
     }
 
     /**
@@ -198,8 +268,10 @@ object PlaylistParser {
 
     // 属性值兼容双引号、单引号与无引号三种写法（部分源用单引号）
     private val attrRegex = Regex("""([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s,]+))""")
-    // udp/rtp 组播播放器不支持，解析时直接跳过（计入 skippedOther），不浪费切线次数
-    private val allowedSchemes = setOf("http", "https", "rtsp", "rtsps", "rtmp", "rtmps")
+    // udp/rtp 组播播放器不支持，解析时直接跳过（计入 skippedOther），不浪费切线次数；
+    // rtmps 不在其中：播放器无 rtmps 支持，解析时单独计数 skippedRtmps（见 parseM3u/parseTxt），
+    // 不静默降级成 rtmp
+    private val allowedSchemes = setOf("http", "https", "rtsp", "rtsps", "rtmp")
 
     /** pipe 头完整解析结果：纯地址 + 通用请求头表 */
     data class PipeHeaders(val url: String, val headers: Map<String, String>)
@@ -216,7 +288,8 @@ object PlaylistParser {
     )
 
     private fun canonicalHeaderName(raw: String): String? {
-        val key = raw.trim().lowercase(Locale.ROOT)
+        // 头名里的下划线按连字符处理（user_agent 与 user-agent 同义，部分源用下划线写法）
+        val key = raw.trim().lowercase(Locale.ROOT).replace('_', '-')
         knownPipeHeaders[key]?.let { return it }
         if (key.startsWith("x-") && key.all { it.isLetterOrDigit() || it == '-' }) {
             return key.split('-').joinToString("-") { seg ->
@@ -226,48 +299,85 @@ object PlaylistParser {
         return null
     }
 
+    private fun Char.isHexDigit(): Boolean =
+        this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
+
+    /**
+     * 只解 %XX 百分号编码（按 UTF-8 字节），不走 URLDecoder：
+     * URLDecoder 会把 '+' 解成空格，Cookie/token 里合法的 '+' 会被破坏。
+     * 非法 % 序列原样保留。
+     */
+    private fun percentDecode(value: String): String {
+        if ('%' !in value) return value
+        val bytes = ByteArrayOutputStream()
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '%' && i + 2 < value.length &&
+                value[i + 1].isHexDigit() && value[i + 2].isHexDigit()
+            ) {
+                bytes.write(value.substring(i + 1, i + 3).toInt(16))
+                i += 3
+            } else {
+                bytes.write(c.toString().toByteArray(Charsets.UTF_8))
+                i++
+            }
+        }
+        return bytes.toString(Charsets.UTF_8.name())
+    }
+
     /**
      * 解析 pipe 头全部请求头：url|User-Agent=..&Referer=..&Cookie=..&Origin=..&X-Foo=..
-     * pipe 后全是未知参数时不当请求头（避免截断合法地址），原样返回。
-     * Cookie 值可含 &（如 a=1&b=2）：后续不像已知头的片段拼回上一个 Cookie。
+     * 切分只认已知头名：Referer 等 URL 型头值里可含 '&'（如 ?token=a&b=2），
+     * 跟在已知头名之前的 '&' 片段是上一个头值的续段，整段拼回，不中途截断；
+     * 头名里的 '_' 按 '-' 处理；全部是未知参数时剥离 pipe 尾部、不进 URL。
+     * 值只做 %XX 解码，'+' 保持原样（见 percentDecode）。
      */
     fun splitPipeHeadersFull(raw: String): PipeHeaders {
         val pipe = raw.indexOf('|')
         if (pipe <= 0) return PipeHeaders(raw, emptyMap())
         val tail = raw.substring(pipe + 1)
         if (!tail.contains('=')) return PipeHeaders(raw, emptyMap())
-        val headers = LinkedHashMap<String, String>()
+        // 先按已知头名切分、原始值累积，最后统一 % 解码（续段与首段同一编码规则）
+        val rawValues = LinkedHashMap<String, StringBuilder>()
+        var currentName: String? = null
         for (part in tail.split('&')) {
             val eq = part.indexOf('=')
             val name = if (eq > 0) canonicalHeaderName(part.substring(0, eq)) else null
-            if (name == null) {
-                // Cookie 值里的 & 片段拼回；其他未知片段忽略
-                val cookie = headers["Cookie"]
-                if (cookie != null && part.isNotBlank()) headers["Cookie"] = "$cookie&$part"
-                continue
+            if (name != null) {
+                currentName = name
+                // 同名头重复出现时后者覆盖前者（不与前值拼接）
+                rawValues[name] = StringBuilder(part.substring(eq + 1))
+            } else if (currentName != null && part.isNotBlank()) {
+                // 未知片段：上一个头值的续段（含 & 的 URL/查询串），原样拼回
+                rawValues.getValue(currentName).append('&').append(part)
             }
-            val value = runCatching {
-                java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8")
-            }.getOrDefault(part.substring(eq + 1)).trim()
+            // 首个片段就是未知参数：剥离丢弃，不进 URL
+        }
+        val headers = LinkedHashMap<String, String>()
+        rawValues.forEach { (name, rawValue) ->
+            val value = percentDecode(rawValue.toString()).trim()
             if (value.isNotBlank()) headers[name] = value
         }
-        return if (headers.isEmpty()) PipeHeaders(raw, emptyMap())
+        // 全是未知参数：剥离 pipe 尾部，只留纯地址（不把未知参数带进播放 URL）
+        return if (headers.isEmpty()) PipeHeaders(raw.substring(0, pipe), emptyMap())
         else PipeHeaders(raw.substring(0, pipe), headers)
     }
 
     /**
      * 剥离地址尾部的 $备注 后缀（国内源常见：http://.../live.m3u8$央视高清）。
-     * $ 后是中文/空格备注或不含 =、&、? 的短尾巴时剥离；
-     * 查询串里 legit 的 $（如 token=a$b&x=1）保留。
+     * 只截 $ 后不含 '/' 的备注：$ 后带 '/' 的是路径的一部分（如 $token/abc），
+     * 截掉会改写地址本身；查询串里 legit 的 $（如 token=a$b&x=1）同样保留。
      */
     fun stripDollarRemark(url: String): String {
         val dollar = url.indexOf('$')
         if (dollar <= 0) return url
         val tail = url.substring(dollar + 1)
         if (tail.isBlank()) return url.substring(0, dollar)
-        val looksRemark = tail.any { it.code > 127 || it == ' ' } ||
-            (!tail.contains('=') && !tail.contains('&') && !tail.contains('?') &&
-                !tail.contains('/') && !tail.contains('{'))
+        val looksRemark = !tail.contains('/') &&
+            (tail.any { it.code > 127 || it == ' ' } ||
+                (!tail.contains('=') && !tail.contains('&') && !tail.contains('?') &&
+                    !tail.contains('{')))
         return if (looksRemark) url.substring(0, dollar).trimEnd() else url
     }
 
@@ -316,6 +426,9 @@ object PlaylistParser {
         for (part in parts.drop(1)) {
             val seg = part.trim()
             val looksUrl = seg.startsWith("//") ||
+                // rtmps 不在 allowedSchemes（解析层跳过），但多地址分段仍要认出来，
+                // 否则 #rtmps://… 会被当成上一地址的 fragment 粘住、无法单独计数跳过
+                seg.startsWith("rtmps://", true) || seg.startsWith("rtmps:", true) ||
                 allowedSchemes.any { seg.startsWith("$it://", true) || seg.startsWith("$it:", true) }
             if (looksUrl) {
                 if (current.isNotEmpty()) urls += current
@@ -351,6 +464,7 @@ object PlaylistParser {
         val raw = mutableListOf<Channel>()
         var skippedScript = 0
         var skippedOther = 0
+        var skippedRtmps = 0
         var epgUrl: String? = null
         var epgUrls: List<String> = emptyList()
 
@@ -474,6 +588,8 @@ object PlaylistParser {
                         val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
                         when {
                             scheme == "javascript" -> skippedScript++
+                            // rtmps 播放器不支持：单独计数明示，不降级成 rtmp、不计入 Other
+                            scheme == "rtmps" -> skippedRtmps++
                             scheme !in allowedSchemes -> skippedOther++
                             pendingName == null -> skippedOther++
                             else -> {
@@ -502,7 +618,7 @@ object PlaylistParser {
                 }
             }
         }
-        return ParseResult(merge(raw), skippedScript, skippedOther, epgUrl, epgUrls)
+        return ParseResult(merge(raw), skippedScript, skippedOther, epgUrl, epgUrls, skippedRtmps)
     }
 
     /** catchup 类型值：catchup 属性（个别源写 catchup-type）；纯数字值视为天数而非类型 */
@@ -529,6 +645,7 @@ object PlaylistParser {
         val raw = mutableListOf<Channel>()
         var skippedScript = 0
         var skippedOther = 0
+        var skippedRtmps = 0
         var group = "未分组"
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim().trimStart('\uFEFF')
@@ -563,6 +680,8 @@ object PlaylistParser {
                 val scheme = url.substringBefore("://", "").lowercase(Locale.ROOT)
                 when {
                     scheme == "javascript" -> skippedScript++
+                    // rtmps 播放器不支持：单独计数明示，不降级成 rtmp
+                    scheme == "rtmps" -> skippedRtmps++
                     scheme !in allowedSchemes -> skippedOther++
                     else -> ch.lines += StreamLine(
                         url,
@@ -575,7 +694,7 @@ object PlaylistParser {
             }
             if (ch.lines.isNotEmpty()) raw += ch
         }
-        return ParseResult(merge(raw), skippedScript, skippedOther)
+        return ParseResult(merge(raw), skippedScript, skippedOther, skippedRtmps = skippedRtmps)
     }
 
     private fun parseAttrs(line: String): Map<String, String> =
@@ -622,19 +741,29 @@ object PlaylistParser {
                     mergedChannel.lines += line
                 } else {
                     val old = mergedChannel.lines[dupIndex]
+                    // 同 URL 线路合并请求头：后到优先（后到的源/行声明覆盖先到的），
+                    // UA/Referer 同理；回看信息仍先到优先（后到缺失时不覆盖已有声明）
                     mergedChannel.lines[dupIndex] = old.copy(
-                        userAgent = old.userAgent ?: line.userAgent,
-                        referer = old.referer ?: line.referer,
+                        userAgent = line.userAgent ?: old.userAgent,
+                        referer = line.referer ?: old.referer,
                         catchupDays = if (old.catchupDays > 0) old.catchupDays else line.catchupDays,
                         catchupSource = old.catchupSource ?: line.catchupSource,
                         catchupType = old.catchupType ?: line.catchupType,
-                        headers = line.headers + old.headers
+                        headers = old.headers + line.headers
                     )
                 }
             }
         }
         return map.values.toList()
     }
+
+    /**
+     * 跨源合并入口：复用源内合并逻辑 merge——同名频道合并线路时，
+     * 后到的源补齐先到缺失的 tvg-id、台标、分组（不丢弃），同 URL 线路合并
+     * 请求头与回看信息（后到头优先）。调用方把多源解析结果的频道一次性
+     * 拼成一个列表传入即可；不要在各源内先 merge 再丢信息地二次合并。
+     */
+    fun mergeCrossSource(channels: List<Channel>): List<Channel> = merge(channels)
 }
 
 /** EPG 节目 */
@@ -1035,6 +1164,27 @@ class Store(context: Context) {
         get() = prefs.getString("epg_auto_source", "") ?: ""
         set(v) = prefs.edit().putString("epg_auto_source", v).apply()
 
+    /**
+     * 自动采用的 EPG 地址列表（JSON 数组存 epg_auto_urls，不拼逗号）：
+     * 逗号拼串再 split 会误切地址本身含逗号的查询串，且与订阅声明的多地址
+     * 语义不一致；调用方直接取列表传 Fetcher.fetchEpgFromCandidates。
+     * epgAutoUrl（单地址旧键）保留作兼容，写入时两者互不覆盖，读用方优先读列表。
+     */
+    var epgAutoUrls: List<String>
+        get() = runCatching {
+            val raw = prefs.getString("epg_auto_urls", null) ?: return emptyList()
+            val arr = JSONArray(raw)
+            (0 until arr.length())
+                .mapNotNull { arr.optString(it).trim().takeIf { s -> s.isNotEmpty() } }
+        }.getOrDefault(emptyList())
+        set(v) {
+            val arr = JSONArray()
+            v.map { it.trim() }
+                .filter { it.isNotEmpty() && UrlSafety.isPublicHttpUrl(it) }
+                .distinct().forEach { arr.put(it) }
+            prefs.edit().putString("epg_auto_urls", arr.toString()).apply()
+        }
+
     /** EPG 原文缓存（按地址分文件）：打开先用缓存，后台更新，断网也能看节目单 */
     fun readEpgCache(url: String): String? = readCache("epg:$url")
 
@@ -1365,20 +1515,15 @@ class Store(context: Context) {
                 ?.readText(Charsets.UTF_8)
 
     /**
-     * 写缓存前先解析校验防毒化：订阅文本解析出频道数 >0、EPG 解析出节目数 >0 才落盘。
-     * 服务器返回验证码页/错误页（HTTP 200 但内容不是订阅）时不覆盖好缓存。
+     * 写缓存前先解析校验防毒化：服务器返回验证码页/错误页（HTTP 200 但内容不是订阅）
+     * 时不覆盖好缓存。校验按内容形态放行，不只看解析计数：
+     * 合法小订阅可能只有 1 个频道、合法 EPG 可能窗口内暂无节目（全在 8 天外），
+     * 这类内容解析计数为 0 也不能当毒化丢弃。
      * 返回是否已写入。
      */
     fun writeCache(url: String, text: String): Boolean {
         if (text.isBlank()) return false
-        val valid = runCatching {
-            if (url.startsWith("epg:")) {
-                Fetcher.parseEpgText(text).programmeCount > 0
-            } else {
-                PlaylistParser.parse(text).channels.isNotEmpty()
-            }
-        }.getOrDefault(false)
-        if (!valid) return false
+        if (!looksLikeValidContent(url, text)) return false
         return runCatching {
             val target = cacheFile(url)
             // 原子写：先写临时文件再 rename，进程被杀/断电不留半截缓存
@@ -1393,6 +1538,32 @@ class Store(context: Context) {
             true
         }.getOrDefault(false)
     }
+
+    /**
+     * 缓存内容合法性判定（防毒化校验）：
+     * - EPG：解析出节目即合法；无节目时含 <tv>/<programme> 结构也放行
+     *   （合法 EPG 可能窗口内暂无节目），其余拒绝；
+     * - 订阅：解析出频道即合法；无频道时 #EXTM3U 空源放行（合法空订阅），
+     *   TXT 单行「名,地址」形态放行（合法小订阅可能只有一行），其余拒绝
+     *   （验证码页/错误页 HTML 含尖括号，不会误判为 TXT 行）。
+     */
+    private fun looksLikeValidContent(url: String, text: String): Boolean = runCatching {
+        if (url.startsWith("epg:")) {
+            if (Fetcher.parseEpgText(text).programmeCount > 0) return@runCatching true
+            val head = text.take(4096)
+            head.contains("<tv", ignoreCase = true) &&
+                head.contains("<programme", ignoreCase = true)
+        } else {
+            if (PlaylistParser.parse(text).channels.isNotEmpty()) return@runCatching true
+            if (text.trimStart().startsWith("#EXTM3U")) return@runCatching true
+            text.lineSequence().any { line ->
+                val l = line.trim()
+                !l.startsWith("#") && !l.contains('<') && !l.contains('>') &&
+                    l.contains(",") &&
+                    listOf("http://", "https://", "rtsp://", "rtmp://").any { l.contains(it) }
+            }
+        }
+    }.getOrDefault(false)
 
     /** 删除某地址的缓存（新旧命名都删）；删源时调用 */
     fun deleteCache(url: String) {
@@ -1494,12 +1665,19 @@ object Fetcher {
     private const val MIN_CANDIDATE_BUDGET_MS = 6_000L
     private const val MAX_BYTES = 30 * 1024 * 1024
 
+    /**
+     * 拉取订阅文本。allowPrivate=false（默认）：严格模式，订阅带来的地址只许公网，
+     * 字面私有 IP 与解析到私有 IP 的域名（DNS 重绑定）一律拒绝；
+     * allowPrivate=true：用户手动添加的源放行私有地址（家里 NAS/局域网源是合法用法），
+     * 调用方须在手动添加入口传 true 并向用户提示。本地文件源不走网络，不受此限。
+     */
     fun fetchText(
         url: String,
         userAgent: String,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        allowPrivate: Boolean = false
     ): String {
-        val result = fetchBytesWithFallback(url, userAgent, headers)
+        val result = fetchBytesWithFallback(url, userAgent, headers, allowPrivate)
         return decodeTextBytes(result.bytes, result.contentType)
     }
 
@@ -1507,34 +1685,79 @@ object Fetcher {
     fun fetchTextWithHeaders(
         url: String,
         userAgent: String,
-        headers: Map<String, String>
-    ): String = fetchText(url, userAgent, headers)
+        headers: Map<String, String>,
+        allowPrivate: Boolean = false
+    ): String = fetchText(url, userAgent, headers, allowPrivate)
 
     /** 拉取 EPG 原文（解压后文本），供解析与本地缓存共用；同样走镜像兜底 */
-    fun fetchEpgText(url: String, userAgent: String): String {
-        val result = fetchBytesWithFallback(url, userAgent, emptyMap())
+    fun fetchEpgText(
+        url: String,
+        userAgent: String,
+        allowPrivate: Boolean = false
+    ): String {
+        val result = fetchBytesWithFallback(url, userAgent, emptyMap(), allowPrivate)
         return decodeTextBytes(result.bytes, result.contentType)
     }
 
     /**
      * 拉取 EPG 原始字节（已解压、未转码）：直接喂 XML 解析器，
      * 由解析器按 XML 声明的 encoding 解码，GBK 声明的 EPG 不会乱码。
-     * allowPrivate=false 时拒绝私有地址（自动采用的 EPG 用）；手动地址默认放行。
+     * allowPrivate=false（默认）时拒绝私有地址（自动采用的 EPG 用）；手动地址传 true 放行。
      */
     fun fetchEpgBytes(
         url: String,
         userAgent: String,
-        allowPrivate: Boolean = true
+        allowPrivate: Boolean = false
     ): ByteArray {
         if (!allowPrivate && !UrlSafety.isPublicHttpUrl(url)) {
             throw IllegalStateException("EPG 地址指向私有网络，已拒绝自动拉取")
         }
-        return fetchBytesWithFallback(url, userAgent, emptyMap()).bytes
+        return fetchBytesWithFallback(url, userAgent, emptyMap(), allowPrivate).bytes
     }
 
     /** 拉取并直接解析 EPG（原始字节喂解析器） */
-    fun fetchEpgData(url: String, userAgent: String, allowPrivate: Boolean = true): EpgData =
+    fun fetchEpgData(
+        url: String,
+        userAgent: String,
+        allowPrivate: Boolean = false
+    ): EpgData =
         EpgParser.parse(ByteArrayInputStream(fetchEpgBytes(url, userAgent, allowPrivate)))
+
+    /**
+     * 播放/回看/台标地址的目标校验入口（供播放器、回看构造、图片加载等
+     * 不走 Fetcher 拉取的调用方统一校验）：默认严格模式，域名解析到私有 IP
+     * 即拒绝（DNS 重绑定防护）；用户手动填写的地址调用方传 allowPrivate=true。
+     * 只做校验不发请求，抛 IllegalStateException/UnknownHostException 说明拒绝原因。
+     */
+    fun validateTargetUrl(url: String, allowPrivate: Boolean = false) {
+        checkTargetPublic(url, allowPrivate)
+    }
+
+    /**
+     * 目标地址公网校验：字面私有 IP 直接拒绝；域名解析后逐个地址校验，
+     * 任一解析地址私有即拒绝（防 DNS 重绑定：首次解析公网、连接时解析内网）。
+     * allowPrivate=true 时跳过全部校验（手动地址）。注意：解析结果只在校验
+     * 瞬间有效，连接层仍可能再次解析，属 TOCTOU 残留风险，已在注释中明示，
+     * 彻底防住需连接层按校验过的 IP 直连，本文件不改连接层实现。
+     */
+    private fun checkTargetPublic(url: String, allowPrivate: Boolean) {
+        if (allowPrivate) return
+        val trimmed = url.trim()
+        val scheme = trimmed.substringBefore("://", "").lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") return // 非 http(s) 不在此校验
+        val host = runCatching { URL(trimmed).host }.getOrNull()
+            ?.lowercase(Locale.ROOT)?.trim('[', ']')?.trimEnd('.')
+            ?: throw IllegalStateException("地址格式错误，已拒绝：$trimmed")
+        if (!UrlSafety.isPublicHttpUrl(trimmed)) {
+            throw IllegalStateException("地址指向私有网络，已拒绝：$host")
+        }
+        if (UrlSafety.isLiteralIp(host)) return // 字面 IP 上一步已校验
+        val addresses = runCatching { InetAddress.getAllByName(host) }.getOrNull()
+            ?: throw UnknownHostException("DNS 解析失败：$host")
+        if (addresses.any { UrlSafety.isPrivateAddress(it) }) {
+            throw IllegalStateException("域名解析到私有地址，已拒绝（DNS 重绑定防护）：$host")
+        }
+    }
 
     /**
      * 自动 EPG 多地址轮试：按声明顺序逐个拉取，首个解析出节目（>0）的胜出，
@@ -1578,7 +1801,8 @@ object Fetcher {
     private fun fetchBytesWithFallback(
         url: String,
         userAgent: String,
-        headers: Map<String, String>
+        headers: Map<String, String>,
+        allowPrivate: Boolean = false
     ): FetchResult {
         val trimmed = url.trim()
         val scheme = trimmed.substringBefore("://", "").lowercase(Locale.ROOT)
@@ -1607,7 +1831,7 @@ object Fetcher {
             val host = runCatching { URL(candidate).host }.getOrDefault(candidate)
             if (host !in triedHosts) triedHosts += host
             try {
-                return fetchOnce(candidate, userAgent, headers, candidateDeadline)
+                return fetchOnce(candidate, userAgent, headers, candidateDeadline, allowPrivate)
             } catch (e: HttpStatusException) {
                 // HTTP 状态错误：镜像可能仍有缓存，继续试下一个；无镜像不重试 4xx/5xx
                 lastError = e
@@ -1633,16 +1857,20 @@ object Fetcher {
         url: String,
         userAgent: String,
         headers: Map<String, String>,
-        deadline: Long = Long.MAX_VALUE
+        deadline: Long = Long.MAX_VALUE,
+        allowPrivate: Boolean = false
     ): FetchResult {
         fun checkDeadline() {
             if (System.currentTimeMillis() >= deadline) {
                 throw SocketTimeoutException("拉取超过总时限")
             }
         }
-        // 手动跟随重定向（最多 5 次）：HttpURLConnection 不跟 http↔https 跨协议跳转
+        // 手动跟随重定向（最多 5 次）：HttpURLConnection 不跟 http↔https 跨协议跳转。
+        // 每一跳打开连接前都校验解析 IP：重定向到私有地址/解析到内网的域名
+        // （DNS 重绑定）直接拒绝，不等读到响应体。
         var current = encodeUrlForFetch(url)
         var currentHeaders = sanitizeHeadersForTarget(headers, current)
+        checkTargetPublic(current, allowPrivate)
         var conn = open(current, userAgent, currentHeaders, deadline)
         var redirects = 0
         val visited = mutableSetOf(current)
@@ -1669,6 +1897,8 @@ object Fetcher {
                     currentHeaders = emptyMap()
                 }
                 current = nextUrl
+                // 重定向后的新目标同样先校验解析 IP 再连接
+                checkTargetPublic(current, allowPrivate)
                 conn = open(current, userAgent, currentHeaders, deadline)
                 continue
             }
@@ -1760,7 +1990,12 @@ object Fetcher {
 
     /**
      * 文本解码顺序：BOM → Content-Type charset → XML 声明 encoding →
-     * UTF-8 严格解码 → 失败回退 GBK（国内源/EPG 常见 GBK 编码）。
+     * UTF-8 严格解码 → 启发式回退（见下）。
+     * 启发式回退：UTF-8 严格失败不再整文件重解为 GBK（整文件重解会把原文
+     * 已是 UTF-8 的中文段也搅成乱码）。先用 REPLACE 解一次 UTF-8：坏字节
+     * 很少（替换符 <2%）时原文就是 UTF-8、只是个别字节损坏，直接保留
+     * REPLACE 结果；否则再试 GBK 严格解码，取两者中可打印中文占比更高者，
+     * GBK 不占优时仍保留 UTF-8 的 REPLACE 结果。
      */
     fun decodeTextBytes(bytes: ByteArray, contentType: String?): String {
         if (bytes.isEmpty()) return ""
@@ -1786,9 +2021,43 @@ object Fetcher {
             }
         }
         decodeStrict(bytes, Charsets.UTF_8)?.let { return it }
-        // UTF-8 严格失败：GBK 回退（GB18030 为超集，Android 自带）
-        return runCatching { String(bytes, Charset.forName("GB18030")) }
-            .getOrElse { String(bytes, Charsets.UTF_8) }
+        // UTF-8 严格失败：启发式判定，不整文件重解
+        val utf8Lossy = decodeWithReplace(bytes, Charsets.UTF_8)
+        val replacementRatio =
+            utf8Lossy.count { it == '\uFFFD' }.toDouble() / maxOf(utf8Lossy.length, 1)
+        if (replacementRatio < 0.02) return utf8Lossy
+        val gbk = runCatching {
+            decodeStrict(bytes, Charset.forName("GB18030"))
+        }.getOrNull()
+        if (gbk != null && chinesePrintableRatio(gbk) >= chinesePrintableRatio(utf8Lossy)) {
+            return gbk
+        }
+        return utf8Lossy
+    }
+
+    /** REPLACE 容错解码：坏字节/不可映射字符用 U+FFFD 替换，不抛错、不丢其余内容 */
+    private fun decodeWithReplace(bytes: ByteArray, charset: Charset): String = runCatching {
+        charset.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+            .decode(ByteBuffer.wrap(bytes)).toString()
+    }.getOrDefault(String(bytes, Charsets.UTF_8))
+
+    /**
+     * 可打印中文占比：CJK 字符数 / 全部非空白字符数。
+     * GBK 与 UTF-8 容错结果二选一时用：中文占比高者更可能是正确解码。
+     */
+    private fun chinesePrintableRatio(text: String): Double {
+        var total = 0
+        var cjk = 0
+        for (ch in text) {
+            if (ch.isWhitespace() || ch == '\uFFFD') continue
+            total++
+            if (ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF' ||
+                ch in '\uF900'..'\uFAFF'
+            ) cjk++
+        }
+        return if (total == 0) 0.0 else cjk.toDouble() / total
     }
 
     private fun charsetFor(name: String): Charset? {

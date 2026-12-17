@@ -50,6 +50,125 @@ object AutoSwitchPolicy {
 }
 
 /**
+ * 加载错误重试策略（起播与播放中分片刷新区别对待）：
+ * 起播 fast-fail：还没出过画面就加载失败，不在单条线路上重试耗时间，
+ * 立刻报错走自动切线；播放中分片刷新失败则多给几次重试（网络抖动常见），
+ * 指数退避封顶 5 秒。AppState 的 fastFailPolicy 接线时按 hasBeenReady
+ * 取 maxRetries/retryDelayMsFor，不要起播与播放中用同一重试次数。
+ */
+object LoadErrorPolicy {
+    /** 起播最大重试次数：0 次，失败即切线/报错 */
+    const val STARTUP_MAX_RETRIES = 0
+
+    /** 播放中分片刷新最大重试次数 */
+    const val IN_PLAY_MAX_RETRIES = 3
+
+    /** 播放中重试基础延迟 1 秒，指数退避 */
+    const val IN_PLAY_BASE_DELAY_MS = 1_000L
+
+    /** 播放中重试延迟封顶 5 秒 */
+    const val IN_PLAY_MAX_DELAY_MS = 5_000L
+
+    /** 该状态下的最大重试次数（hasBeenReady=false 即起播） */
+    fun maxRetries(hasBeenReady: Boolean): Int =
+        if (hasBeenReady) IN_PLAY_MAX_RETRIES else STARTUP_MAX_RETRIES
+
+    /**
+     * 第 errorCount 次失败后的重试延迟：起播 0（不重试）；
+     * 播放中 1s/2s/4s 指数退避、封顶 5s。errorCount 从 0 计。
+     */
+    fun retryDelayMsFor(errorCount: Int, hasBeenReady: Boolean): Long {
+        if (!hasBeenReady) return 0L
+        var delay = IN_PLAY_BASE_DELAY_MS
+        repeat(errorCount.coerceAtLeast(0)) {
+            delay = minOf(delay * 2, IN_PLAY_MAX_DELAY_MS)
+        }
+        return delay
+    }
+}
+
+/**
+ * 直播窗口过期（BEHIND_LIVE_WINDOW）处理策略：
+ * 同线 seek 到直播边缘重同步，不换线（换线也解决不了窗口问题）；
+ * 重同步带退避、超限才切线/报错；点播型 HLS 不走这套逻辑；
+ * 重同步期间起播超时计时暂停（否则重同步本身会被起播超时打断切线）。
+ * AppState 接线：onPlayerError 的重同步分支按 shouldResync 判定、
+ * 用 resyncBackoffMs(attempt) 延迟重试，重同步期间取消/暂停 startupJob。
+ */
+object LiveWindowPolicy {
+    /** 同线重同步最多次数，超限才切线/报错 */
+    const val MAX_RESYNC_ATTEMPTS = 3
+
+    /** 直播窗口过短阈值：窗口小于 10 秒时 behind-live 几乎必然，
+     * 应先重同步而非切线（切线换到同样短窗口的源也一样过期） */
+    const val MIN_LIVE_WINDOW_MS = 10_000L
+
+    /** 第 attempt 次重同步前的退避（attempt 从 0 计）：0s/2s/5s */
+    fun resyncBackoffMs(attempt: Int): Long = when (attempt.coerceAtLeast(0)) {
+        0 -> 0L
+        1 -> 2_000L
+        else -> 5_000L
+    }
+
+    /**
+     * 是否按直播窗口过期走同线重同步：回看与点播型 HLS 不参与
+     * （点播没有直播窗口，BEHIND_LIVE_WINDOW 在其上是误报）；
+     * 重同步次数未超限才继续。
+     */
+    fun shouldResync(
+        isBehindLiveWindow: Boolean,
+        isCatchup: Boolean,
+        isVod: Boolean,
+        resyncCount: Int
+    ): Boolean =
+        isBehindLiveWindow && !isCatchup && !isVod && resyncCount < MAX_RESYNC_ATTEMPTS
+
+    /**
+     * 是否点播型 HLS：含 #EXT-X-ENDLIST（已播完的完整列表）或
+     * #EXT-X-PLAYLIST-TYPE:VOD 即点播，无直播窗口概念。
+     */
+    fun isVodPlaylist(playlistText: String): Boolean {
+        val upper = playlistText.uppercase()
+        return "#EXT-X-ENDLIST" in upper || "#EXT-X-PLAYLIST-TYPE:VOD" in upper
+    }
+
+    /** 直播窗口长度：#EXTINF 时长之和（毫秒）；无 EXTINF 返回 0 */
+    fun liveWindowMs(playlistText: String): Long {
+        var totalMs = 0L
+        Regex("""#EXTINF:([0-9]+(?:\.[0-9]+)?)""").findAll(playlistText).forEach { m ->
+            totalMs += ((m.groupValues[1].toDoubleOrNull() ?: 0.0) * 1000).toLong()
+        }
+        return totalMs
+    }
+
+    /** 窗口是否过短（有窗口但小于阈值）：过短先重同步，不直接切线 */
+    fun isWindowTooShort(windowMs: Long): Boolean =
+        windowMs in 1 until MIN_LIVE_WINDOW_MS
+
+    /** 重同步期间起播超时计时是否暂停：重同步中暂停，不暂停会被超时打断 */
+    fun startupTimerPaused(resyncing: Boolean): Boolean = resyncing
+}
+
+/**
+ * RTSP 传输回落：默认 RTP over TCP（UDP 在多数家庭网络/NAT 下丢包花屏
+ * 甚至连不上）；TCP 的 SETUP/连接失败后回落 UDP 一次，UDP 再失败不再重试。
+ * AppState 接线：rtsp 分支首次 setForceUseRtpTcp(true)，失败且
+ * fallbackAfterFailure(TCP) 非空时用 UDP（setForceUseRtpTcp(false)）同线重试一次。
+ */
+object RtspPolicy {
+    enum class Transport { TCP, UDP }
+
+    /** 某传输方式失败后的回落：TCP→UDP 一次；UDP 失败返回 null（不再重试） */
+    fun fallbackAfterFailure(tried: Transport): Transport? = when (tried) {
+        Transport.TCP -> Transport.UDP
+        Transport.UDP -> null
+    }
+
+    /** 该传输方式是否强制 RTP over TCP（供 RtspMediaSource.Factory 传参） */
+    fun forceTcp(transport: Transport): Boolean = transport == Transport.TCP
+}
+
+/**
  * 播放地址格式推断（v0.5.4 真机「一直播放失败」审计）：
  * 很多直播地址没有 .m3u8 后缀（如芒果 TV 的 .../HNWS... 路径，实测为 HLS），
  * MediaItem 不设 mimeType 时 ExoPlayer 按后缀推断会误判为普通文件流而解析失败。
@@ -69,7 +188,11 @@ object PlaybackUrls {
 
     fun isRtsp(url: String): Boolean = schemeOf(url) in setOf("rtsp", "rtsps")
 
-    fun isRtmp(url: String): Boolean = schemeOf(url) in setOf("rtmp", "rtmps")
+    fun isRtmp(url: String): Boolean = schemeOf(url) == "rtmp"
+
+    /** rtmps：播放器不支持，解析层已跳过并计数（见 PlaylistParser.skippedRtmps），
+     * 此处单独识别出来供播放前拦截提示，不静默当 rtmp 播 */
+    fun isRtmps(url: String): Boolean = schemeOf(url) == "rtmps"
 
     /** 是否需要 RTSP 数据源（rtsp/rtsps，含 TLS 的 rtsps） */
     fun needsRtspDataSource(url: String): Boolean = isRtsp(url)
@@ -88,13 +211,14 @@ object PlaybackUrls {
      * - 明确后缀（.m3u8/.mpd/.ism）：该格式在前，普通流兜底；
      * - 普通流后缀（.ts/.mp4 等）：普通流在前，不再误试 HLS；
      * - http(s) 无后缀：HLS 在前（IPTV 多数如此），普通流兜底；
-     * - rtsp/rtsps/rtmp/rtmps/udp/rtp：只给 null（走对应数据源，不设 mime）。
+     * - rtsp/rtsps/rtmp/udp/rtp：只给 null（走对应数据源，不设 mime）；
+     * - rtmps 同样只给 [null]（解析层已跳过，这里是手动地址的兜底，不降级 rtmp）。
      */
     fun mimeCandidates(url: String): List<String?> {
         val lower = url.trim().lowercase()
         val path = lower.substringBefore('?').substringBefore('#')
         return when {
-            isRtsp(url) || isRtmp(url) ||
+            isRtsp(url) || isRtmp(url) || isRtmps(url) ||
                 lower.startsWith("udp://") || lower.startsWith("rtp://") -> listOf(null)
             path.endsWith(".m3u8") || path.endsWith(".m3u") ||
                 path.contains(".m3u8/") -> listOf(MIME_HLS, null)

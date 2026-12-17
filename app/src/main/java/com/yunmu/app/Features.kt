@@ -85,9 +85,11 @@ object Catchup {
         val endSec = stopMs / 1000
         result = result
             .replace("\${start}", startSec.toString())
+            .replace("{start}", startSec.toString())
             .replace("\${end}", endSec.toString())
             .replace("{end}", endSec.toString())
             .replace("\${stop}", endSec.toString())
+            .replace("{stop}", endSec.toString())
             .replace("{utc}", startSec.toString())
             .replace("{timestamp}", startSec.toString())
             .replace("{durationMin}", durationMin.toString())
@@ -340,13 +342,14 @@ object UpdateCheck {
     /**
      * 发布页/下载地址域名白名单：只允许 github.com 及其子域的 https 地址。
      * version.json 在镜像 CDN 上，内容被篡改时也不能把用户引到第三方下载页。
+     * 注意：githubusercontent.com 不再放行——它只是文件托管域，不是发布页，
+     * 之前放行会让篡改的 version.json 把用户引到任意托管文件当“下载地址”。
      */
     fun isAllowedReleaseUrl(url: String): Boolean {
         val parsed = runCatching { java.net.URL(url.trim()) }.getOrNull() ?: return false
         if (parsed.protocol != "https") return false
         val host = parsed.host.lowercase(Locale.ROOT)
-        return host == "github.com" || host.endsWith(".github.com") ||
-            host == "githubusercontent.com" || host.endsWith(".githubusercontent.com")
+        return host == "github.com" || host.endsWith(".github.com")
     }
 
     /** 是否为降级（目标版本低于当前）：更新检查永不提示/接受降级 */

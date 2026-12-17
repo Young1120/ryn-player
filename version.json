@@ -1,6 +1,6 @@
 {
-  "version": "0.5.19",
-  "name": "云幕直播 v0.5.19",
-  "notes": "彻底审计一次性修复：家长锁验PIN、失败卡遥控、缓存防毒化、GBK源、冻结看门狗等。",
+  "version": "1.0.0",
+  "name": "云幕直播 v1.0.0",
+  "notes": "1.0.0 正式版：全面审计修复，家长锁、隐私防护、播放兼容与焦点交互已加固。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }

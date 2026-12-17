@@ -12,6 +12,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -95,6 +96,9 @@ class AppState(
         private set
     var epgUrlOrigin by mutableStateOf("未设置")
         private set
+    /** 自动采用的 EPG 地址因指向私有网络被拒（设置页提示手动填写） */
+    var epgPrivateBlocked by mutableStateOf(false)
+        private set
 
     /** 一条可选音轨/字幕轨 */
     data class TrackOption(
@@ -164,10 +168,12 @@ class AppState(
     private var pendingUnlockAction: (() -> Unit)? = null
     /** 退后台时刻（elapsedRealtime）；0 = 未在后台。超时回前台重新上锁 */
     private var backgroundedAtElapsed = 0L
+    /** 系统选择器/分享/浏览器等外跳前置位：本次退后台不计家长锁重锁计时（见 markExternalUiOpened） */
+    @Volatile private var suppressRelockOnce = false
     /** 当前是否在前台：后台不自动切线/切解码/重连，避免后台唤醒播放 */
     @Volatile private var inForeground = true
-    /** PIN 冷却截止（elapsedRealtime 口径，改系统时间绕不过；进程重启后失效，
-     *  失败次数仍存 Store，重启后输错一次即重新进入冷却判定） */
+    /** PIN 冷却截止（elapsedRealtime 口径，改系统时间绕不过；落盘见 Store.pinLockUntilMs，
+     *  进程重启后 init 按剩余墙钟恢复，见 restorePinCooldown） */
     @Volatile private var pinLockUntilElapsed = 0L
 
     // ---- 回看 ----
@@ -258,11 +264,15 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "0.5.19"
+        const val CURRENT_VERSION = "1.0.0"
         /** 启用订阅源上限：超过只加载前 50 个（防误导入海量源拖垮刷新） */
         const val MAX_SOURCES = 50
         /** 节目预约上限 */
         const val MAX_REMINDERS = 100
+        /** PIN 连续输错几次进入冷却 */
+        const val PIN_MAX_FAILS = 5
+        /** PIN 冷却时长 */
+        const val PIN_COOLDOWN_MS = 60_000L
         /** 退后台超过此时长回前台，家长锁重新上锁 */
         const val RELOCK_AFTER_BACKGROUND_MS = 5 * 60_000L
         /** 画面冻结判定：位置连续这么久不推进视为卡顿 */
@@ -271,12 +281,21 @@ class AppState(
         private const val MAX_CONCURRENT_FETCH = 4
     }
 
-    /** 快速失败的加载错误策略：重试 1 次、重试间隔封顶 1 秒，
-     *  死线路尽快报错触发自动切线，不在单条线路上耗几十秒 */
-    private val fastFailPolicy = object : DefaultLoadErrorHandlingPolicy(1) {
+    /** 加载错误策略接线 LoadErrorPolicy：起播（hasBeenReady=false）0 次重试
+     * 立刻报错走自动切线；播放中分片刷新最多 3 次、指数退避封顶 5 秒。
+     * 注意：DefaultLoadErrorHandlingPolicy 的最小重试次数由基类决定，
+     * getRetryDelayMsFor 按 hasBeenReady 区分延迟，起播返回 0 不等待。 */
+    private val fastFailPolicy = object : DefaultLoadErrorHandlingPolicy(
+        LoadErrorPolicy.IN_PLAY_MAX_RETRIES
+    ) {
         override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
-            minOf(super.getRetryDelayMsFor(loadErrorInfo), 1_000L)
+            LoadErrorPolicy.retryDelayMsFor(
+                loadErrorInfo.errorCount, hasBeenReady
+            )
     }
+    /** RTSP 当前传输方式（默认 TCP，失败后按 RtspPolicy 回落 UDP 一次） */
+    private var rtspTransport = RtspPolicy.Transport.TCP
+    private var rtspFallbackTried = false
 
     // ---- 自动切换线路状态 ----
     /** 本轮（同一频道）已试过的线路，全部试过后停在失败卡片 */
@@ -293,6 +312,12 @@ class AppState(
     private var mimeChainIndex = 0
     /** 直播窗口过期同线重同步次数（成功出画面后清零），超限才切线/报错 */
     private var behindLiveResyncCount = 0
+    /** BEHIND_LIVE_WINDOW 重同步进行中：起播超时/卡顿计时暂停，不在重同步期间切线 */
+    @Volatile private var liveResyncInProgress = false
+    /** 重同步协程（带退避延迟）；新起播/取消自动任务时取消，防旧重同步 seek 到新节目 */
+    private var resyncJob: Job? = null
+    /** 最近一次 AppState 主动 seek 的宽限截止（elapsedRealtime）：看门狗在此期间不计冻结 */
+    private var seekGraceUntilElapsed = 0L
     /** 回看是否已自动重连过一次 */
     private var catchupRetryTried = false
     /** 关自动切线时卡顿提示是否已弹过（本次缓冲只弹一次） */
@@ -315,6 +340,8 @@ class AppState(
         stableJob?.cancel(); stableJob = null
         freezeJob?.cancel(); freezeJob = null
         audioCheckJob?.cancel(); audioCheckJob = null
+        resyncJob?.cancel(); resyncJob = null
+        liveResyncInProgress = false
     }
 
     /** 是否允许自动动作（切线/重连/切解码）：用户已暂停或 App 在后台时不唤醒播放 */
@@ -323,7 +350,7 @@ class AppState(
     /**
      * 画面冻结看门狗：READY 且用户意图播放、非缓冲时每 2 秒采样播放位置，
      * 连续 6 秒不推进（解码器假死/流停了但不断开）按卡顿处理。
-     * 暂停、缓冲、后台、报错状态不采样，避免误判。
+     * 暂停、缓冲、后台、报错、重同步、seek 期间不采样，避免误判。
      */
     private fun startFreezeWatchdog() {
         freezeJob?.cancel()
@@ -333,6 +360,7 @@ class AppState(
             while (true) {
                 delay(2_000)
                 if (!canAutoAct() || buffering || playError != null ||
+                    liveResyncInProgress ||
                     player.playbackState != Player.STATE_READY
                 ) {
                     lastPos = -1L; frozenMs = 0L
@@ -341,6 +369,14 @@ class AppState(
                 val pos = player.currentPosition
                 // 位置恒为 0 的流（个别 RTSP/无时间戳源）无法判断冻结，不误杀
                 if (pos <= 0L) { lastPos = pos; frozenMs = 0L; continue }
+                // seek 宽限期（AppState 主动 seek 后 5 秒内位置未推进也正常）与位置回跳
+                // （快退/回看 seek/重同步 seek 到边缘）都不计冻结，防 seek 被误杀
+                if (SystemClock.elapsedRealtime() < seekGraceUntilElapsed) {
+                    lastPos = pos; frozenMs = 0L; continue
+                }
+                if (lastPos >= 0 && pos < lastPos) {
+                    lastPos = pos; frozenMs = 0L; continue
+                }
                 if (lastPos >= 0 && pos <= lastPos + 250) {
                     frozenMs += 2_000
                 } else {
@@ -491,6 +527,22 @@ class AppState(
         }
     }
 
+    /** 当前是否直播流：直播才有直播窗口可追；点播型 HLS 时长确定，不走重同步 */
+    private fun isLiveStream(): Boolean {
+        if (player.duration != C.TIME_UNSET && player.duration > 0) return false
+        return runCatching { player.isCurrentMediaItemLive }
+            .getOrDefault(player.duration == C.TIME_UNSET)
+    }
+
+    /** 当前直播窗口长度（毫秒）；取不到返回 TIME_UNSET */
+    private fun liveWindowDurationMs(): Long = runCatching {
+        val timeline = player.currentTimeline
+        if (timeline.isEmpty) return@runCatching C.TIME_UNSET
+        val window = Timeline.Window()
+        timeline.getWindow(player.currentMediaItemIndex, window)
+        window.durationMs
+    }.getOrDefault(C.TIME_UNSET)
+
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
             buffering = state == Player.STATE_BUFFERING
@@ -499,6 +551,7 @@ class AppState(
                     playError = null
                     hasBeenReady = true
                     behindLiveResyncCount = 0
+                    liveResyncInProgress = false
                     stallNoticeShown = false
                     if (isCatchup) catchupStatus = null
                     startupJob?.cancel(); startupJob = null
@@ -507,7 +560,8 @@ class AppState(
                     scheduleNoAudioCheck()
                 }
                 Player.STATE_BUFFERING -> {
-                    if (hasBeenReady && canAutoAct()) {
+                    // 重同步期间不按卡顿排 stallJob：位置本来就没推进，等重同步超时兜底判定
+                    if (hasBeenReady && !liveResyncInProgress && canAutoAct()) {
                         when {
                             isCatchup -> {
                                 // 回看持续缓冲：重连一次，再不行提示（不切直播）
@@ -620,38 +674,89 @@ class AppState(
             val host = PlaybackUrls.hostOf(currentPlayUrl)
             val reason = playbackErrorReason(error)
             cancelAutoJobs()
-            // 直播窗口过期：同线 seek 到直播边缘重同步，不换线（换线也解决不了窗口问题）；
-            // 重同步 3 次仍失败才走切线/报错。暂停/后台不唤醒，直接报错等用户操作。
+            // 直播窗口过期：只对直播流同线 seek 到直播边缘重同步，不换线
+            // （换线也解决不了窗口问题）；重同步 3 次仍失败才走切线/报错。
+            // 暂停/后台不唤醒，直接走通用失败处理（只报错不切线）。
             if (!isCatchup &&
-                error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW &&
-                canAutoAct() && behindLiveResyncCount < 3
+                error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
             ) {
-                behindLiveResyncCount++
-                playError = null
-                buffering = true
-                hasBeenReady = false
-                notifySwitch("直播窗口已过期，正在重新同步…")
-                runCatching {
-                    player.seekToDefaultPosition()
-                    player.prepare()
-                    player.play()
-                }.onFailure {
+                // 点播型 HLS（有确定时长/不是直播流）没有直播窗口可追：不重同步、不切线，
+                // 只报错等用户重试/手动切线，防把点播内容误判成直播断流换线。
+                if (!isLiveStream()) {
+                    liveResyncInProgress = false
                     buffering = false
-                    playError = "播放失败：直播窗口过期且重同步失败，可重试或手动切线路"
+                    playError = "播放失败：内容已超出可播范围，可重试或手动切线路"
+                    return
                 }
-                startFreezeWatchdog()
-                // 重同步超时兜底：10 秒仍不出画面则切线/报错，不无限转圈
-                val event = playEvent
-                startupJob = scope.launch {
-                    delay(AutoSwitchPolicy.STARTUP_TIMEOUT_MS)
-                    if (event == playEvent && !hasBeenReady && playError == null &&
-                        canAutoAct() && !autoSwitchToNext("直播重同步超时")
-                    ) {
-                        buffering = false
-                        playError = "播放失败：直播窗口过期且重同步超时，可重试或手动切线路"
+                // 窗口长度判定：直播窗口短于起播超时（10 秒）属于退化窗口，
+                // seek 到边缘会立刻再次过期，重同步无意义，直接走切线/报错。
+                val windowMs = liveWindowDurationMs()
+                val shortWindow = windowMs != C.TIME_UNSET &&
+                    windowMs in 1 until AutoSwitchPolicy.STARTUP_TIMEOUT_MS
+                // 统一走 LiveWindowPolicy：次数上限、退避、窗口过短判定都在策略里，
+                // AppState 不再手写 3 次/退避毫秒数（与 AutoSwitch.kt 重复定义已删）
+                val shouldResync = LiveWindowPolicy.shouldResync(
+                    isBehindLiveWindow = true, isCatchup = isCatchup,
+                    isVod = !isLiveStream(), resyncCount = behindLiveResyncCount
+                )
+                if (canAutoAct() && shouldResync && !shortWindow) {
+                    behindLiveResyncCount++
+                    liveResyncInProgress = true
+                    playError = null
+                    buffering = true
+                    hasBeenReady = false
+                    // 退避按策略（0s/2s/5s），窗口偏短（<15 秒）再多等 2 秒，
+                    // 避免立刻再次过期；退避期间起播超时不计时（计时从 seek 完成后再起）。
+                    val backoffMs = LiveWindowPolicy.resyncBackoffMs(behindLiveResyncCount - 1) +
+                        if (windowMs != C.TIME_UNSET && windowMs < 15_000L) 2_000L else 0L
+                    notifySwitch("直播窗口已过期，正在重新同步…")
+                    resyncJob?.cancel()
+                    val event = playEvent
+                    resyncJob = scope.launch {
+                        delay(backoffMs)
+                        if (event != playEvent || !liveResyncInProgress ||
+                            !canAutoAct()
+                        ) {
+                            liveResyncInProgress = false
+                            // 同一节目且只是用户暂停/退后台：不等重同步了，清掉转圈状态；
+                            // 已换台时新起播自己管 buffering，别动
+                            if (event == playEvent && !canAutoAct()) buffering = false
+                            return@launch
+                        }
+                        seekGraceUntilElapsed =
+                            SystemClock.elapsedRealtime() + 5_000L
+                        val seekOk = runCatching {
+                            player.seekToDefaultPosition()
+                            player.prepare()
+                            player.play()
+                        }.isSuccess
+                        if (!seekOk) {
+                            liveResyncInProgress = false
+                            buffering = false
+                            playError = "播放失败：直播窗口过期且重同步失败，可重试或手动切线路"
+                            return@launch
+                        }
+                        startFreezeWatchdog()
+                        // 重同步超时兜底：seek 完成后再等 10 秒仍不出画面才切线/报错，
+                        // 退避等待时间不计入，不无限转圈
+                        startupJob?.cancel()
+                        startupJob = scope.launch {
+                            delay(AutoSwitchPolicy.STARTUP_TIMEOUT_MS)
+                            if (event == playEvent && liveResyncInProgress &&
+                                !hasBeenReady && playError == null && canAutoAct() &&
+                                !autoSwitchToNext("直播重同步超时")
+                            ) {
+                                liveResyncInProgress = false
+                                buffering = false
+                                playError = "播放失败：直播窗口过期且重同步超时，可重试或手动切线路"
+                            }
+                        }
                     }
+                    return
                 }
-                return
+                // 重同步次数用完/窗口过短/暂停后台：清重同步标记，走下面的通用失败处理
+                // （自动切线或报错；暂停/后台时 autoSwitchToNext 内部因 canAutoAct 拒绝）。
+                liveResyncInProgress = false
             }
             // 格式误判兜底：沿 mime 候选链换下一种格式同线重试
             // （无后缀地址 HLS/DASH/普通流都有可能；同线纠错，关自动切线也执行）
@@ -670,6 +775,23 @@ class AppState(
                     mimeChainOverride = mimeChain,
                     mimeChainIndexOverride = mimeChainIndex + 1)
                 return
+            }
+            // RTSP 传输回落：TCP 失败后按 RtspPolicy 用 UDP 同线重试一次，
+            // UDP 再失败才走通用失败处理（不再重试）
+            if (PlaybackUrls.isRtsp(currentPlayUrl) && !isCatchup &&
+                !rtspFallbackTried
+            ) {
+                val fallback = RtspPolicy.fallbackAfterFailure(rtspTransport)
+                if (fallback != null && canAutoAct()) {
+                    rtspFallbackTried = true
+                    rtspTransport = fallback
+                    notifySwitch("RTSP 连接失败，换 UDP 传输重试…")
+                    playUrl(currentIndex, currentLine, currentPlayUrl, catchupProgramme,
+                        auto = true, keepTried = true,
+                        mimeChainOverride = mimeChain,
+                        mimeChainIndexOverride = mimeChainIndex)
+                    return
+                }
             }
             // 回看失败：同回看 URL 重连一次，再失败报错（不切直播）
             if (isCatchup) {
@@ -722,6 +844,7 @@ class AppState(
     }
 
     init {
+        restorePinCooldown()
         player.addListener(listener)
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
     }
@@ -798,13 +921,28 @@ class AppState(
     /** 从 Store 重读预约并重启提醒任务（备份恢复后也走这里同步） */
     fun loadReminders() {
         val now = System.currentTimeMillis()
-        // 去重（同频道同时刻只留一条）+ 按开始时间排序 + 上限截断，防备份导入海量预约
-        reminders = store.loadReminders()
+        // 去重（同频道同时刻只留一条）+ 按开始时间排序 + 上限截断，防备份导入海量预约；
+        // 按开始时间升序取前 MAX_REMINDERS 条，丢弃的是最晚的
+        val valid = store.loadReminders()
             .map { Reminder(it.channelKey, it.channelName, it.title, it.startMs) }
             .filter { it.startMs > now - 60_000 }
             .distinctBy { it.channelKey to it.startMs }
             .sortedBy { it.startMs }
-            .take(MAX_REMINDERS)
+        val kept = valid.take(MAX_REMINDERS)
+        if (valid.size > kept.size) {
+            // 超限截断要落盘回 Store：只提示不保存的话下次启动还会再提示一次；
+            // Store 自身上限是 200（Data.kt），AppState 侧统一按 100 截断
+            store.saveReminders(kept.map {
+                ReminderRecord(it.channelKey, it.channelName, it.title, it.startMs)
+            })
+            reminders = kept
+            notifySwitch(
+                "预约超过上限 $MAX_REMINDERS 条，已保留最早的 $MAX_REMINDERS 条，" +
+                    "丢弃最晚的 ${valid.size - kept.size} 条"
+            )
+        } else {
+            reminders = kept
+        }
         reminderJob?.cancel()
         reminderJob = scope.launch {
             while (true) {
@@ -992,6 +1130,17 @@ class AppState(
      * 由 UI 重读 Store 生效（不在 AppState 持有）。
      */
     fun applyRestoredBackup() {
+        // 备份恢复的订阅超上限：只留前 50 个并提示（与 loadAll 的加载上限一致，
+        // 否则设置页存 50+ 但实际只加载前 50 个，显示与加载对不上；
+        // Backup.import 本身不限量，截断只能在 AppState 侧做）
+        val restoredSources = store.loadSources()
+        if (restoredSources.size > MAX_SOURCES) {
+            store.saveSources(restoredSources.take(MAX_SOURCES))
+            notifySwitch(
+                "备份含 ${restoredSources.size} 个订阅源，超过上限 $MAX_SOURCES 个，" +
+                    "仅恢复前 $MAX_SOURCES 个"
+            )
+        }
         val storedFavorites = store.loadStringSet("favorites")
         val restoredOrder = store.loadFavoriteOrder()
         favorites.clear()
@@ -1148,9 +1297,24 @@ class AppState(
         store.pinLockUntilMs = 0
     }
 
-    // PIN 尝试冷却：连续错 5 次锁定 60 秒。冷却截止用 elapsedRealtime 计时，
-    // 改系统时间绕不过；失败次数存 Store 防重启清零（重启后冷却本身失效，
-    // 但次数保留，再错一次即重新冷却）。旧版 pinLockUntilMs（墙钟）不再使用。
+    // PIN 尝试冷却：连续错 PIN_MAX_FAILS 次锁定 PIN_COOLDOWN_MS。
+    // 冷却截止双份记：内存用 elapsedRealtime（改系统时间绕不过），同时落盘到
+    // Store.pinLockUntilMs（墙钟，进程被杀/重启后 init 按剩余墙钟恢复冷却）；
+    // 墙钟本身可被改系统时间绕过，这是落盘恢复的已知代价，进程活着时以 elapsed 为准。
+    // 失败次数存 Store，触发冷却时不清零：冷却结束后下次再错立即重新冷却。
+    /** 启动/重建时从 Store 恢复未过期的冷却（已过期则清掉落盘的截止时间） */
+    private fun restorePinCooldown() {
+        val untilWall = store.pinLockUntilMs
+        if (untilWall <= 0L) return
+        val remainWall = untilWall - System.currentTimeMillis()
+        if (remainWall > 0) {
+            pinLockUntilElapsed = SystemClock.elapsedRealtime() + remainWall
+        } else {
+            store.pinLockUntilMs = 0
+            pinLockUntilElapsed = 0L
+        }
+    }
+
     /** 剩余锁定秒数，0 表示未锁定 */
     fun pinLockRemainingSec(): Int {
         val remain = pinLockUntilElapsed - SystemClock.elapsedRealtime()
@@ -1168,11 +1332,17 @@ class AppState(
             store.pinFailCount = 0
             store.pinLockUntilMs = 0
             pinLockUntilElapsed = 0L
+            // 旧版单轮哈希：验证通过后就地升级为 v2 慢哈希（同盐重算，升级失败不影响本次解锁）
+            if (!store.pinHash.startsWith("v2:")) {
+                runCatching { store.savePin(store.pinSalt, PinLock.hash(pin, store.pinSalt)) }
+            }
         } else {
             val fails = store.pinFailCount + 1
-            if (fails >= 5) {
-                store.pinFailCount = 0
-                pinLockUntilElapsed = SystemClock.elapsedRealtime() + 60_000
+            if (fails >= PIN_MAX_FAILS) {
+                // 触发冷却不清零失败次数：冷却结束后下次再错立即重新冷却，不给 5 次新额度
+                store.pinFailCount = fails
+                pinLockUntilElapsed = SystemClock.elapsedRealtime() + PIN_COOLDOWN_MS
+                store.pinLockUntilMs = System.currentTimeMillis() + PIN_COOLDOWN_MS
             } else {
                 store.pinFailCount = fails
             }
@@ -1191,6 +1361,8 @@ class AppState(
             action()
             return true
         }
+        // 单槽位待解锁请求：已有请求在等 PIN 时不覆盖，先到的优先（后到的丢弃，不弹新 PIN 框）
+        if (pendingUnlockAction != null) return false
         pendingUnlockLabel = label
         pendingUnlockAction = action
         lockRequestEvent++
@@ -1230,12 +1402,27 @@ class AppState(
     }
 
     /**
+     * 打开系统选择器/分享面板/浏览器等外部界面前调用（MainActivity onStop 的 suppressPip
+     * 处、或设置页 suppressPip() 处顺带调用）：标记本次离开是外跳，下一次 onAppBackground
+     * 不计家长锁重锁超时；回前台时标记自动清除，只生效一次。
+     * 注意：只改 AppState.kt 的本次任务未动调用点，接线见上——不接线时本标记永不置位，
+     * 退后台仍按原有 5 分钟规则重锁。
+     */
+    fun markExternalUiOpened() {
+        suppressRelockOnce = true
+    }
+
+    /**
      * 退后台记录（MainActivity onStop 调用）：停看门狗，后台不自动动作。
      * recordRelockTimer=false 用于画中画（仍在看，不计家长锁超时）。
+     * markExternalUiOpened 置位时同样不计超时：用户只是在挑文件/分享/看下载页，
+     * 不是离开 App，不应回来就被重锁。
      */
     fun onAppBackground(recordRelockTimer: Boolean = true) {
         inForeground = false
-        if (recordRelockTimer) {
+        if (suppressRelockOnce) {
+            suppressRelockOnce = false
+        } else if (recordRelockTimer) {
             backgroundedAtElapsed = SystemClock.elapsedRealtime()
         }
         freezeJob?.cancel(); freezeJob = null
@@ -1250,6 +1437,7 @@ class AppState(
      */
     fun onAppForeground(): Boolean {
         inForeground = true
+        suppressRelockOnce = false
         val awayMs = if (backgroundedAtElapsed > 0)
             SystemClock.elapsedRealtime() - backgroundedAtElapsed else 0L
         backgroundedAtElapsed = 0L
@@ -1339,6 +1527,8 @@ class AppState(
      */
     private fun interceptIfLocked(channel: Channel, programme: Programme? = null): Boolean {
         if (!isLocked(channel)) return false
+        // 单槽位待解锁请求：已有请求在等 PIN 时不覆盖，先到的优先；本次拦截仍返回 true
+        if (pendingUnlockAction != null) return true
         pendingLockChannel = channel
         pendingLockProgramme = programme
         pendingUnlockLabel = if (programme != null)
@@ -1352,11 +1542,18 @@ class AppState(
     }
 
     /** 兼容旧 UI：PIN 校验通过后调用，解锁并播放被拦截的频道（或回看节目）。
-     *  新 UI 请直接用 verifyPinAndRun(pin) 一步完成。 */
-    fun unlockAndPlayPending() {
-        sessionUnlocked = true
+     *  只认已验过 PIN 的状态：verifyPin 通过后 sessionUnlocked 为 true 才执行；
+     *  未验 PIN 直接调这里不再自动解锁（旧实现无条件置 sessionUnlocked=true 是绕过）。
+     *  新 UI 请直接用 verifyPinAndRun(pin) 或 unlockAndPlayPending(pin) 一步完成。
+     *  返回是否执行了待解锁动作。 */
+    fun unlockAndPlayPending(): Boolean {
+        if (!sessionUnlocked) return false
         runPendingUnlock()
+        return true
     }
+
+    /** 一步完成：验 PIN，成功则执行待解锁动作；PIN 错或冷却中返回 false 不执行 */
+    fun unlockAndPlayPending(pin: String): Boolean = verifyPinAndRun(pin)
 
     /** 兼容旧 UI：取消 PIN 输入时调用，清掉待播记录 */
     fun cancelPendingLock() {
@@ -1431,9 +1628,11 @@ class AppState(
         return if (generation == searchGeneration.get()) hits else emptyList()
     }
 
+    /** 自动检查更新开关：打开当次立即检查一次（静默：无新版不打扰，有新版才提示） */
     fun updateAutoCheckUpdate(enabled: Boolean) {
         autoCheckUpdateEnabled = enabled
         store.autoCheckUpdate = enabled
+        if (enabled) checkForUpdate(silent = true)
     }
 
     /**
@@ -1520,6 +1719,22 @@ class AppState(
         if (ch.lines.isEmpty()) return
         val safeLine = lineIndex.coerceIn(0, ch.lines.lastIndex)
         val line = ch.lines[safeLine]
+        // rtmps 线路：播放器不支持，解析层已跳过；手动地址/回看拼出的 rtmps
+        // 到这里拦截并明示，不静默降级成 rtmp（加密流当明文发既连不上也泄漏意图）
+        if (PlaybackUrls.isRtmps(url)) {
+            buffering = false
+            playError = "该线路为 rtmps 加密流，当前播放器不支持，请换线路或换源"
+            notifySwitch("rtmps 线路播放器不支持，已跳过")
+            return
+        }
+        // 起播前校验播放目标：订阅带来的线路地址只许公网（防 DNS 重绑定/SSRF），
+        // 私有/解析到内网的地址拒绝播放并明示；校验失败不建播放器
+        runCatching { Fetcher.validateTargetUrl(url) }.onFailure { e ->
+            buffering = false
+            playError = "播放失败：${e.message ?: "地址校验未通过"}"
+            notifySwitch("该线路地址被拒绝：${e.message ?: "校验未通过"}")
+            return
+        }
         catchupProgramme = catchup
         if (catchup == null) catchupStatus = null
         cancelAutoJobs()
@@ -1535,8 +1750,14 @@ class AppState(
             reconnectTried = false
             catchupRetryTried = false
         }
+        // 新起播（换台/手动切线）重置 RTSP 回落状态，从 TCP 重新开始
+        if (!auto) {
+            rtspTransport = RtspPolicy.Transport.TCP
+            rtspFallbackTried = false
+        }
         triedLines += safeLine
         hasBeenReady = false
+        liveResyncInProgress = false
         currentIndex = channelIndex
         currentLine = safeLine
         // 正在播快照：刷新移除频道后仍可显示/恢复下标
@@ -1580,7 +1801,8 @@ class AppState(
         val scheme = android.net.Uri.parse(url).scheme?.lowercase()
         val mediaSource = when (scheme) {
             "rtsp", "rtsps" -> RtspMediaSource.Factory()
-                .setForceUseRtpTcp(true)
+                // 传输方式按 RtspPolicy：首次 TCP，失败回落后 UDP 再试一次
+                .setForceUseRtpTcp(RtspPolicy.forceTcp(rtspTransport))
                 .setUserAgent(ua)
                 .setTimeoutMs(10_000)
                 .setLoadErrorHandlingPolicy(fastFailPolicy)
@@ -1613,7 +1835,8 @@ class AppState(
         startupJob = scope.launch {
             delay(AutoSwitchPolicy.STARTUP_TIMEOUT_MS)
             if (event != playEvent || currentIndex != idx || currentLine != ln ||
-                hasBeenReady || playError != null || !canAutoAct()
+                hasBeenReady || playError != null || !canAutoAct() ||
+                liveResyncInProgress
             ) return@launch
             when {
                 catchup != null -> {
@@ -1901,72 +2124,54 @@ class AppState(
     }
 
     /**
-     * 同名频道合并（线性时间版）：用 key->频道 与 key->已见线路 URL 集两张表，
-     * 避免逐个频道重建 known 集的 O(k²)；调用方在后台线程执行。
-     * 保留先出现频道的分组/台标，线路按 URL 去重保序。
+     * 同名频道合并：改调 PlaylistParser.mergeCrossSource（源内合并逻辑，
+     * 线性时间、同名补 tvg-id/台标/分组、同 URL 线路合并请求头与回看信息），
+     * 不再另维护一份合并实现（两份实现会漂移丢信息）；调用方在后台线程执行。
      */
-    private fun mergeChannelsFast(all: List<Channel>): List<Channel> {
-        val byKey = LinkedHashMap<String, Channel>()
-        val seenUrls = HashMap<String, HashSet<String>>()
-        for (ch in all) {
-            val existing = byKey[ch.key]
-            if (existing == null) {
-                val copy = Channel(
-                    name = ch.name, group = ch.group, logo = ch.logo,
-                    tvgId = ch.tvgId, lines = mutableListOf()
-                )
-                val seen = HashSet<String>()
-                for (line in ch.lines) {
-                    if (seen.add(line.url)) copy.lines += line
-                }
-                byKey[ch.key] = copy
-                seenUrls[ch.key] = seen
-            } else {
-                val seen = seenUrls.getValue(ch.key)
-                for (line in ch.lines) {
-                    if (seen.add(line.url)) existing.lines += line
-                }
-            }
-        }
-        return byKey.values.toList()
-    }
+    private fun mergeChannelsFast(all: List<Channel>): List<Channel> =
+        PlaylistParser.mergeCrossSource(all)
 
     /**
-     * 解析实际使用的 EPG 地址：手动填写优先；手动为空且自动采用开启时，
+     * 解析实际使用的 EPG 地址列表：手动填写优先；手动为空且自动采用开启时，
      * 用订阅 m3u 头 x-tvg-url/url-tvg（本次解析到的优先，其次上次记住的）。
+     * 列表直接存取（Store.epgAutoUrls），不再逗号拼串再 split——地址本身
+     * 查询串里可能含逗号，拼串会误切。
      */
-    private fun resolveEpgUrl(autoCandidate: Pair<String, String>?): String {
+    private fun resolveEpgUrl(autoCandidate: Pair<List<String>, String>?): List<String> {
         val manual = store.epgUrl.trim()
         if (manual.isNotBlank()) {
             epgUrlInUse = manual
             epgUrlOrigin = "手动填写"
-            return manual
+            return listOf(manual)
         }
         if (store.epgAutoEnabled) {
-            val auto = autoCandidate ?: store.epgAutoUrl.trim()
-                .takeIf { it.isNotBlank() }?.let { it to store.epgAutoSource }
+            val auto = autoCandidate ?: store.epgAutoUrls
+                .takeIf { it.isNotEmpty() }?.let { it to store.epgAutoSource }
+                ?: store.epgAutoUrl.trim()
+                    .takeIf { it.isNotBlank() }?.let { listOf(it) to store.epgAutoSource }
             if (auto != null) {
-                epgUrlInUse = auto.first.substringBefore(",")
+                epgUrlInUse = auto.first.first()
                 epgUrlOrigin = "自动采用自订阅「${auto.second}」"
                 return auto.first
             }
         }
         epgUrlInUse = ""
         epgUrlOrigin = if (store.epgAutoEnabled) "未设置（订阅未带 EPG 地址）" else "未设置（自动采用已关闭）"
-        return ""
+        return emptyList()
     }
 
     /** EPG 缓存先行：先解析本地缓存出节目单，再后台拉新版写回缓存；断网保留缓存。 */
     private var lastEpgUrl: String = ""
 
     private suspend fun loadEpg(
-        autoCandidate: Pair<String, String>?,
+        autoCandidate: Pair<List<String>, String>?,
         refreshNetwork: Boolean,
         generation: Int
     ) {
         if (!isCurrentGeneration(generation)) return
-        val url = resolveEpgUrl(autoCandidate)
-        if (url.isBlank()) {
+        val urls = resolveEpgUrl(autoCandidate)
+        val url = urls.firstOrNull() ?: ""
+        if (urls.isEmpty()) {
             epg = null
             lastEpgUrl = ""
             return
@@ -1990,8 +2195,9 @@ class AppState(
             // 多地址轮试（自动采用可声明多个），原始字节喂解析器按 XML 声明解码；
             // 手动填写的地址允许私有网络，自动采用的拒绝私有 IP
             val isManual = store.epgUrl.trim().isNotBlank()
-            val candidates = url.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            val candidates = urls
             var parsed: EpgData? = null
+            var anyPrivateBlocked = false
             for (candidateUrl in candidates) {
                 try {
                     val bytes = withContext(Dispatchers.IO) {
@@ -2019,9 +2225,12 @@ class AppState(
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    // 私有地址被拒记下来，设置页提示用户手动填写（手动地址允许私有）
+                    if ((e.message ?: "").contains("私有")) anyPrivateBlocked = true
                     // 单个地址失败继续试下一个
                 }
             }
+            epgPrivateBlocked = anyPrivateBlocked && parsed == null
             // 旧刷新的 EPG 不覆盖新刷新的节目单
             if (parsed != null && isCurrentGeneration(generation)) epg = parsed
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -2090,7 +2299,7 @@ class AppState(
         noSources = false
         loadFailed = false
         var skipped = 0
-        var autoEpg: Pair<String, String>? = null
+        var autoEpg: Pair<List<String>, String>? = null
         val errors = java.util.Collections.synchronizedList(mutableListOf<String>())
 
         // 先用缓存（本地文件源直接读文件）快速出画面；单源缓存损坏只跳过该源。
@@ -2114,11 +2323,13 @@ class AppState(
             }
         }
         var merged: List<Channel> = emptyList()
+        var skippedRtmpsTotal = 0
         if (cachedResults.isNotEmpty()) {
             skipped = cachedResults.sumOf { it.second.skippedScript }
+            skippedRtmpsTotal = cachedResults.sumOf { it.second.skippedRtmps }
             autoEpg = cachedResults.firstNotNullOfOrNull { (src, result) ->
                 result.epgUrls.filter { it.isNotBlank() }
-                    .takeIf { it.isNotEmpty() }?.let { it.joinToString(",") to src.name }
+                    .takeIf { it.isNotEmpty() }?.let { it to src.name }
             }
             merged = withContext(Dispatchers.Default) {
                 mergeChannelsFast(cachedResults.flatMap { it.second.channels })
@@ -2166,7 +2377,13 @@ class AppState(
                                     store.readLocalSource(src.url)
                                         ?: throw IllegalStateException("本地文件不存在")
                                 } else {
-                                    Fetcher.fetchText(src.url, store.globalUserAgent).also {
+                                    // 订阅源是用户手动添加的（家里 NAS/局域网源合法），
+                                    // 传 allowPrivate=true 放行私有地址；订阅内嵌的
+                                    // 线路/EPG/台标仍走严格校验（见 playUrl/loadEpg）
+                                    Fetcher.fetchText(
+                                        src.url, store.globalUserAgent,
+                                        allowPrivate = true
+                                    ).also {
                                         store.writeCache(src.url, it)
                                     }
                                 }
@@ -2188,12 +2405,13 @@ class AppState(
         if (!isCurrentGeneration(generation)) return
         val freshResults = results.filterNotNull()
         val freshSkipped = freshResults.sumOf { it.second.skippedScript }
+        skippedRtmpsTotal = freshResults.sumOf { it.second.skippedRtmps }
         val perSourceCounts = freshResults.map { (src, result) ->
             "${src.name} ${result.channels.size} 个"
         }
         val freshAutoEpg = freshResults.firstNotNullOfOrNull { (src, result) ->
             result.epgUrls.filter { it.isNotBlank() }
-                .takeIf { it.isNotEmpty() }?.let { it.joinToString(",") to src.name }
+                .takeIf { it.isNotEmpty() }?.let { it to src.name }
         }
         val fresh = if (freshResults.isEmpty()) emptyList()
         else withContext(Dispatchers.Default) {
@@ -2240,6 +2458,7 @@ class AppState(
                     append("；启用订阅超过 $MAX_SOURCES 个，仅加载前 $MAX_SOURCES 个")
                 }
                 if (skipped > 0) append("，跳过 $skipped 条脚本频道（javascript://）")
+                if (skippedRtmpsTotal > 0) append("，跳过 $skippedRtmpsTotal 条 rtmps 线路（播放器不支持）")
                 if (errors.isNotEmpty()) append("；部分源失败：${errors.joinToString("；")}")
                 if (droppedLegacy > 0) append("；旧版账号登录订阅已不支持，请改用 m3u 地址重新添加")
             }
@@ -2258,10 +2477,13 @@ class AppState(
         // 记住自动采用的 EPG 地址，下次打开（哪怕订阅缓存未解析出）也能先用
         val candidate = freshAutoEpg ?: autoEpg
         if (candidate != null) {
-            store.epgAutoUrl = candidate.first.substringBefore(",")
+            // 列表与单地址旧键都写：列表是现行读用方，旧键留作兼容
+            store.epgAutoUrls = candidate.first
+            store.epgAutoUrl = candidate.first.firstOrNull() ?: ""
             store.epgAutoSource = candidate.second
         } else if (fresh.isNotEmpty()) {
             // 新订阅不带 EPG 地址：清掉旧源记住的自动 EPG，避免节目单还是旧源的
+            store.epgAutoUrls = emptyList()
             store.epgAutoUrl = ""
             store.epgAutoSource = ""
         }

@@ -297,8 +297,15 @@ class SettingsForm(
             return
         }
         if (value != epgUrl) textDirty = true
+        // 改节目单地址时清旧地址的缓存：旧缓存以旧地址为 key，
+        // 不清会一直占着 files/cache，变成孤儿缓存
+        val oldUrl = store.epgUrl.trim()
+        val newUrl = value.trim()
+        if (oldUrl.isNotBlank() && oldUrl != newUrl) {
+            runCatching { store.deleteCache("epg:$oldUrl") }
+        }
         epgUrl = value
-        store.epgUrl = value.trim()
+        store.epgUrl = newUrl
         baseEpgUrl = store.epgUrl
     }
 
@@ -342,7 +349,20 @@ class SettingsForm(
         }
         if (notify && textDirty) onSourcesChanged()
         textDirty = false
+        // 日常清理孤儿缓存：删源/改地址等路径漏掉的旧缓存（及写缓存残留的 .tmp）
+        // 在退出设置/保存并刷新时顺手清掉，只保留现存订阅与 EPG 地址对应的缓存
+        pruneOrphanCaches()
         resetBaseline()
+    }
+
+    /** 清理不被现存订阅/EPG 引用的孤儿缓存；失败静默跳过，不影响保存 */
+    private fun pruneOrphanCaches() {
+        runCatching {
+            val keep = sources.map { it.url }.toMutableSet()
+            if (store.epgUrl.isNotBlank()) keep += "epg:" + store.epgUrl
+            if (store.epgAutoUrl.isNotBlank()) keep += "epg:" + store.epgAutoUrl
+            store.pruneOrphanCaches(keep)
+        }
     }
 }
 
@@ -365,8 +385,12 @@ private fun YtTextField(
         val boxFocus = remember { FocusRequester() }
         var wasEditing by remember { mutableStateOf(false) }
         LaunchedEffect(editing) {
-            // 编辑弹窗关闭后焦点回到原输入框，不丢到分类栏
-            if (!editing && wasEditing) runCatching { boxFocus.requestFocus() }
+            // 编辑弹窗关闭后焦点回到原输入框，不丢到分类栏；
+            // 等一拍再要焦点：弹窗组合刚拆除时立即要焦点会被拆除中的弹窗抢走落空
+            if (!editing && wasEditing) {
+                delay(60)
+                runCatching { boxFocus.requestFocus() }
+            }
             wasEditing = editing
         }
         val shape = RoundedCornerShape(14.dp)
@@ -397,7 +421,12 @@ private fun YtTextField(
             // 外部变更（备份恢复）同步了表单值时，草稿跟随，不把旧值写回
             LaunchedEffect(value) { draft = value }
             val fieldFocus = remember { FocusRequester() }
-            LaunchedEffect(Unit) { fieldFocus.requestFocus() }
+            // 弹窗刚出现时输入法/布局还没稳，等一拍再要焦点，否则焦点可能落空；
+            // 焦点目标若已被拆除时 requestFocus 可能抛异常，兜底吞掉不崩
+            LaunchedEffect(Unit) {
+                delay(80)
+                runCatching { fieldFocus.requestFocus() }
+            }
             androidx.compose.ui.window.Dialog(
                 onDismissRequest = { editing = false },
                 properties = androidx.compose.ui.window.DialogProperties(
@@ -486,7 +515,9 @@ private fun suppressPip(context: android.content.Context) {
         if (ctx is MainActivity) break
         ctx = ctx.baseContext
     }
-    (ctx as? MainActivity)?.suppressPip = true
+    // 顺带标记外跳：本次退后台不计家长锁重锁计时（挑文件/分享/看下载页
+    // 不是离开 App，回来不应被重锁）；MainActivity.onStop 也会再调一次
+    (ctx as? MainActivity)?.let { it.suppressPip = true; it.markExternalUiOpened() }
 }
 
 @Composable
@@ -531,6 +562,8 @@ private fun SourceRow(
         )
         // 按订阅地址+名称记确认状态：删一条后列表移位不会串到下一条误删
         var confirmDelete by rememberSaveable(source.url, source.name) { mutableStateOf(false) }
+        // 确认删除态时返回键先取消确认（不直接退出设置页），防误触返回丢了整页位置
+        BackHandler(enabled = confirmDelete) { confirmDelete = false }
         if (confirmDelete) {
             YtSecondaryButton(
                 onClick = onDelete, shape = RoundedCornerShape(12.dp),
@@ -619,6 +652,19 @@ private fun AboutBlock(state: AppState, big: Boolean, version: String = AppState
     }
 }
 
+/** 发布页白名单（展示侧收紧）：只允许 github.com 及其子域的 https 发布页。
+ * 核心白名单在 Features.kt（UpdateCheck.isAllowedReleaseUrl），只放行
+ * github.com 域（githubusercontent.com 已同步收紧，不再放行）；
+ * 但「打开下载页」按下去的应该是发布页不是直链文件，
+ * 这里再卡一道：非 github.com 发布页一律不外跳，防 version.json 被篡改后
+ * 把用户引到第三方下载站。 */
+private fun isSafeReleasePageUrl(url: String): Boolean {
+    val parsed = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+    if (parsed.scheme != "https") return false
+    val host = parsed.host?.lowercase(java.util.Locale.ROOT) ?: return false
+    return host == "github.com" || host.endsWith(".github.com")
+}
+
 /** 检查更新：手动检查 + 启动自动检查开关 + 新版本说明与下载页入口 */
 @Composable
 private fun UpdateCheckBlock(state: AppState, big: Boolean) {
@@ -626,6 +672,8 @@ private fun UpdateCheckBlock(state: AppState, big: Boolean) {
     var autoCheck by rememberSaveable(state.autoCheckUpdateEnabled) {
         mutableStateOf(state.autoCheckUpdateEnabled)
     }
+    // 下载页地址未通过白名单时的提示（不外跳）
+    var blockedUrlMsg by remember { mutableStateOf<String?>(null) }
     val fs = if (big) 18 else 14
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
@@ -683,6 +731,13 @@ private fun UpdateCheckBlock(state: AppState, big: Boolean) {
             }
             YtPrimaryButton(
                 onClick = {
+                    // 下载页只允许 github.com 发布页；白名单外的地址不外跳，
+                    // 只在界面上提示（version.json 被篡改也引不走用户）
+                    if (!isSafeReleasePageUrl(info.htmlUrl)) {
+                        blockedUrlMsg = "下载页地址不在白名单内，已阻止打开，请到 GitHub 发布页手动查看。"
+                        return@YtPrimaryButton
+                    }
+                    blockedUrlMsg = null
                     suppressPip(context) // 跳浏览器下载不进画中画
                     runCatching {
                         context.startActivity(
@@ -695,6 +750,9 @@ private fun UpdateCheckBlock(state: AppState, big: Boolean) {
                 Icon(Icons.Filled.PlayArrow, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
                 Text("打开下载页", fontSize = (fs + 1).sp, fontWeight = FontWeight.Bold)
+            }
+            blockedUrlMsg?.let { msg ->
+                Text(msg, color = Yt.Warning, fontSize = fs.sp, lineHeight = (fs + 6).sp)
             }
         }
     }
@@ -786,8 +844,10 @@ private fun QrCodeView(text: String, modifier: Modifier = Modifier) {
 
 /**
  * 扫码添加订阅弹窗：启动临时推送服务并显示二维码。
- * 取消/返回/点外关闭立即停服务关 socket；收到推送后先在本界面确认
- * （名称+脱敏地址）再保存，不自动入库；保存后明确显示成功再由用户关闭。
+ * 服务不随组合销毁停止：旋转/重建等组合被 dispose 时服务继续跑，
+ * 只在用户明确取消/返回/放弃/完成（closeNow）、收到订阅或 5 分钟超时后关闭；
+ * 收到推送后先在本界面确认（名称+脱敏地址）再保存，不自动入库；
+ * 保存后明确显示成功再由用户关闭。
  */
 @Composable
 private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit) {
@@ -831,7 +891,11 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
             pushUrl = url
             status = "用手机扫码，或在浏览器打开下方地址，粘贴订阅地址发送。"
         }
-        onDispose { server.stop() }
+        // 注意：onDispose 里不调 server.stop()。组合销毁（旋转、父组合重建、
+        // 弹窗短暂离屏）不是用户取消，停服务会让正在扫码的手机推不过来；
+        // 停服务只走用户明确取消的 closeNow、收到订阅或 5 分钟超时这三条路
+        // （PushServer 自身超时后会关 socket 并回调 onClosed）。
+        onDispose { }
     }
     LaunchedEffect(pushUrl, pending) {
         if (pushUrl != null && pending == null && savedName == null) {
@@ -1298,6 +1362,20 @@ private fun EpgAutoRow(state: AppState, form: SettingsForm, big: Boolean) {
                 color = Yt.Accent, fontSize = if (big) 17.sp else 13.sp,
                 lineHeight = if (big) 24.sp else 18.sp
             )
+            Text(
+                "自动采用的节目单地址若为局域网/私有地址会被拒绝（只接受公开地址），" +
+                    "节目单出不来时请把地址手动填到下方 EPG 地址栏，手动填写允许私有地址。",
+                color = Yt.TextSub, fontSize = if (big) 17.sp else 13.sp,
+                lineHeight = if (big) 24.sp else 18.sp
+            )
+            // 自动 EPG 因私有地址被拒时直接提示：用户不用猜为什么节目单是空的
+            if (state.epgPrivateBlocked) {
+                Text(
+                    "当前自动采用的节目单地址指向私有网络，已被拒绝。请把该地址手动填到下方 EPG 地址栏（手动填写允许私有地址）。",
+                    color = Yt.Error, fontSize = if (big) 17.sp else 13.sp,
+                    lineHeight = if (big) 24.sp else 18.sp, fontWeight = FontWeight.SemiBold
+                )
+            }
         }
         YtSwitch(
             checked = form.epgAutoEnabled,
@@ -1418,6 +1496,8 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                     YtTextField(form.globalReferer, { form.updateGlobalReferer(it) },
                         "Referer（可留空）", Modifier.fillMaxWidth(), fontSize = 19,
                         clickToEdit = true)
+                    Text("只在与播放地址同站时发送，跨站不发送；留空则不发送。",
+                        color = Yt.TextSub, fontSize = 17.sp, lineHeight = 24.sp)
                 }
                 3 -> {
                     SectionTitle(Icons.Filled.Info, "播放", big = true)
@@ -1665,6 +1745,8 @@ fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit
                 "User-Agent（频道自带时优先用频道的）", Modifier.fillMaxWidth())
             YtTextField(form.globalReferer, { form.updateGlobalReferer(it) },
                 "Referer（可留空）", Modifier.fillMaxWidth())
+            Text("只在与播放地址同站时发送，跨站不发送；留空则不发送。",
+                color = Yt.TextSub, fontSize = 13.sp, lineHeight = 18.sp)
 
             if (form.message.isNotEmpty()) {
                 Text(form.message, color = Yt.Warning, fontSize = 15.sp)

@@ -51,13 +51,22 @@ class MainActivity : ComponentActivity() {
     /** 打开文件选择器/分享面板时置 true，本次离开不进画中画 */
     var suppressPip: Boolean = false
 
+    /** 外跳标记入口：设置页 suppressPip() 调用，见 AppState.markExternalUiOpened */
+    fun markExternalUiOpened() { appState?.markExternalUiOpened() }
+
+    /** 覆盖层（PIN/设置/搜索/弹窗）是否打开：TV/Phone UI 登记；
+     * 媒体键换台前先查它，覆盖层打开时不换台（焦点交给弹窗内的控件） */
+    var overlayOpenProvider: (() -> Boolean)? = null
+
     /** 是否因退后台被我们暂停（回前台据此恢复，用户手动暂停不误恢复） */
     private var pausedByBackground = false
 
     /** 当前 AppState（组合创建后登记）：退后台计时/媒体键/耳机广播都走它 */
     private var appState: AppState? = null
 
-    /** 耳机拔出/蓝牙断开（音频变嘈杂）时暂停，避免外放扰民 */
+    /** 耳机拔出/蓝牙断开（音频变嘈杂）时暂停，避免外放扰民。
+     * 耳机拔出只走这一路（MainActivity 统一处理）：SettingsUi/PhoneUi
+     * 不再重复注册同一广播，避免一次拔出触发两次暂停/两次提示。 */
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
@@ -101,6 +110,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        // 外跳（文件选择器/分享/浏览器）退后台：标记本次离开不计家长锁重锁计时
+        if (suppressPip) appState?.markExternalUiOpened()
         // 退后台记录时刻（家长锁超时重新上锁用）；画中画小窗仍在看，不计超时
         appState?.onAppBackground(recordRelockTimer = !isInPictureInPictureMode)
         // 退后台暂停（画中画小窗中除外）；TV 同样暂停，不在后台继续出声/耗流量
@@ -194,7 +205,9 @@ class MainActivity : ComponentActivity() {
             return super.dispatchKeyEvent(event)
         }
         if (event.action == KeyEvent.ACTION_DOWN) {
-            // 媒体键优先转播放器（遥控器/耳机/键盘媒体键），不依赖 UI 焦点
+            // 媒体键优先转播放器（遥控器/耳机/键盘媒体键），不依赖 UI 焦点；
+            // 覆盖层打开时换台/快进快退键不消费，交给弹窗内的焦点控件
+            // （播放/暂停键仍可操作，不影响弹窗内暂停需求）
             if (handleMediaKey(event)) return true
             val handled = keyHandler?.invoke(event) ?: false
             if (handled) return true
@@ -210,6 +223,13 @@ class MainActivity : ComponentActivity() {
 
     /** 媒体键处理：播放/暂停/停止/上下台/快进快退；返回 true 表示已消费 */
     private fun handleMediaKey(event: KeyEvent): Boolean {
+        // 覆盖层打开时，换台/快进快退键不抢：PIN/设置/搜索/弹窗内的方向键
+        // 与确认键应由焦点系统处理，媒体键换台会误切频道
+        if (overlayOpenProvider?.invoke() == true && event.keyCode in setOf(
+                KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, KeyEvent.KEYCODE_MEDIA_REWIND
+            )
+        ) return false
         val state = appState ?: return false
         val player = state.player
         return when (event.keyCode) {

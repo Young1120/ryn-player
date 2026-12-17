@@ -17,8 +17,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.IconButton
@@ -112,14 +110,10 @@ object Yt {
     val DisabledBg = BtnBg.copy(alpha = 0.45f)
     val DisabledText = TextSub
     val OnDark = Color.White                 // 视频/全屏深色衬底上的文字图标
-    // 全屏播放/暂停等控制键专用白色：深色画面上必须白，勿用 BtnText（手机端为深棕）
-    val FullscreenIcon = Color.White
     val VideoBg = Color.Black                // 播放画面底
     val Transparent = Color.Transparent
-    val ScrimStrong = Color(0xCC000000)
     val ScrimMedium = Color(0x80000000)
     val ScrimLight = Color(0x66000000)
-    val ScrimGradientDark = Brush.verticalGradient(listOf(Transparent, Color(0xB3000000)))
     val QrBg = Color.White
     val QrFg = Color(0xFF2A1A10)
     val ScrimGradient = Brush.verticalGradient(
@@ -228,15 +222,6 @@ object YtIcons {
         }
     }.build()
 
-    val Grid: ImageVector = ImageVector.Builder("Grid", 24.dp, 24.dp, 24f, 24f).apply {
-        path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
-            moveTo(4f, 4f); horizontalLineTo(11f); verticalLineTo(11f); horizontalLineTo(4f); close()
-            moveTo(13f, 4f); horizontalLineTo(20f); verticalLineTo(11f); horizontalLineTo(13f); close()
-            moveTo(4f, 13f); horizontalLineTo(11f); verticalLineTo(20f); horizontalLineTo(4f); close()
-            moveTo(13f, 13f); horizontalLineTo(20f); verticalLineTo(20f); horizontalLineTo(13f); close()
-        }
-    }.build()
-
     val SwapBack: ImageVector = ImageVector.Builder("SwapBack", 24.dp, 24.dp, 24f, 24f).apply {
         path(fill = androidx.compose.ui.graphics.SolidColor(Color.Black)) {
             moveTo(6.99f, 11f); lineTo(3f, 15f); lineTo(6.99f, 19f); verticalLineTo(16f)
@@ -341,28 +326,17 @@ fun ChannelNameText(
     }
 }
 
-/**
- * 全屏播放/暂停键图标：固定白色（[Yt.FullscreenIcon]），不随按钮配色变深棕，
- * 深色画面上保证可见。调用方勿再传 tint 覆盖。
- */
-@Composable
-fun FullscreenPlayPauseIcon(
-    playing: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val icon = if (playing) YtIcons.Pause else Icons.Filled.PlayArrow
-    Icon(
-        icon,
-        contentDescription = if (playing) "暂停" else "播放",
-        tint = Yt.FullscreenIcon,
-        modifier = modifier
-    )
-}
-
 /** 台标：加载失败或无台标时显示频道名首字占位 */
 @Composable
 fun ChannelLogo(channel: Channel, size: Dp, modifier: Modifier = Modifier) {
-    var failed by remember(channel.key, channel.logo) { mutableStateOf(channel.logo.isNullOrBlank()) }
+    // 台标起播前校验：订阅带来的台标地址只许公网 http(s)，字面私有地址
+    // 直接显示首字占位、不发请求（防订阅把电视当跳板扫内网；此处只做
+    // 字面校验不查 DNS，不在组合期间阻塞——DNS 重绑定校验在播放线路侧）
+    val logoPublic = channel.logo?.takeIf { it.isNotBlank() }
+        ?.let { UrlSafety.isPublicHttpUrl(it) } == true
+    var failed by remember(channel.key, channel.logo) {
+        mutableStateOf(!logoPublic)
+    }
     Box(
         modifier.size(size)
             .clip(RoundedCornerShape(size * 0.22f))
