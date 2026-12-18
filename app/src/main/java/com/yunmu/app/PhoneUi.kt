@@ -18,7 +18,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -296,10 +295,10 @@ private object PhoneIcons {
 }
 
 
-/** 长频道名跑马灯（信息条/全屏等单处展示用；列表行改两行换行，避免整表动画耗电） */
-@OptIn(ExperimentalFoundationApi::class)
+/** 频道名静态显示（2026-12-18 取消跑马灯）：单行完整显示，不换行、不滚动、不省略号；
+ * 超过一行的极长名在行尾直接裁掉（Clip，无省略号），见汇报说明 */
 @Composable
-private fun MarqueeChannelName(
+private fun StaticChannelName(
     text: String,
     color: Color,
     fontSize: Int,
@@ -308,8 +307,8 @@ private fun MarqueeChannelName(
 ) {
     Text(
         text, color = color, fontSize = fontSize.sp, fontWeight = fontWeight,
-        maxLines = 1, softWrap = false, overflow = TextOverflow.Visible,
-        modifier = modifier.basicMarquee(iterations = Int.MAX_VALUE)
+        maxLines = 1, overflow = TextOverflow.Clip,
+        modifier = modifier
     )
 }
 
@@ -1127,8 +1126,8 @@ private fun PhoneInfoBar(
                         .background(if (state.isPlaying) Yt.Live else Yt.TextSub)
                 )
                 Spacer(Modifier.width(7.dp))
-                // 长频道名跑马灯，不截断看不全
-                MarqueeChannelName(
+                // 频道名单行显示（2026-12-18）：不滚动不换行
+                StaticChannelName(
                     "${state.currentIndex + 1}  ${ch.name}",
                     color = Yt.TextMain, fontSize = 18,
                     modifier = Modifier.weight(1f, fill = false)
@@ -1669,12 +1668,12 @@ private fun PhoneChannelCard(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         ChannelLogo(channel, 52.dp)
-        // 长频道名两行换行，不一律省略号
+        // 频道名一行显示（2026-12-18）：单行完整显示，不换行、不滚动、不省略号
         Text(
             channel.name,
             color = if (isCurrent) Yt.Accent else Yt.BtnText,
-            fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-            maxLines = 2, overflow = TextOverflow.Ellipsis
+            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            maxLines = 1, overflow = TextOverflow.Clip
         )
         Text(
             now?.title ?: channel.group,
@@ -1741,18 +1740,26 @@ private fun PhoneChannelRow(
         Text(
             "${index + 1}",
             color = if (isCurrent) Yt.Live else Yt.TextSub,
-            fontSize = 15.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.width(38.dp)
+            fontSize = 14.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.width(30.dp)
         )
-        ChannelLogo(channel, 44.dp)
-        Spacer(Modifier.width(11.dp))
+        ChannelLogo(channel, 38.dp)
+        Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            // 频道名一行显示（2026-12-18）：频道名独占一整行（不再与画质徽标/「播放中」/
+            // 线路数挤同一行），单行完整显示，不换行、不滚动、不省略号；
+            // 序号 38→30dp、台标 44→38dp、字号 16→15sp，常见长频道名一行放得下
+            Text(
+                channel.name,
+                color = if (isCurrent) Yt.Accent else Yt.BtnText,
+                fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Clip
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    channel.name,
-                    color = if (isCurrent) Yt.Accent else Yt.BtnText,
-                    fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    now?.let { "${fmtTime(it.startMs)}  ${it.title}" } ?: channel.group,
+                    color = Yt.TextSub, fontSize = 12.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(Modifier.width(6.dp))
@@ -1769,18 +1776,14 @@ private fun PhoneChannelRow(
                             fontWeight = FontWeight.Bold)
                     }
                 }
+                if (channel.lines.size > 1) {
+                    Spacer(Modifier.width(8.dp))
+                    Text("${channel.lines.size} 线路", color = Yt.TextSub, fontSize = 11.sp)
+                }
             }
-            Text(
-                now?.let { "${fmtTime(it.startMs)}  ${it.title}" } ?: channel.group,
-                color = Yt.TextSub, fontSize = 12.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
             if (now != null) {
                 ProgrammeProgress(now, Modifier.fillMaxWidth(), height = 3.dp)
             }
-        }
-        if (channel.lines.size > 1) {
-            Text("${channel.lines.size} 线路", color = Yt.TextSub, fontSize = 11.sp)
         }
         if (inHiddenGroup) {
             Spacer(Modifier.width(8.dp))
@@ -2453,10 +2456,11 @@ private fun PhoneFullscreen(
                     ChannelLogo(ch, 36.dp)
                     Spacer(Modifier.width(10.dp))
                     Column {
-                        MarqueeChannelName(
+                        StaticChannelName(
                             "${state.currentIndex + 1}  ${ch.name}",
                             color = Yt.OnDark, fontSize = 16,
-                            modifier = Modifier.widthIn(max = 260.dp)
+                            // 全屏左上角提示：限宽 260→300dp，给单行频道名多留地方
+                            modifier = Modifier.widthIn(max = 300.dp)
                         )
                         NowNextText(state.epg, ch, nowSize = 12, nextSize = 11,
                             showProgress = false)
@@ -2486,7 +2490,7 @@ private fun PhoneFullscreen(
                         ChannelLogo(ch, 40.dp)
                         Spacer(Modifier.width(10.dp))
                         Column(Modifier.weight(1f)) {
-                            MarqueeChannelName(
+                            StaticChannelName(
                                 "${state.currentIndex + 1}  ${ch.name}",
                                 color = Yt.OnDark, fontSize = 18
                             )

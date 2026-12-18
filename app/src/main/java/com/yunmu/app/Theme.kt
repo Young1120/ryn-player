@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.border
-import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -289,11 +287,9 @@ object YtIcons {
 }
 
 /**
- * 频道名文本：长名两种策略二选一，避免一律省略号看不全。
- * - [marquee]=true：单行跑马（适合播放信息条/当前频道大标题；列表里勿批量开，动画耗电）；
- * - [marquee]=false：按 [maxLines] 换行，超出才省略（适合频道卡片/列表行）。
+ * 频道名文本：静态显示，长名按 [maxLines] 换行（默认两行），超出才省略。
+ * 跑马灯已取消（2026-12-18）：用户要求频道名不滚动显示。
  */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChannelNameText(
     name: String,
@@ -301,34 +297,20 @@ fun ChannelNameText(
     color: Color = Yt.TextMain,
     fontSize: Int = 16,
     fontWeight: FontWeight = FontWeight.Normal,
-    marquee: Boolean = false,
     maxLines: Int = 2,
     textAlign: TextAlign? = null
 ) {
-    if (marquee) {
-        Text(
-            name,
-            color = color,
-            fontSize = fontSize.sp,
-            fontWeight = fontWeight,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Visible,
-            textAlign = textAlign,
-            modifier = modifier.basicMarquee()
-        )
-    } else {
-        Text(
-            name,
-            color = color,
-            fontSize = fontSize.sp,
-            fontWeight = fontWeight,
-            maxLines = maxLines.coerceAtLeast(1),
-            overflow = TextOverflow.Ellipsis,
-            textAlign = textAlign,
-            modifier = modifier
-        )
-    }
+    // 频道名取消滚动显示（2026-12-18）：跑马灯已删除，静态最多两行换行完整显示
+    Text(
+        name,
+        color = color,
+        fontSize = fontSize.sp,
+        fontWeight = fontWeight,
+        maxLines = maxLines.coerceAtLeast(1),
+        overflow = TextOverflow.Ellipsis,
+        textAlign = textAlign,
+        modifier = modifier
+    )
 }
 
 /** 台标：加载失败或无台标时显示频道名首字占位 */

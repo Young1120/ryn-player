@@ -16,7 +16,6 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.border
@@ -1046,7 +1045,7 @@ private fun TvCatchupEndedDialog(
             if (programmeTitle.isNotBlank()) {
                 Text(
                     programmeTitle, color = Yt.TextSub, fontSize = 15.sp,
-                    maxLines = 1, modifier = Modifier.basicMarquee()
+                    maxLines = 2, overflow = TextOverflow.Ellipsis
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -1097,10 +1096,12 @@ private fun TvInfoCard(
         Spacer(Modifier.width(18.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                // 换台信息卡频道名同步改两行换行，不用跑马灯（同选台页修复）
                 Text(
-                    channel.name, color = Yt.TextMain, fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold, maxLines = 1,
-                    modifier = Modifier.weight(1f, fill = false).basicMarquee()
+                    channel.name, color = Yt.TextMain, fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 if (state.isFavorite(channel)) {
                     Spacer(Modifier.width(12.dp))
@@ -1505,9 +1506,9 @@ private fun TvPlaybackToolbar(
                             Text(
                                 "${state.currentIndex + 1} · ${channel.name}",
                                 color = Yt.TextMain, fontSize = 19.sp,
-                                fontWeight = FontWeight.Bold, maxLines = 1,
+                                fontWeight = FontWeight.Bold, maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
-                                    .basicMarquee()
                             )
                             if (state.isFavorite(channel)) {
                                 Spacer(Modifier.width(8.dp))
@@ -1970,8 +1971,11 @@ private fun TvChannelPanel(
             // 半透明黑纱（ScrimMedium）衬在播放画面上，文字靠自身颜色保证可读，
             // 不靠色块衬底；黑纱无色相，TV 深色与手机浅色主题下都只是压暗画面。
             Column(
+                // 选台面板加宽（频道名一行显示，2026-12-18）：0.34f 时分组栏 148dp 占去大半，
+                // 频道栏只剩约 110dp，序号+台标再一挤，频道名只能省略号；
+                // 改 0.52f 后频道栏约 320dp，常见长频道名一行放得下
                 Modifier.padding(start = 20.dp, top = 20.dp, bottom = 20.dp)
-                    .fillMaxWidth(0.34f).fillMaxHeight()
+                    .fillMaxWidth(0.52f).fillMaxHeight()
                     .clip(RoundedCornerShape(18.dp))
                     .background(Yt.OverlayCard)
                     .padding(horizontal = 20.dp, vertical = 16.dp)
@@ -1988,14 +1992,16 @@ private fun TvChannelPanel(
                     )
                     Text("${visible.size} 个频道", color = Yt.TextSub, fontSize = 14.sp)
                     Spacer(Modifier.width(18.dp))
-                    Text("→ 频道 · ← 分组 · 确认播放",
+                    Text("确认播放",
                         color = Yt.TextSub, fontSize = 13.sp)
                 }
                 Spacer(Modifier.height(10.dp))
 
                 Row(Modifier.weight(1f)) {
                     // 分组栏（↑↓ 切分组焦点不离栏，→ 进频道栏，确认只选定）
-                    Column(Modifier.width(148.dp).fillMaxHeight()) {
+                    // 频道名一行显示：分组栏 124→112dp、字 19→17sp，把宽度让给频道栏；
+                    // 分组名最长约 6 字（地区·黑龙江），112dp 在 17sp 下刚好放下
+                    Column(Modifier.width(112.dp).fillMaxHeight()) {
                         TvGroupItem(
                             label = "搜索",
                             icon = { Icon(Icons.Filled.Search, contentDescription = null,
@@ -2134,9 +2140,11 @@ private fun TvChannelPanel(
                             ChannelLogo(ch, 28.dp)
                             Spacer(Modifier.width(10.dp))
                             Text(
+                                // 预览卡频道名同步改两行换行，不用跑马灯（同选台页修复）
                                 ch.name, color = Yt.TextMain, fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold, maxLines = 1,
-                                modifier = Modifier.weight(1f).basicMarquee()
+                                fontWeight = FontWeight.Bold, maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
                             QualityBadge(ch.name, fontSize = 14)
                         }
@@ -2346,13 +2354,12 @@ private fun TvGroupItem(
         Text(
             label,
             color = if (focused || selected) Yt.Accent else Yt.BtnText,
-            fontSize = 19.sp,
+            fontSize = 17.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-            maxLines = 1,
-            // 聚焦时长分组名跑马看全，未聚焦省略号避免多条同时滚动
-            overflow = if (focused) TextOverflow.Clip else TextOverflow.Ellipsis,
+            maxLines = 2,
+            // 分组名取消滚动显示（2026-12-18）：静态两行换行，超出省略
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
-                .then(if (focused) Modifier.basicMarquee() else Modifier)
         )
         if (count != null) {
             Text("$count", color = if (focused || selected) Yt.Accent else Yt.TextSub, fontSize = 15.sp)
@@ -2398,56 +2405,57 @@ private fun TvChannelItem(
                     (onPreviewKey?.invoke(event.nativeKeyEvent) ?: false)
             }
             .clickable { onPlay() }
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 7.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             "${index + 1}",
             color = if (focused) Yt.Accent else if (isCurrent) Yt.Live else Yt.TextSub,
-            fontSize = 17.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.width(36.dp)
+            fontSize = 15.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.width(24.dp)
         )
-        ChannelLogo(channel, 40.dp)
-        Spacer(Modifier.width(12.dp))
+        ChannelLogo(channel, 30.dp)
+        Spacer(Modifier.width(6.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            // 频道名一行显示（2026-12-18）：频道名独占一整行（不再与画质徽标/星标/
+            // 「播放中」挤同一行），单行完整显示，不换行、不滚动、不省略号；
+            // 面板已加宽到 0.52f、字号收到 17sp，常见长频道名一行放得下；
+            // 超过一行的极长名会在行尾直接裁掉（Clip，无省略号），见汇报说明
+            Text(
+                channel.name,
+                color = if (focused) Yt.Accent else Yt.BtnText,
+                fontSize = 17.sp, fontWeight = FontWeight.SemiBold,
+                maxLines = 1, overflow = TextOverflow.Clip
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    channel.name,
-                    color = if (focused) Yt.Accent else Yt.BtnText,
-                    fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    // 聚焦时长频道名跑马看全，未聚焦省略号
-                    overflow = if (focused) TextOverflow.Clip
-                    else TextOverflow.Ellipsis,
+                    now?.title ?: channel.group,
+                    color = if (focused) Yt.Accent else Yt.TextSub, fontSize = 14.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
-                        .then(if (focused) Modifier.basicMarquee() else Modifier)
                 )
-                Spacer(Modifier.width(8.dp))
-                QualityBadge(channel.name, fontSize = 12)
+                Spacer(Modifier.width(6.dp))
+                QualityBadge(channel.name, fontSize = 11)
                 if (state.isFavorite(channel)) {
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(5.dp))
                     Icon(Icons.Filled.Star, contentDescription = "已收藏",
-                        tint = Yt.Warning, modifier = Modifier.size(21.dp))
+                        tint = Yt.Warning, modifier = Modifier.size(16.dp))
                 }
                 if (isCurrent) {
-                    Spacer(Modifier.width(10.dp))
+                    Spacer(Modifier.width(6.dp))
                     // 「播放中」只留绿色粗字，不铺底色块（第2项）
-                    Text("播放中", color = Yt.Live, fontSize = 16.sp,
+                    Text("播放中", color = Yt.Live, fontSize = 13.sp,
                         fontWeight = FontWeight.Bold)
                 }
+                if (channel.lines.size > 1) {
+                    Spacer(Modifier.width(6.dp))
+                    Text("${channel.lines.size} 线路",
+                        color = if (focused) Yt.Accent else Yt.TextSub, fontSize = 12.sp)
+                }
             }
-            Text(
-                now?.title ?: channel.group,
-                color = if (focused) Yt.Accent else Yt.TextSub, fontSize = 14.sp,
-                maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
             if (now != null && (focused || isCurrent)) {
                 ProgrammeProgress(now, Modifier.fillMaxWidth(), height = 4.dp)
             }
-        }
-        if (channel.lines.size > 1) {
-            Spacer(Modifier.width(10.dp))
-            Text("${channel.lines.size} 线路", color = if (focused) Yt.Accent else Yt.TextSub, fontSize = 14.sp)
         }
     }
 }
@@ -2855,22 +2863,11 @@ private fun TvEpgGuide(
                                                         channel.name, color = if (labelFocused) Yt.OnSelected else Yt.BtnText,
                                                         fontSize = 21.sp,
                                                         fontWeight = FontWeight.SemiBold,
-                                                        maxLines = 1,
-                                                        // 聚焦时长频道名跑马看全
-                                                        overflow = if (labelFocused) {
-                                                            TextOverflow.Clip
-                                                        } else {
-                                                            TextOverflow.Ellipsis
-                                                        },
+                                                        maxLines = 2,
+                                                        // 频道名取消滚动显示（2026-12-18）：静态两行换行，超出省略
+                                                        overflow = TextOverflow.Ellipsis,
                                                         modifier = Modifier
                                                             .weight(1f, fill = false)
-                                                            .then(
-                                                                if (labelFocused) {
-                                                                    Modifier.basicMarquee()
-                                                                } else {
-                                                                    Modifier
-                                                                }
-                                                            )
                                                     )
                                                 }
                                                 Text(
