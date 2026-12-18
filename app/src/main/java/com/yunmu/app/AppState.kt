@@ -19,6 +19,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.AudioAttributes
+import androidx.media3.decoder.ffmpeg.FfmpegLibrary
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.rtmp.RtmpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -153,13 +154,16 @@ class AppState(
     /** 无声风险提示（无音轨/音轨未选中/音频编码设备不支持），UI 展示；正常有声时为 null */
     var noAudioWarning by mutableStateOf<String?>(null)
         private set
-    /** 当前线路探测到的、存在但本设备不支持解码的音频编码（AC3/DTS/EAC3/MP2 等）：
+    /** 当前线路探测到的、存在但本设备不支持解码的音频编码（AC3/DTS/EAC3 等）：
      * ExoPlayer 对无解码器的编码直接不选轨、也不报 onPlayerError，
      * 只剩有画面没声音；updateTrackOptions 里被跳过的轨单独记在这里
      * （存 AudioCodecPolicy 给出的显示名，如 MP2、AC3），
      * 供无声提示区分“源没有音轨”和“有音轨但设备解不了”，否则一律报
-     * “没有音轨”会误导用户去换源。ffprobe 对照见 scheduleNoAudioCheck
-     * 上方的注释；本机无真机实测结论，不断言某具体频道属于哪一类。 */
+     * “没有音轨”会误导用户去换源。
+     * MP1/MP2/MP3 例外：FFmpeg 扩展（只开 mp3 解码器）编进 APK 后，
+     * FfmpegAudioRenderer 会认领这些轨，isTrackSupported 为 true，
+     * 根本不会出现在这里；只有原生库还没编进本版时 MP2 才会落到这里，
+     * 此时 scheduleNoAudioCheck 按“软解未启用”处理（见该函数注释）。 */
     var unsupportedAudioLabels by mutableStateOf<List<String>>(emptyList())
         private set
     /** 分组频道数缓存（全部/收藏/最近/已隐藏/地区·X/各订阅分组），UI 用 groupCount() 读 */
@@ -187,8 +191,20 @@ class AppState(
     val player: ExoPlayer = ExoPlayer.Builder(context)
         // 解码器兜底：首选解码器初始化失败时自动换其他解码器（国内源编码杂，
         // 无兜底时表现为播放失败或有画面没声音）
+        // FFmpeg 扩展渲染器（libraries/decoder-ffmpeg，Media3 1.5.1 源码，
+        // 只编了 mp3 一个解码器，覆盖 MP1/MP2/MP3）：EXTENSION_RENDERER_MODE_ON
+        // 表示设备解码器优先，只在 MediaCodec 不支持该格式时才用 FFmpeg
+        // 软解兜底（PREFER 会反过来让软解抢先，不要用）。MediaCodec 与
+        // FFmpeg 都不支持的编码（AC3/DTS 等）仍走无声提示 + 切线。
+        // 注意：FFmpeg 原生库（libffmpegJNI.so）须先按
+        // libraries/decoder-ffmpeg/BUILD-MP3.md 编好并打进 APK 才生效；
+        // 没编时渲染器类虽在 APK 里，但 FfmpegLibrary.isAvailable()
+        // 为 false，supportsFormatInternal 一律返回不支持，等于没接
+        // 扩展，播放器行为与原来完全一致，不崩溃。
         .setRenderersFactory(
-            DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+            DefaultRenderersFactory(context)
+                .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+                .setEnableDecoderFallback(true)
                 .setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
                     // 个别设备查询解码器会抛异常，兜底空表让渲染器走默认/兜底逻辑，不崩溃
                     val all = runCatching {
@@ -1036,9 +1052,15 @@ class AppState(
      *
      * 无声原因归属（ffprobe 排查思路，ffprobe -v error -show_streams "<地址>"）：
      * - 无 audio stream → 源本身无声，软件修不了，只能换线路/换源；
+     * - 有 audio stream，codec 为 MP1/MP2/MP3 → 接了 FFmpeg 扩展后由
+     *   FfmpegAudioRenderer 软解直接出声（设备解码器优先，软解只兜底），
+     *   正常情况根本不会走到本函数；只有原生库还没编进本版
+     *   （FfmpegLibrary.isAvailable() 为 false）时才仍无声，此时按
+     *   “软解未启用”提示并允许自动切线（总比一直静音强），原生库
+     *   编好后这条分支自然不再触发；
      * - 有 audio stream，codec 为 ac3/eac3/dts/truehd，且本设备无对应解码器
-     *   → 设备兼容问题：ExoPlayer 不带 FFmpeg 软解扩展，兼容解码也解不了
-     *   这类编码，只能切到 AAC/MP2 线路，或换支持该编码的设备；
+     *   → 设备兼容问题：FFmpeg 扩展只开了 mp3 解码器，解不了这类编码，
+     *   只能切到 AAC/MP3 线路，或换支持该编码的设备；
      * - 多条 audio stream，默认选中非主音轨/无语言标签 → 软件选择问题，
      *   靠音轨偏好（AAC 优先、zh/en 优先）与音轨菜单手动选修；
      * - aac/mp3 且轨道已选中仍无声 → 查系统音量/静音/音频焦点/耳机，
@@ -1053,11 +1075,21 @@ class AppState(
             if (event != playEvent || !canAutoAct() || playError != null) return@launch
             val warning = when {
                 unsupportedAudioLabels.isNotEmpty() -> {
-                    // MP2 单独写清：MPEG-1/2 Layer II 在不少电视上没有解码器，
-                    // 不是“源没给音轨”也不是网络问题，换 AAC 线路才能出声
-                    if (unsupportedAudioLabels == listOf("MP2")) {
-                        "当前线路音频为 MP2（MPEG-1/2 Layer II），本设备没有 MP2 解码器所以无声，" +
-                            "可切到 AAC 线路试试"
+                    // MP2/MP1 单独写清：分两种情况——FFmpeg 软解已启用时 MP2
+                    // 根本不会出现在这里（轨已被认领）；出现在这里说明本版
+                    // 没编进原生库，软解未启用，才仍无声。不要再写“本设备
+                    // 没有 MP2 解码器所以无声”一笔带过，用户分不清是设备
+                    // 不行还是本版没编软解。
+                    if (unsupportedAudioLabels.all { AudioCodecPolicy.isMpegAudio(it) }) {
+                        if (FfmpegLibrary.isAvailable()) {
+                            // 软解明明可用却仍无声：不是编码问题，别误导用户换线
+                            "当前线路音频为 ${unsupportedAudioLabels.joinToString("、")}，" +
+                                "软解已启用但仍无声，可能是源本身异常，可切线路试试"
+                        } else {
+                            "当前线路音频为 ${unsupportedAudioLabels.joinToString("、")}，" +
+                                "本设备没有对应解码器且本版未启用 FFmpeg 软解所以无声，" +
+                                "可切到 AAC 线路试试"
+                        }
                     } else {
                         "当前线路音频为 ${unsupportedAudioLabels.joinToString("、")}，" +
                             "本设备没有对应解码器所以无声，可切线路试试"
@@ -1073,21 +1105,37 @@ class AppState(
                 noAudioWarning = null
                 return@launch
             }
-            // 编码不支持（如 MP2/AC3/DTS）时自动切线比只提示更有用：
-            // 同频道其他线路常是 AAC/MP3，换一条就能出声。单线路、关了
-            // 自动切线、回看时只提示不切；切完一圈仍无声就停在当前线路
-            // 只留提示，不报失败卡（画面还在播，报失败卡会把能看的画面掐掉）。
+            // 编码不支持时自动切线（2026-12-18 改方案）：MP1/MP2/MP3 不再
+            // 无条件切线——FFmpeg 软解编进 APK 后这些编码直接出声，切线
+            // 反而把能播的线路换掉（用户反馈“MP2 还是没声音而且直接就
+            // 切其他线路了”，根因就是这里）。新规则见
+            // AudioCodecPolicy.shouldAutoSwitchForUnsupported：
+            // 只有 FFmpeg 也解不了的编码（AC3/DTS/EAC3 等），或软解库
+            // 没编进本版（FfmpegLibrary.isAvailable() 为 false）时，
+            // 才自动切线；MP2 + 软解可用时不切。单线路、关了自动切线、
+            // 回看时只提示不切；切完一圈仍无声就停在当前线路只留提示，
+            // 不报失败卡（画面还在播，报失败卡会把能看的画面掐掉）。
             // triedLines 保证每条线最多试一次，不循环。
             if (unsupportedAudioLabels.isNotEmpty() && autoSwitchEnabled &&
-                !isCatchup && canAutoAct()
+                !isCatchup && canAutoAct() &&
+                AudioCodecPolicy.shouldAutoSwitchForUnsupported(
+                    unsupportedAudioLabels, FfmpegLibrary.isAvailable()
+                )
             ) {
                 val next = AutoSwitchPolicy.nextUntriedLine(
                     currentLine, currentChannel?.lines?.size ?: 0, triedLines
                 )
                 if (next != null) {
+                    // 切线原因写清是“软解也解不了”还是“本版没编软解”，
+                    // 别让用户以为 MP2 永远播不了。
+                    val reason = if (unsupportedAudioLabels.all { AudioCodecPolicy.isMpegAudio(it) }) {
+                        "本版未启用 FFmpeg 软解，本设备也没有对应解码器"
+                    } else {
+                        "本设备没有对应解码器（FFmpeg 软解只支持 MP1/MP2/MP3）"
+                    }
                     notifySwitch(
                         "当前线路音频为 ${unsupportedAudioLabels.joinToString("、")}，" +
-                            "本设备没有对应解码器，已自动切换到线路 ${next + 1}"
+                            "$reason，已自动切换到线路 ${next + 1}"
                     )
                     playLine(currentIndex, next, auto = true)
                     return@launch

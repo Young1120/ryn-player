@@ -85,6 +85,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -294,6 +295,15 @@ private object PhoneIcons {
     }
 }
 
+
+// 全屏选台半透明深底（2026-12-18）：约 85% 黑，透出一点画面氛围但不干扰文字；
+// 面板内文字一律浅色，选中行橙色描边/底。只用于手机全屏选台，TV 端与单屏不动
+private val FsPanelBg = Color(0xD9000000)        // 85% 黑半透明底
+private val FsPanelText = Color(0xFFFFF6EC)      // 奶油白主文字
+private val FsPanelTextSub = Color(0xBFFFFFFF)   // 白 75% 次文字
+private val FsPanelCard = Color(0x14FFFFFF)      // 行/卡片底：白 8% 半透明
+private val FsPanelCardBorder = Color(0x2EFFFFFF)// 行/卡片描边：白 18%
+private val FsPanelCurrentBg = Yt.Accent.copy(alpha = 0.28f) // 正在播的行：橙 28% 底
 
 /** 频道名静态显示（2026-12-18 取消跑马灯）：单行完整显示，不换行、不滚动、不省略号；
  * 超过一行的极长名在行尾直接裁掉（Clip，无省略号），见汇报说明 */
@@ -1371,7 +1381,13 @@ private fun PhoneChannelList(
     modifier: Modifier = Modifier,
     onOpenSettings: (() -> Unit)? = null,
     onToast: (String) -> Unit = {},
-    scrollToCurrentKey: Int = 0
+    scrollToCurrentKey: Int = 0,
+    // 全屏覆盖层传 true：分组/工具 chip 不用单屏的透明版；
+    // 浅色版用实底，半透明深底版（darkPanel）用透明底 + 浅色字
+    opaquePanel: Boolean = false,
+    // 全屏半透明深底时传 true：chip/行/卡片改浅色文字 + 深色半透明底，
+    // 选中行橙色描边/底；单屏不传，沿用浅色版
+    darkPanel: Boolean = false
 ) {
     // chips 只留分组：收藏/最近统一在「收藏」标签页，不重复入口（已隐藏分组保留）
     val groups = remember(state.channels, state.hiddenChannels.toList()) {
@@ -1430,10 +1446,10 @@ private fun PhoneChannelList(
 
     Column(modifier) {
         // 分组 chips 横滚（分组多时可滑），右侧频道数固定不被挤出屏幕；
-        // chip 高 48dp、字 14sp、内边距 14dp：比之前 52dp/15sp/18dp 收一点，
-        // 长分组名（地区·黑龙江）与短名（全部）看起来不再忽大忽小
+        // chip 高 52dp、字 15sp、内边距 14dp，长分组名（地区·黑龙江）
+        // 与短名（全部）看起来不再忽大忽小
         Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1445,24 +1461,30 @@ private fun PhoneChannelList(
           ) {
             items(groups, key = { it }) { g ->
                 val selected = g == group && query.isBlank()
-                // 分组 chip 透明（第2项）：无底无描边，选中只用主色粗字区分
+                // 分组 chip：半透明深底上不铺白底（白底块会打碎深色面板），
+                // 透明底 + 奶油白字，选中只用橙字 + 橙描边区分；浅色版沿用实底
                 YtChip(
                     selected = selected,
                     onClick = { requestGroup(g) },
-                    transparent = true,
-                    modifier = Modifier.height(48.dp).padding(horizontal = 14.dp)
+                    transparent = darkPanel || !opaquePanel,
+                    modifier = Modifier.height(52.dp).padding(horizontal = 14.dp)
                 ) {
                     Text(
                         g,
-                        color = ytGhostChipContentColor(selected),
-                        fontSize = 14.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (darkPanel) {
+                            if (selected) Yt.Accent else FsPanelText
+                        } else if (opaquePanel) ytChipContentColor(selected)
+                        else ytGhostChipContentColor(selected),
+                        fontSize = 15.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
                         maxLines = 1, softWrap = false
                     )
                 }
             }
           }
-          Text("${visible.size} 个频道", color = Yt.TextSub, fontSize = 12.sp,
+          Text("${visible.size} 个频道",
+              color = if (darkPanel) FsPanelTextSub else Yt.TextSub, fontSize = 13.sp,
+              fontWeight = FontWeight.SemiBold,
               maxLines = 1, softWrap = false)
         }
 
@@ -1475,7 +1497,7 @@ private fun PhoneChannelList(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ToolChip(PhoneIcons.Locate, "定位") {
+            ToolChip(PhoneIcons.Locate, "定位", solid = opaquePanel, dark = darkPanel) {
                 val pos = visible.indexOfFirst { it.first == state.currentIndex }
                 when {
                     state.currentIndex < 0 -> onToast("还没有正在播放的频道")
@@ -1499,7 +1521,8 @@ private fun PhoneChannelList(
                     2 -> "排序·收藏"
                     else -> "排序·默认"
                 },
-                selected = state.channelSortMode != 0
+                selected = state.channelSortMode != 0,
+                solid = opaquePanel, dark = darkPanel
             ) {
                 val next = (state.channelSortMode + 1) % 3
                 state.updateChannelSortMode(next)
@@ -1508,9 +1531,10 @@ private fun PhoneChannelList(
             ToolChip(
                 if (gridView) Icons.Filled.List else PhoneIcons.GridView,
                 if (gridView) "列表" else "网格",
-                selected = gridView
+                selected = gridView,
+                solid = opaquePanel, dark = darkPanel
             ) { gridView = !gridView }
-            ToolChip(Icons.Filled.Refresh, "刷新源") {
+            ToolChip(Icons.Filled.Refresh, "刷新源", solid = opaquePanel, dark = darkPanel) {
                 state.refresh()
             }
         }
@@ -1523,7 +1547,8 @@ private fun PhoneChannelList(
             ) {
                 CircularProgressIndicator(color = Yt.Accent)
                 Spacer(Modifier.height(14.dp))
-                Text(state.status, color = Yt.TextSub, fontSize = 15.sp,
+                Text(state.status,
+                    color = if (darkPanel) FsPanelTextSub else Yt.TextSub, fontSize = 15.sp,
                     modifier = Modifier.padding(horizontal = 24.dp))
             }
             state.noSources && state.channels.isEmpty() -> EmptyState(
@@ -1561,25 +1586,27 @@ private fun PhoneChannelList(
             gridView -> LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 state = gridState,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
                 gridItems(visible, key = { it.second.key + "#" + it.first }) { (index, channel) ->
-                    PhoneChannelCard(state, index, channel, onToast) { onPlay(index) }
+                    PhoneChannelCard(state, index, channel, onToast, dark = darkPanel) { onPlay(index) }
                 }
             }
             else -> LazyColumn(
                 state = listState,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                // 行距 6->10dp、上下留白 4->8dp：横屏矮面板里行与行不再挤在一起
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
                 items(visible, key = { it.second.key + "#" + it.first }) { (index, channel) ->
                     PhoneChannelRow(
                         state, index, channel, onToast,
-                        inHiddenGroup = group == "已隐藏" && query.isBlank()
+                        inHiddenGroup = group == "已隐藏" && query.isBlank(),
+                        dark = darkPanel
                     ) { onPlay(index) }
                 }
             }
@@ -1593,17 +1620,22 @@ private fun ToolChip(
     label: String,
     selected: Boolean = false,
     modifier: Modifier = Modifier,
+    // 全屏覆盖层传 true：chip 用实底（白底/选中橙底），不透明
+    solid: Boolean = false,
+    // 半透明深底时传 true：透明底 + 浅色字，不铺白底
+    dark: Boolean = false,
     onClick: () -> Unit
 ) {
     // YtChip 本身没有内边距，内容多大 chip 就多大：这里给 14dp 横向内边距、
     // 高 48dp，图标 17dp、字 13sp，图标字间距 5dp；调用方不再用 weight 压宽度，
     // 文字不设省略（横滚行里按内容自宽，窄屏也不会被截断）
-    // 工具 chip 透明（第2项）：无底无描边，选中只用主色图标+主色粗字区分
+    // 工具 chip：实底版（浅色全屏）白底/选中橙底；透明版（单屏）无底无描边，
+    // 选中只用主色图标+主色粗字区分；半透明深底版透明底 + 浅色字
     YtChip(
         selected = selected,
         onClick = onClick,
         shape = RoundedCornerShape(19.dp),
-        transparent = true,
+        transparent = dark || !solid,
         modifier = modifier.height(48.dp).padding(horizontal = 14.dp)
     ) {
         Icon(
@@ -1614,7 +1646,10 @@ private fun ToolChip(
         Spacer(Modifier.width(5.dp))
         Text(
             label,
-            color = ytGhostChipContentColor(selected),
+            color = if (dark) {
+                if (selected) Yt.Accent else FsPanelText
+            } else if (solid) ytChipContentColor(selected)
+            else ytGhostChipContentColor(selected),
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1, softWrap = false
@@ -1629,6 +1664,8 @@ private fun PhoneChannelCard(
     index: Int,
     channel: Channel,
     onToast: (String) -> Unit = {},
+    // 半透明深底时传 true：卡片改白 8% 半透明底 + 浅色字，正在播橙底 + 橙描边
+    dark: Boolean = false,
     onPlay: () -> Unit
 ) {
     var showMenu by remember(channel.key) { mutableStateOf(false) }
@@ -1651,33 +1688,42 @@ private fun PhoneChannelCard(
     Column(
         Modifier.focusRequester(itemFocus)
             .clip(RoundedCornerShape(18.dp))
-            // 网格卡片透明（第2项）：无底；正在播的卡片只加 1dp 主色描边，
-            // 其余无描边；正在播的频道名用主色区分
-            .background(Color.Transparent)
+            // 网格卡片改实底白卡（之前透明，节目名压在画面上看不清）；
+            // 正在播的卡片 2dp 主色描边 + 浅橙底，选中态一眼可见；
+            // 半透明深底时改白 8% 半透明底，正在播橙 28% 底 + 橙描边
+            .background(
+                if (dark) {
+                    if (isCurrent) FsPanelCurrentBg else FsPanelCard
+                } else if (isCurrent) Yt.PanelSoft else Yt.Card
+            )
             .border(
-                if (isCurrent) 1.dp else 0.dp,
-                if (isCurrent) Yt.Accent else Color.Transparent,
+                if (isCurrent) 2.dp else 1.dp,
+                if (dark) {
+                    if (isCurrent) Yt.Accent else FsPanelCardBorder
+                } else if (isCurrent) Yt.Accent else Yt.Outline.copy(alpha = 0.6f),
                 RoundedCornerShape(18.dp)
             )
             .combinedClickable(
                 onClick = onPlay,
                 onLongClick = { showMenu = true }
             )
-            .padding(horizontal = 10.dp, vertical = 12.dp),
+            .padding(horizontal = 10.dp, vertical = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        ChannelLogo(channel, 52.dp)
+        ChannelLogo(channel, 56.dp)
         // 频道名一行显示（2026-12-18）：单行完整显示，不换行、不滚动、不省略号
         Text(
             channel.name,
-            color = if (isCurrent) Yt.Accent else Yt.BtnText,
-            fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            color = if (dark) {
+                if (isCurrent) Yt.Accent else FsPanelText
+            } else if (isCurrent) Yt.Accent else Yt.BtnText,
+            fontSize = 14.sp, fontWeight = FontWeight.Bold,
             maxLines = 1, overflow = TextOverflow.Clip
         )
         Text(
             now?.title ?: channel.group,
-            color = Yt.TextSub, fontSize = 11.sp,
+            color = if (dark) FsPanelTextSub else Yt.TextSub, fontSize = 12.sp,
             maxLines = 1, overflow = TextOverflow.Ellipsis
         )
         if (isCurrent) {
@@ -1699,6 +1745,8 @@ private fun PhoneChannelRow(
     channel: Channel,
     onToast: (String) -> Unit = {},
     inHiddenGroup: Boolean = false,
+    // 半透明深底时传 true：行改白 8% 半透明底 + 浅色字，正在播橙底 + 橙描边
+    dark: Boolean = false,
     onPlay: () -> Unit
 ) {
     var showMenu by remember(channel.key) { mutableStateOf(false) }
@@ -1720,50 +1768,64 @@ private fun PhoneChannelRow(
     }
     Row(
         Modifier.fillMaxWidth()
+            .heightIn(min = 64.dp)
             .focusRequester(itemFocus)
             .clip(RoundedCornerShape(16.dp))
-            // 频道行透明（第2项）：无底；正在播的行只加 1dp 主色描边，
-            // 其余无描边；正在播的频道名用主色区分
-            .background(Color.Transparent)
+            // 频道行改实底卡片（2026-12-18 真机反馈）：之前透明，频道名/节目名/
+            // 线路数直接压在播放画面上重叠看不清；现每行白卡底，正在播的行
+            // 浅橙底 + 2dp 主色描边，选中态明显，行与行靠卡片+10dp 间距分开；
+            // 半透明深底时改白 8% 半透明底，正在播橙 28% 底 + 橙描边
+            .background(
+                if (dark) {
+                    if (isCurrent) FsPanelCurrentBg else FsPanelCard
+                } else if (isCurrent) Yt.PanelSoft else Yt.Card
+            )
             .border(
-                if (isCurrent) 1.dp else 0.dp,
-                if (isCurrent) Yt.Accent else Color.Transparent,
+                if (isCurrent) 2.dp else 1.dp,
+                if (dark) {
+                    if (isCurrent) Yt.Accent else FsPanelCardBorder
+                } else if (isCurrent) Yt.Accent else Yt.Outline.copy(alpha = 0.6f),
                 RoundedCornerShape(16.dp)
             )
             .combinedClickable(
                 onClick = onPlay,
                 onLongClick = { showMenu = true }
             )
-            .padding(start = 14.dp, top = 9.dp, bottom = 9.dp, end = 4.dp),
+            .padding(start = 16.dp, top = 13.dp, bottom = 13.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
             "${index + 1}",
-            color = if (isCurrent) Yt.Live else Yt.TextSub,
-            fontSize = 14.sp, fontWeight = FontWeight.Bold,
+            color = if (dark) {
+                if (isCurrent) Yt.Live else FsPanelTextSub
+            } else if (isCurrent) Yt.Live else Yt.TextSub,
+            fontSize = 15.sp, fontWeight = FontWeight.Bold,
             modifier = Modifier.width(30.dp)
         )
-        ChannelLogo(channel, 38.dp)
-        Spacer(Modifier.width(8.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            // 频道名一行显示（2026-12-18）：频道名独占一整行（不再与画质徽标/「播放中」/
+        ChannelLogo(channel, 44.dp)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // 频道名一行显示：频道名独占一整行（不再与画质徽标/「播放中」/
             // 线路数挤同一行），单行完整显示，不换行、不滚动、不省略号；
-            // 序号 38→30dp、台标 44→38dp、字号 16→15sp，常见长频道名一行放得下
+            // 序号 30dp、台标 44dp、字号 17sp 加粗，常见长频道名一行放得下
             Text(
                 channel.name,
-                color = if (isCurrent) Yt.Accent else Yt.BtnText,
-                fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                color = if (dark) {
+                    if (isCurrent) Yt.Accent else FsPanelText
+                } else if (isCurrent) Yt.Accent else Yt.BtnText,
+                // 频道名 15->17sp、加粗，单行完整显示
+                fontSize = 17.sp, fontWeight = FontWeight.Bold,
                 maxLines = 1, overflow = TextOverflow.Clip
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     now?.let { "${fmtTime(it.startMs)}  ${it.title}" } ?: channel.group,
-                    color = Yt.TextSub, fontSize = 12.sp,
+                    color = if (dark) FsPanelTextSub else Yt.TextSub, fontSize = 13.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(Modifier.width(6.dp))
-                QualityBadge(channel.name, fontSize = 10)
+                QualityBadge(channel.name, fontSize = 11)
                 if (isCurrent) {
                     Spacer(Modifier.width(8.dp))
                     // 「播放中」只留绿点+绿色粗字，不铺底色块（第2项）
@@ -1772,17 +1834,18 @@ private fun PhoneChannelRow(
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(Yt.Live))
                         Spacer(Modifier.width(4.dp))
-                        Text("播放中", color = Yt.Live, fontSize = 11.sp,
+                        Text("播放中", color = Yt.Live, fontSize = 12.sp,
                             fontWeight = FontWeight.Bold)
                     }
                 }
                 if (channel.lines.size > 1) {
                     Spacer(Modifier.width(8.dp))
-                    Text("${channel.lines.size} 线路", color = Yt.TextSub, fontSize = 11.sp)
+                    Text("${channel.lines.size} 线路",
+                        color = if (dark) FsPanelTextSub else Yt.TextSub, fontSize = 12.sp)
                 }
             }
             if (now != null) {
-                ProgrammeProgress(now, Modifier.fillMaxWidth(), height = 3.dp)
+                ProgrammeProgress(now, Modifier.fillMaxWidth(), height = 4.dp)
             }
         }
         if (inHiddenGroup) {
@@ -1814,8 +1877,9 @@ private fun PhoneChannelRow(
                 Icons.Filled.Star,
                 contentDescription = if (state.isFavorite(channel)) "取消收藏" else "收藏",
                 tint = if (state.isFavorite(channel)) Yt.Warning
-                else Yt.TextSub.copy(alpha = 0.45f),
-                modifier = Modifier.size(21.dp)
+                else if (dark) FsPanelTextSub.copy(alpha = 0.8f)
+                else Yt.TextSub.copy(alpha = 0.6f),
+                modifier = Modifier.size(24.dp)
             )
         }
     }
@@ -2629,18 +2693,24 @@ private fun PhoneFullscreen(
             modifier = Modifier.fillMaxSize()
         ) {
             Box(
-                Modifier.fillMaxSize().background(Yt.ScrimLight)
+                // 面板外遮罩 50% 黑，压暗面板外的播放画面，与半透明深底面板分出层次
+                Modifier.fillMaxSize().background(Yt.ScrimMedium)
                     .clickable { onCloseList() }
             ) {
                 BoxWithConstraints(
                     Modifier.align(Alignment.CenterStart).fillMaxHeight()
                 ) {
-                    val panelWidth = minOf(maxWidth * 0.82f, 360.dp)
+                    // 横屏全屏高度只有约 360dp、面板太窄行内挤成一团：
+                    // 加宽到屏宽 62%/上限 460dp，频道名+节目名+线路数一行放得下
+                    val panelWidth = minOf(maxWidth * 0.62f, 460.dp)
                     Column(
                         Modifier.width(panelWidth).fillMaxHeight()
-                            // 全屏选台覆盖层同步去色块（第2项）：不用 Panel 实色底与描边框，
-                            // 只留一层中性半透明黑纱衬在播放画面上；2026-12-18 再浅一档 50%->40%
-                            .background(Yt.ScrimLight)
+                            // 全屏选台面板改半透明深底（2026-12-18 用户要求）：
+                            // 上一轮是不透明奶油底，现改约 85% 黑半透明：透出一点
+                            // 画面氛围，但 85% 不透明度足以挡住画面、文字不再被干扰；
+                            // 配浅色文字与橙色选中态（见 FsPanel* 常量）
+                            .background(FsPanelBg)
+                            .border(1.dp, Yt.Accent.copy(alpha = 0.55f))
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
@@ -2648,10 +2718,11 @@ private fun PhoneFullscreen(
                     ) {
                         Row(
                             Modifier.fillMaxWidth()
-                                .padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 2.dp),
+                                .padding(start = 16.dp, end = 6.dp, top = 16.dp, bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("频道", color = Yt.TextMain, fontSize = 19.sp,
+                            // 标题 19->22sp 加粗，与列表字号拉开层级；半透明深底上用奶油白字
+                            Text("频道", color = FsPanelText, fontSize = 22.sp,
                                 fontWeight = FontWeight.Bold)
                             Spacer(Modifier.weight(1f))
                             val listCloseFocus = remember { FocusRequester() }
@@ -2667,13 +2738,21 @@ private fun PhoneFullscreen(
                                 modifier = Modifier.focusRequester(listCloseFocus)
                             ) {
                                 Icon(Icons.Filled.Close, contentDescription = "关闭频道列表",
-                                    tint = Yt.TextSub)
+                                    tint = FsPanelText)
                             }
                         }
+                        // 标题与列表之间加 1dp 分隔线，分组/频道分栏更清晰
+                        HorizontalDivider(
+                            color = FsPanelCardBorder, thickness = 1.dp,
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        )
                         PhoneChannelList(
                             state = state,
                             group = group,
                             query = "",
+                            // 全屏覆盖层用半透明深底版：chip/行/卡片改浅色字 + 深色半透明底
+                            opaquePanel = true,
+                            darkPanel = true,
                             onGroupChange = onGroupChange,
                             onPlay = { index ->
                                 state.playChannelAt(index)

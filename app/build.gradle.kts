@@ -117,6 +117,11 @@ dependencies {
     implementation("androidx.media3:media3-datasource:$media3")
     implementation("androidx.media3:media3-datasource-rtmp:$media3")
     implementation("androidx.media3:media3-exoplayer-smoothstreaming:$media3")
+    // Media3 FFmpeg 音频扩展（本工程内引入的 1.5.1 源码模块，
+    // libraries/decoder-ffmpeg）：只开 mp3 解码器，MP2 软解兜底用。
+    // 没编出原生库时模块仍能编译，运行时 FfmpegLibrary.isAvailable()
+    // 为 false，MP2 走老路，不崩溃。
+    implementation(project(":decoder-ffmpeg"))
 
     implementation("io.coil-kt:coil-compose:2.7.0")
 

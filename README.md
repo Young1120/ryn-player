@@ -41,6 +41,13 @@ YunMu Live — a clean IPTV player. 简洁清新的 Android IPTV 直播播放器
 
 不支持 RTMP、UDP 组播源，遇到时会自动切换到同频道的下一条线路。
 
+MP2 音频（MPEG-1/2 Layer II）：多数设备没有 MP2 系统解码器，工程内已接
+Media3 FFmpeg 软解扩展（`libraries/decoder-ffmpeg`，只开 `mp3` 解码器，
+覆盖 MP1/MP2/MP3），设备解码器优先、软解只兜底；AC3/DTS 等仍需切线。
+FFmpeg 原生库须按 `libraries/decoder-ffmpeg/BUILD-MP3.md` 另行编译
+（FFmpeg 6.0，LGPL，见同目录 `FFMPEG-合规说明.md`），没编时 MP2 仍
+无声并可能自动切线，不影响其他功能与出包。
+
 ## 从源码构建
 
 需要 JDK 17 与 Android SDK（platform 35、build-tools 35.0.0）：

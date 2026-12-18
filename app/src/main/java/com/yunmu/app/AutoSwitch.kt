@@ -197,6 +197,11 @@ object LiveWindowPolicy {
  * audio/mpeg-L2 在多数设备上没有任何系统解码器认领，轨道直接被标
  * unsupported、不选轨、也不报 onPlayerError，只剩有画面没声音。
  * 所以 MP2 无声一般不是选轨漏了，而是设备真没有该编码的解码器。
+ * 2026-12-18 改方案：接 Media3 FFmpeg 扩展（只开 mp3 解码器），
+ * FfmpegLibrary 把 audio/mpeg-L1/L2 全映射到 "mp3" 解码器，
+ * 其统一解码路径按帧头 layer 分支处理 Layer I/II/III，MP2 由
+ * FFmpeg 软解兜底直接出声；AC3/DTS 等仍不在 mp3 解码器覆盖范围，
+ * 只能切线。见 shouldAutoSwitchForUnsupported。
  */
 object AudioCodecPolicy {
     /** 是否 MP2（MPEG-1/2 Layer II）：mime 优先，CODECS 里写 mp2 也算 */
@@ -209,6 +214,32 @@ object AudioCodecPolicy {
     fun isMp1(mimeType: String?, codecs: String?): Boolean {
         if (mimeType?.equals("audio/mpeg-L1", ignoreCase = true) == true) return true
         return codecTokens(codecs).any { it == "mp1" || it.startsWith("mp1.") }
+    }
+
+    /** 是否 MPEG 音频（MP1/MP2/MP3）：FFmpeg 扩展只开 mp3 一个解码器，
+     * 但该解码器按帧头 layer 分支处理 Layer I/II/III，三种都解得了
+     * （Media3 的 FfmpegLibrary 也是把 audio/mpeg、audio/mpeg-L1、
+     * audio/mpeg-L2 全映射到 "mp3" 解码器）。显示名 MP1/MP2/MP3 即此类。 */
+    fun isMpegAudio(label: String): Boolean =
+        label == "MP1" || label == "MP2" || label == "MP3"
+
+    /**
+     * 编码不支持时是否值得自动切线（纯逻辑，供 AppState.scheduleNoAudioCheck
+     * 与单测共用）：
+     * - labels 为空 → 不切；
+     * - 全是 MPEG 音频且 FFmpeg 软解可用 → 不切：软解直接出声，切线反而
+     *   把能播的线路换掉（2026-12-18 用户反馈的根因）；
+     * - 全是 MPEG 音频但软解不可用（原生库没编进本版）→ 切：反正本线
+     *   出不了声，换 AAC 线比一直静音强；
+     * - 混有 FFmpeg 也解不了的编码（AC3/DTS/EAC3 等）→ 切。
+     */
+    fun shouldAutoSwitchForUnsupported(
+        labels: List<String>,
+        ffmpegAvailable: Boolean
+    ): Boolean {
+        if (labels.isEmpty()) return false
+        if (labels.all { isMpegAudio(it) }) return !ffmpegAvailable
+        return true
     }
 
     /** CODECS 字符串按逗号拆成小写 token（"mp2" / "mp4a.40.2" 这类写法） */

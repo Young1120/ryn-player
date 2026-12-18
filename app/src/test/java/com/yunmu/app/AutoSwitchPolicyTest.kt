@@ -78,6 +78,50 @@ class AutoSwitchPolicyTest {
     }
 
     @Test
+    fun mpegAudioLabelsAreFfmpegMp3Decodable() {
+        // FFmpeg 只开 mp3 一个解码器，但它按帧头 layer 分支处理
+        // Layer I/II/III，所以 MP1/MP2/MP3 都算 MPEG 音频可软解
+        assertTrue(AudioCodecPolicy.isMpegAudio("MP1"))
+        assertTrue(AudioCodecPolicy.isMpegAudio("MP2"))
+        assertTrue(AudioCodecPolicy.isMpegAudio("MP3"))
+        assertFalse(AudioCodecPolicy.isMpegAudio("AC3"))
+        assertFalse(AudioCodecPolicy.isMpegAudio("DTS"))
+        assertFalse(AudioCodecPolicy.isMpegAudio("AAC"))
+    }
+
+    @Test
+    fun shouldAutoSwitchForUnsupportedMp2Gate() {
+        // MP2 + FFmpeg 软解可用 → 不切线，软解直接出声（2026-12-18 改方案）
+        assertFalse(
+            AudioCodecPolicy.shouldAutoSwitchForUnsupported(listOf("MP2"), true)
+        )
+        assertFalse(
+            AudioCodecPolicy.shouldAutoSwitchForUnsupported(
+                listOf("MP1", "MP2"), true
+            )
+        )
+        // MP2 + 软解不可用（原生库没编进本版）→ 仍切线，总比静音强
+        assertTrue(
+            AudioCodecPolicy.shouldAutoSwitchForUnsupported(listOf("MP2"), false)
+        )
+        // AC3/DTS：FFmpeg 只开 mp3，解不了 → 切线，与软解可用与否无关
+        assertTrue(
+            AudioCodecPolicy.shouldAutoSwitchForUnsupported(listOf("AC3"), true)
+        )
+        assertTrue(
+            AudioCodecPolicy.shouldAutoSwitchForUnsupported(listOf("DTS"), true)
+        )
+        // 混合：MP2 + AC3 → 有一条解不了 → 切
+        assertTrue(
+            AudioCodecPolicy.shouldAutoSwitchForUnsupported(listOf("MP2", "AC3"), true)
+        )
+        // 空列表 → 不切
+        assertFalse(
+            AudioCodecPolicy.shouldAutoSwitchForUnsupported(emptyList(), true)
+        )
+    }
+
+    @Test
     fun severeDroppedFramesNeedsThreshold() {
         assertFalse(AutoSwitchPolicy.isSevereDroppedFrames(59))
         assertTrue(AutoSwitchPolicy.isSevereDroppedFrames(60))

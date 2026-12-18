@@ -8,6 +8,8 @@ local.properties
 signing.properties
 # 自用版默认订阅源只放构建机本地，不进公开仓库（公开版不内置默认源的约定）
 app/src/personal/assets/
+# FFmpeg 源码与编译产物（按 libraries/decoder-ffmpeg/BUILD-MP3.md 本地构建，不进仓库）
+libraries/decoder-ffmpeg/src/main/jni/ffmpeg/
 *.apk
 *.aab
 captures/
