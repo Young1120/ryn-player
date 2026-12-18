@@ -1446,14 +1446,16 @@ private fun PhoneChannelList(
           ) {
             items(groups, key = { it }) { g ->
                 val selected = g == group && query.isBlank()
+                // 分组 chip 透明（第2项）：无底无描边，选中只用主色粗字区分
                 YtChip(
                     selected = selected,
                     onClick = { requestGroup(g) },
+                    transparent = true,
                     modifier = Modifier.height(48.dp).padding(horizontal = 14.dp)
                 ) {
                     Text(
                         g,
-                        color = ytChipContentColor(selected),
+                        color = ytGhostChipContentColor(selected),
                         fontSize = 14.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 1, softWrap = false
@@ -1597,21 +1599,23 @@ private fun ToolChip(
     // YtChip 本身没有内边距，内容多大 chip 就多大：这里给 14dp 横向内边距、
     // 高 48dp，图标 17dp、字 13sp，图标字间距 5dp；调用方不再用 weight 压宽度，
     // 文字不设省略（横滚行里按内容自宽，窄屏也不会被截断）
+    // 工具 chip 透明（第2项）：无底无描边，选中只用主色图标+主色粗字区分
     YtChip(
         selected = selected,
         onClick = onClick,
         shape = RoundedCornerShape(19.dp),
+        transparent = true,
         modifier = modifier.height(48.dp).padding(horizontal = 14.dp)
     ) {
         Icon(
             icon, contentDescription = label,
-            tint = if (selected) Yt.DarkText else Yt.Accent,
+            tint = Yt.Accent,
             modifier = Modifier.size(17.dp)
         )
         Spacer(Modifier.width(5.dp))
         Text(
             label,
-            color = ytChipContentColor(selected),
+            color = ytGhostChipContentColor(selected),
             fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1, softWrap = false
@@ -1648,10 +1652,12 @@ private fun PhoneChannelCard(
     Column(
         Modifier.focusRequester(itemFocus)
             .clip(RoundedCornerShape(18.dp))
-            .background(Yt.BtnBg)
+            // 网格卡片透明（第2项）：无底；正在播的卡片只加 1dp 主色描边，
+            // 其余无描边；正在播的频道名用主色区分
+            .background(Color.Transparent)
             .border(
-                1.dp,
-                Yt.BtnBorder,
+                if (isCurrent) 1.dp else 0.dp,
+                if (isCurrent) Yt.Accent else Color.Transparent,
                 RoundedCornerShape(18.dp)
             )
             .combinedClickable(
@@ -1666,7 +1672,7 @@ private fun PhoneChannelCard(
         // 长频道名两行换行，不一律省略号
         Text(
             channel.name,
-            color = Yt.BtnText,
+            color = if (isCurrent) Yt.Accent else Yt.BtnText,
             fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 2, overflow = TextOverflow.Ellipsis
         )
@@ -1717,10 +1723,12 @@ private fun PhoneChannelRow(
         Modifier.fillMaxWidth()
             .focusRequester(itemFocus)
             .clip(RoundedCornerShape(16.dp))
-            .background(Yt.BtnBg)
+            // 频道行透明（第2项）：无底；正在播的行只加 1dp 主色描边，
+            // 其余无描边；正在播的频道名用主色区分
+            .background(Color.Transparent)
             .border(
-                1.dp,
-                Yt.BtnBorder,
+                if (isCurrent) 1.dp else 0.dp,
+                if (isCurrent) Yt.Accent else Color.Transparent,
                 RoundedCornerShape(16.dp)
             )
             .combinedClickable(
@@ -1742,7 +1750,7 @@ private fun PhoneChannelRow(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     channel.name,
-                    color = Yt.BtnText,
+                    color = if (isCurrent) Yt.Accent else Yt.BtnText,
                     fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
@@ -1751,10 +1759,8 @@ private fun PhoneChannelRow(
                 QualityBadge(channel.name, fontSize = 10)
                 if (isCurrent) {
                     Spacer(Modifier.width(8.dp))
+                    // 「播放中」只留绿点+绿色粗字，不铺底色块（第2项）
                     Row(
-                        Modifier.clip(RoundedCornerShape(7.dp))
-                            .background(Yt.Live.copy(alpha = 0.18f))
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(Modifier.size(6.dp).clip(CircleShape).background(Yt.Live))
@@ -1779,9 +1785,9 @@ private fun PhoneChannelRow(
         if (inHiddenGroup) {
             Spacer(Modifier.width(8.dp))
             Row(
+                // 「恢复显示」同步透明（第2项）：无底无描边，只用主色文字+图标
                 Modifier.clip(RoundedCornerShape(10.dp))
-                    .background(Yt.BtnBg)
-                    .border(1.dp, Yt.BtnBorder, RoundedCornerShape(10.dp))
+                    .background(Color.Transparent)
                     .clickable {
                         state.toggleHidden(channel)
                         onToast("已恢复显示 ${channel.name}")
@@ -1791,13 +1797,14 @@ private fun PhoneChannelRow(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Icon(Icons.Filled.Check, contentDescription = null,
-                    tint = Yt.BtnText, modifier = Modifier.size(15.dp))
-                Text("恢复显示", color = Yt.BtnText, fontSize = 12.sp,
+                    tint = Yt.Accent, modifier = Modifier.size(15.dp))
+                Text("恢复显示", color = Yt.Accent, fontSize = 12.sp,
                     fontWeight = FontWeight.Bold)
             }
         }
         YtIconButton(
             onClick = { state.toggleFavorite(channel) },
+            transparent = true,
             modifier = Modifier.size(48.dp)
         ) {
             Icon(
@@ -2627,8 +2634,9 @@ private fun PhoneFullscreen(
                     val panelWidth = minOf(maxWidth * 0.82f, 360.dp)
                     Column(
                         Modifier.width(panelWidth).fillMaxHeight()
-                            .background(Yt.Panel)
-                            .border(1.dp, Yt.Outline.copy(alpha = 0.6f))
+                            // 全屏选台覆盖层同步去色块（第2项）：不用 Panel 实色底与描边框，
+                            // 只留一层中性半透明黑纱衬在播放画面上
+                            .background(Yt.ScrimMedium)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
@@ -2651,6 +2659,7 @@ private fun PhoneFullscreen(
                             }
                             YtIconButton(
                                 onClick = onCloseList,
+                                transparent = true,
                                 modifier = Modifier.focusRequester(listCloseFocus)
                             ) {
                                 Icon(Icons.Filled.Close, contentDescription = "关闭频道列表",

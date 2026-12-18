@@ -6,6 +6,8 @@ local.properties
 *.keystore
 *.jks
 signing.properties
+# 自用版默认订阅源只放构建机本地，不进公开仓库（公开版不内置默认源的约定）
+app/src/personal/assets/
 *.apk
 *.aab
 captures/

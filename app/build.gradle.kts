@@ -11,29 +11,39 @@ android {
     compileSdk = 35
     buildToolsVersion = "35.0.0"
 
+    // 分发维度：public 公开版（无默认源）/ personal 自用版（内置默认源）。
+    // 注意：不用 buildConfigField（BuildConfig 分发曾触发 Worker Daemon 连接失败），
+    // 分发标记改放 flavor 源码集的 AppDistribution.kt（与 AppFlavor.kt 同模式）。
     flavorDimensions += "device"
+    flavorDimensions += "distribution"
     productFlavors {
+        create("public") {
+            dimension = "distribution"
+        }
+        create("personal") {
+            dimension = "distribution"
+        }
         create("tv") {
             dimension = "device"
             applicationId = "com.yunmu.tv"
             // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 0.5.4 / 20）
-            versionCode = 38
-            versionName = "1.0.2"
+            versionCode = 39
+            versionName = "1.0.3"
         }
         create("phone") {
             dimension = "device"
             applicationId = "com.yunmu.app"
             // 约定：TV / 手机双端版本号同步升版，两 flavor 的 versionCode/versionName 保持一致
-            versionCode = 38
-            versionName = "1.0.2"
+            versionCode = 39
+            versionName = "1.0.3"
         }
     }
 
     defaultConfig {
         minSdk = 23
         targetSdk = 35
-        versionCode = 38
-        versionName = "1.0.2"
+        versionCode = 39
+        versionName = "1.0.3"
         // 通用包：同时包含 32 位与 64 位 ARM native 库（Media3 等）
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")

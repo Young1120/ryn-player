@@ -26,6 +26,9 @@ import java.util.Locale
 import java.util.zip.GZIPInputStream
 import java.util.zip.Inflater
 import java.util.zip.InflaterInputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** 一条播放线路 */
 data class StreamLine(
@@ -1190,6 +1193,14 @@ class Store(context: Context) {
         get() = prefs.getString("epg_url", "") ?: ""
         set(v) = prefs.edit().putString("epg_url", v).apply()
 
+    /**
+     * 自用版默认订阅源是否已播种过（SharedPreferences 标志）：
+     * 只播种一次；用户删光订阅后不再重种，升级覆盖安装也不重复播种。
+     */
+    var defaultSourceSeeded: Boolean
+        get() = prefs.getBoolean("default_source_seeded", false)
+        set(v) = prefs.edit().putBoolean("default_source_seeded", v).apply()
+
     /** 是否自动采用订阅 m3u 头 x-tvg-url/url-tvg 的 EPG 地址（默认开） */
     var epgAutoEnabled: Boolean
         get() = prefs.getBoolean("epg_auto_enabled", true)
@@ -1649,6 +1660,234 @@ object FetchErrors {
         else -> e.message?.takeIf { it.isNotBlank() }
             ?: e.javaClass.simpleName
     }
+}
+
+/**
+ * 订阅源添加前预检（第4项）。
+ *
+ * 根因：原来三个添加入口（手动填地址 / 扫码推送 / 文件导入）只校验
+ * 地址格式、上限 50 个与去重，拉取与解析全在添加后才由刷新做——
+ * 坏源（域名不通、返回错误页/验证码页、空源、线路全死）先入库，
+ * 用户要等刷新失败才知道，设置页还显示「已添加」。
+ * 预检把「拉取→格式/条数→可播抽测→与现有版本比对」提前到入库前：
+ * 任何一步失败都只报具体原因、不添加；全部通过才入库并刷新。
+ *
+ * 判定口径（避免误杀正常源）：
+ * - 拉取失败：直接拒绝，原因用 FetchErrors.describe 讲清（DNS/超时/SSL 等）；
+ * - 格式/条数：解析出 0 个频道即拒绝，并区分空源 / HTML 错误页 / 格式无法识别；
+ * - 可播抽测：只抽 [PROBE_SAMPLE_SIZE] 条（首/中/末频道各取首条线路，
+ *   覆盖不同分组），HTTP HEAD 不通再试 GET（有的源禁 HEAD）；
+ *   只有「可测线路全部失败」才拒绝——单个死链在大型公开源里常见，
+ *   全拒会误杀好源；部分失败只记警告随成功消息一起报；
+ *   非 http(s) 线路（rtmp/rtsp 等）无法用 HTTP 抽测，计入跳过、不判死；
+ * - 版本比对：同一地址已有缓存时算 SHA-256，比对内容是否与缓存一致
+ *   （一致即无更新）；再与已有订阅的缓存解析结果比对频道重合数，
+ *   重合只提示、不拦截——重合源当备份是合法用法。
+ * 预检是网络 IO，必须在 IO 线程跑（调用方用挂起函数，见 SettingsForm）。
+ */
+sealed class SourceCheckResult {
+    /** 预检通过：[warnings] 为不拦截的提醒（部分线路抽测失败、无更新等） */
+    data class Ok(
+        val channelCount: Int,
+        val lineCount: Int,
+        val probeOk: Int,
+        val probeFailed: Int,
+        val probeSkipped: Int,
+        val overlapCount: Int,
+        val existingChannelCount: Int,
+        val unchangedFromCache: Boolean,
+        val warnings: List<String>
+    ) : SourceCheckResult() {
+        /** 成功消息：条数 + 抽测结果 + 比对结论，供设置页直接显示 */
+        fun describe(): String = buildString {
+            append("共 $channelCount 个频道、$lineCount 条线路")
+            val probed = probeOk + probeFailed
+            if (probed > 0) append("，可播抽测 $probeOk/$probed 通过")
+            if (probeSkipped > 0) append("，$probeSkipped 条非 http(s) 线路未抽测")
+            if (unchangedFromCache) append("；内容与本地缓存版本一致，无更新")
+            if (overlapCount > 0) append("；其中 $overlapCount 个频道已存在于其他订阅中")
+            if (warnings.isNotEmpty()) append("。注意：${warnings.joinToString("；")}")
+        }
+    }
+
+    /** 预检失败：[reason] 为具体原因，调用方原样提示、不添加 */
+    data class Failed(val reason: String) : SourceCheckResult()
+}
+
+/** 单条线路抽测结果：Ok=通；Failed=明确不通；Skipped=无法用 HTTP 抽测 */
+sealed class ProbeOutcome {
+    object Ok : ProbeOutcome()
+    data class Failed(val reason: String) : ProbeOutcome()
+    data class Skipped(val reason: String) : ProbeOutcome()
+}
+
+object SourcePrecheck {
+    /** 抽测采样数：首/中/末频道各取首条线路，覆盖不同分组 */
+    const val PROBE_SAMPLE_SIZE = 3
+    /** 单条线路抽测超时：HEAD+GET 各一次，总耗时有界，不拖添加流程 */
+    private const val PROBE_TIMEOUT_MS = 5_000
+
+    /** 格式/条数校验：返回拦截原因，null 表示通过 */
+    fun formatProblem(text: String, result: ParseResult): String? {
+        if (text.isBlank()) return "订阅内容为空"
+        if (result.channels.isNotEmpty()) return null
+        val head = text.trimStart()
+        return when {
+            head.startsWith("#EXTM3U") ->
+                "订阅文件为空：含 #EXTM3U 但解析出 0 个频道"
+            head.contains("<html", ignoreCase = true) ->
+                "拉到的不是订阅文件，可能是网站错误页/验证码页（返回了 HTML）"
+            else -> "格式无法识别：既不是 m3u（无 #EXTM3U/#EXTINF），" +
+                "也不是「频道名,地址」文本格式"
+        }
+    }
+
+    /** 抽测采样：首/中/末频道各取首条线路，去重；频道不足时有几取几 */
+    fun sampleStreamUrls(channels: List<Channel>, size: Int = PROBE_SAMPLE_SIZE): List<String> {
+        if (channels.isEmpty() || size <= 0) return emptyList()
+        val picks = when {
+            channels.size <= size -> channels.indices.toList()
+            else -> (0 until size).map { (it * (channels.size - 1)) / (size - 1) }
+        }
+        return picks.mapNotNull { channels.getOrNull(it)?.lines?.firstOrNull()?.url }
+            .map { it.trim() }.filter { it.isNotBlank() }.distinct()
+    }
+
+    /** HTTP 状态码是否算通：2xx 正常，3xx 重定向（连接层默认跟随，见到即算通） */
+    fun isOkHttpStatus(code: Int): Boolean = code in 200..399
+
+    /**
+     * 抽测单条线路（阻塞 IO，调用方放 IO 线程）：
+     * 先 HEAD，HEAD 不被接受时再 GET（Range 只取 1 字节，不下载整条流）；
+     * 任一方法通即算通。非 http(s) 线路无法用 HTTP 抽测，计入跳过。
+     */
+    fun probeStreamUrl(url: String): ProbeOutcome {
+        val trimmed = url.trim()
+        val scheme = trimmed.substringBefore("://", "").lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") {
+            return ProbeOutcome.Skipped("非 http(s) 线路（$scheme），无法用 HTTP 抽测")
+        }
+        var lastCode = -1
+        var lastError: Exception? = null
+        // 有的源禁 HEAD（如 405/403），HEAD 失败不直接判死，GET 再试一次
+        for (method in listOf("HEAD", "GET")) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(trimmed).openConnection() as HttpURLConnection).apply {
+                    requestMethod = method
+                    connectTimeout = PROBE_TIMEOUT_MS
+                    readTimeout = PROBE_TIMEOUT_MS
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "YunMuLive/1.0")
+                    if (method == "GET") setRequestProperty("Range", "bytes=0-0")
+                }
+                val code = conn.responseCode
+                runCatching { conn.inputStream?.close() }
+                if (isOkHttpStatus(code)) return ProbeOutcome.Ok
+                lastCode = code
+            } catch (e: Exception) {
+                lastError = e
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+        return if (lastCode > 0) ProbeOutcome.Failed("HTTP $lastCode")
+        else ProbeOutcome.Failed(FetchErrors.describe(lastError ?: IllegalStateException("抽测失败")))
+    }
+
+    /** 远程订阅预检：拉取 → 格式/条数 → 抽测 → 版本比对 */
+    suspend fun checkRemote(url: String, userAgent: String, store: Store): SourceCheckResult {
+        val text = try {
+            // 手动添加的源与刷新时一致放行私有地址（家里 NAS/局域网源合法）；
+            // 拉取本身走 Fetcher 的镜像兜底与总时限（30 秒），不会无限挂起
+            withContext(Dispatchers.IO) { Fetcher.fetchText(url, userAgent, allowPrivate = true) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return SourceCheckResult.Failed("拉取订阅失败：${FetchErrors.describe(e)}")
+        }
+        val cached = runCatching { withContext(Dispatchers.IO) { store.readCache(url) } }.getOrNull()
+        return checkText(text, store, cachedText = cached)
+    }
+
+    /** 本地文件订阅预检：内容已在手里，只做格式/条数 → 抽测（无缓存可比对） */
+    suspend fun checkLocal(text: String, store: Store): SourceCheckResult =
+        checkText(text, store, cachedText = null)
+
+    private suspend fun checkText(
+        text: String,
+        store: Store,
+        cachedText: String?
+    ): SourceCheckResult {
+        val result = withContext(Dispatchers.Default) { PlaylistParser.parse(text) }
+        formatProblem(text, result)?.let { return SourceCheckResult.Failed(it) }
+        val unchanged = cachedText != null && sha256Hex(cachedText) == sha256Hex(text)
+        val (overlap, existingTotal) = withContext(Dispatchers.Default) {
+            overlapWithExisting(store, result.channels)
+        }
+        val samples = sampleStreamUrls(result.channels)
+        val outcomes = withContext(Dispatchers.IO) {
+            samples.map { it to probeStreamUrl(it) }
+        }
+        val probeOk = outcomes.count { it.second is ProbeOutcome.Ok }
+        val failed = outcomes.filter { it.second is ProbeOutcome.Failed }
+        val probeSkipped = outcomes.count { it.second is ProbeOutcome.Skipped }
+        val warnings = mutableListOf<String>()
+        if (unchanged) warnings += "内容与本地缓存版本一致，无更新"
+        if (overlap > 0 && overlap == result.channels.size) {
+            warnings += "全部频道均已存在于其他订阅中"
+        }
+        if (failed.isNotEmpty()) {
+            val detail = failed.joinToString("；") { (u, o) ->
+                "${hostOf(u)}：${(o as ProbeOutcome.Failed).reason}"
+            }
+            if (probeOk == 0 && probeSkipped == 0) {
+                // 可测线路全死：源大概率已失效或当前网络无法访问，拒绝添加
+                return SourceCheckResult.Failed("可播抽测全部失败（${samples.size} 条线路）：$detail")
+            }
+            warnings += "抽测 ${failed.size} 条线路不通：$detail"
+        }
+        if (samples.isEmpty()) warnings += "没有可抽测的线路"
+        return SourceCheckResult.Ok(
+            channelCount = result.channels.size,
+            lineCount = result.channels.sumOf { it.lines.size },
+            probeOk = probeOk,
+            probeFailed = failed.size,
+            probeSkipped = probeSkipped,
+            overlapCount = overlap,
+            existingChannelCount = existingTotal,
+            unchangedFromCache = unchanged,
+            warnings = warnings
+        )
+    }
+
+    /**
+     * 与现有版本比对：解析各已有订阅的缓存（本地源读文件），
+     * 算新源频道 key 已存在多少、已有订阅共多少频道；任一源缓存损坏只跳过该源。
+     */
+    private fun overlapWithExisting(store: Store, newChannels: List<Channel>): Pair<Int, Int> {
+        val newKeys = newChannels.map { it.key }.toSet()
+        val existingKeys = mutableSetOf<String>()
+        for (src in runCatching { store.loadSources() }.getOrDefault(emptyList())) {
+            runCatching {
+                val text = if (store.isLocalSource(src.url)) store.readLocalSource(src.url)
+                else store.readCache(src.url)
+                if (text != null) {
+                    PlaylistParser.parse(text).channels.mapTo(existingKeys) { it.key }
+                }
+            }
+        }
+        return (newKeys intersect existingKeys).size to existingKeys.size
+    }
+
+    private fun hostOf(url: String): String =
+        runCatching { URL(url).host }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: url.take(60)
+
+    /** 与 Store 内部同款 SHA-256（Store.sha256Hex 是私有的，这里单独立一份） */
+    private fun sha256Hex(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xFF) }
 }
 
 object Fetcher {

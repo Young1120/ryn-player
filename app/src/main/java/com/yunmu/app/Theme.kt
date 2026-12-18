@@ -485,12 +485,16 @@ fun YtSwitch(
 /**
  * 统一图标按钮：未选中带浅底+描边（不再是无底裸图标），聚焦橙底+奶油粗描边+放大。
  * 图标 tint 由调用方给出语义色时保留；聚焦时底色变橙，深色图标仍清晰。
+ *
+ * [transparent]=true 是选台页专用透明版（第2项）：无底无描边，
+ * 聚焦只加 2dp 主色描边+放大，图标本身颜色不变；其余页面仍走实色版。
  */
 @Composable
 fun YtIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    transparent: Boolean = false,
     content: @Composable () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -503,13 +507,24 @@ fun YtIconButton(
             .clip(RoundedCornerShape(14.dp))
             .background(
                 when {
+                    transparent -> Color.Transparent
                     focused -> Yt.Selected
                     else -> Yt.BtnBg
                 }
             )
             .border(
-                if (focused) 3.dp else 1.dp,
-                if (focused) Yt.Cream else Yt.BorderSoft.copy(alpha = 0.8f),
+                when {
+                    transparent && focused -> 2.dp
+                    focused -> 3.dp
+                    transparent -> 0.dp
+                    else -> 1.dp
+                },
+                when {
+                    transparent && focused -> Yt.Accent
+                    focused -> Yt.Cream
+                    transparent -> Color.Transparent
+                    else -> Yt.BorderSoft.copy(alpha = 0.8f)
+                },
                 RoundedCornerShape(14.dp)
             )
             .onFocusChanged { focused = it.hasFocus },
@@ -521,6 +536,9 @@ fun YtIconButton(
  * 统一选择片（分组/日期/工具/标签）：选中=橙底+深棕粗字+奶油描边，
  * 未选中与所有按钮同底同字同描边；
  * 聚焦（TV）与选中同为橙底并加奶油 3dp 粗描边+放大，状态不混淆。
+ *
+ * [transparent]=true 是选台页专用透明版（第2项）：无底无描边，
+ * 选中/聚焦只用主色文字+轻微主色描边区分，不铺橙底；其余页面仍走实色版。
  */
 @Composable
 fun YtChip(
@@ -528,6 +546,7 @@ fun YtChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     shape: RoundedCornerShape = RoundedCornerShape(20.dp),
+    transparent: Boolean = false,
     content: @Composable RowScope.() -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -537,10 +556,22 @@ fun YtChip(
         modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(shape)
-            .background(if (active) Yt.Selected else Yt.BtnBg)
+            .background(if (transparent) Color.Transparent else if (active) Yt.Selected else Yt.BtnBg)
             .border(
-                if (focused) 3.dp else if (selected) 2.dp else 1.dp,
-                if (active) Yt.Cream else Yt.BorderSoft,
+                when {
+                    transparent && focused -> 2.dp
+                    transparent && selected -> 1.dp
+                    focused -> 3.dp
+                    selected -> 2.dp
+                    transparent -> 0.dp
+                    else -> 1.dp
+                },
+                when {
+                    transparent && active -> Yt.Accent
+                    active -> Yt.Cream
+                    transparent -> Color.Transparent
+                    else -> Yt.BorderSoft
+                },
                 shape
             )
             .onFocusChanged { focused = it.hasFocus }
@@ -554,6 +585,46 @@ fun YtChip(
 /** chip/行内文字与图标在选中（橙底）时用的深棕色，未选中用主文字色 */
 fun ytChipContentColor(selected: Boolean): Color =
     if (selected) Yt.OnSelected else Yt.BtnText
+
+/** 透明 chip（选台页）的文字色：选中用主色高亮（调用方配粗字），未选中用主文字色 */
+fun ytGhostChipContentColor(selected: Boolean): Color =
+    if (selected) Yt.Accent else Yt.BtnText
+
+/**
+ * 透明文字按钮（选台页搜索弹窗等，第2项）：无底无描边；
+ * 聚焦时只用主色文字+2dp 主色描边+放大，不铺橙底。
+ * 禁用时只降文字透明度，不另铺底色。
+ */
+@Composable
+fun YtGhostButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: RoundedCornerShape = RoundedCornerShape(14.dp),
+    content: @Composable RowScope.() -> Unit
+) {
+    var focused by remember { mutableStateOf(false) }
+    val scale by animateFloatAsState(if (focused) 1.06f else 1f, label = "ghostBtnScale")
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        shape = shape,
+        border = BorderStroke(
+            if (focused) 2.dp else 0.dp,
+            if (focused) Yt.Accent else Color.Transparent
+        ),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = Color.Transparent,
+            contentColor = if (focused) Yt.Accent else Yt.BtnText,
+            disabledContainerColor = Color.Transparent,
+            disabledContentColor = Yt.DisabledText
+        ),
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .onFocusChanged { focused = it.hasFocus },
+        content = content
+    )
+}
 
 @Composable
 fun EmptyState(

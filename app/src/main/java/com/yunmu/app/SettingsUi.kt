@@ -96,6 +96,8 @@ class SettingsForm(
     var globalUa by mutableStateOf(store.globalUserAgent)
     var globalReferer by mutableStateOf(store.globalReferer)
     var message by mutableStateOf("")
+    /** 订阅预检进行中（第4项）：添加按钮据此禁用并改文案，防重复点、重复拉取 */
+    var checkingSource by mutableStateOf(false)
 
     // 基线：上次与 store 对齐时的值，用于区分「用户改的」与「外部改的」
     private var baseSources: List<SourceConfig> = sources.toList()
@@ -235,19 +237,46 @@ class SettingsForm(
     private fun normalizeUrl(url: String): String =
         url.trim().trimEnd('/')
 
-    /** 扫码推送确认后添加；上限/重复时提示并返回 false */
-    fun addPushedSource(name: String, url: String): Boolean {
+    /**
+     * 扫码推送确认后添加（第4项）：上限/重复先拦，再拉取预检，
+     * 预检失败只提示具体原因、不添加；通过才入库并刷新。
+     * 挂起函数：预检要发网络请求，调用方在协程里调（见 PushAddDialog）。
+     */
+    suspend fun addPushedSource(name: String, url: String): Boolean {
+        if (checkingSource) return false
         syncExternalChanges()
         checkAddable(url)?.let { message = it; return false }
-        sources += SourceConfig(name.ifBlank { "订阅源 ${sources.size + 1}" }, url.trim())
-        persistSources()
-        message = "已添加推送的订阅，正在刷新频道…"
-        onSourcesChanged(emptyList())
-        return true
+        val displayName = name.ifBlank { "订阅源 ${sources.size + 1}" }
+        checkingSource = true
+        message = "正在检查订阅源：拉取并抽测线路，请稍候…"
+        // 协程取消也复位 checkingSource，不让按钮永久禁用
+        val result = try {
+            SourcePrecheck.checkRemote(url.trim(), store.globalUserAgent, store)
+        } finally {
+            checkingSource = false
+        }
+        return when (result) {
+            is SourceCheckResult.Failed -> {
+                message = "未添加：${result.reason}"
+                false
+            }
+            is SourceCheckResult.Ok -> {
+                sources += SourceConfig(displayName, url.trim())
+                persistSources()
+                message = "已添加推送的订阅「$displayName」，${result.describe()}，正在刷新频道…"
+                onSourcesChanged(emptyList())
+                true
+            }
+        }
     }
 
-    /** 从本地文件导入的订阅（内容存本地）；上限/同名重复时提示并返回 false */
-    fun addLocalSource(name: String, content: String): Boolean {
+    /**
+     * 从本地文件导入的订阅（第4项）：内容存本地；上限/同名重复先拦，
+     * 再对文件内容做格式/条数/抽测预检（不拉取），失败不导入。
+     * 挂起函数：抽测要发网络请求，调用方已在协程里（见文件选择回调）。
+     */
+    suspend fun addLocalSource(name: String, content: String): Boolean {
+        if (checkingSource) return false
         syncExternalChanges()
         if (sources.size >= MAX_SOURCES) {
             message = "订阅源已达上限 $MAX_SOURCES 个，请先删除不用的再添加。"
@@ -261,26 +290,67 @@ class SettingsForm(
             message = "已有同名本地订阅「$name」，未重复导入；如需更新请先删除旧的。"
             return false
         }
-        sources += store.importLocalSource(name, content)
-        persistSources()
-        message = "已从文件导入，正在刷新频道…"
-        onSourcesChanged(emptyList())
-        return true
+        checkingSource = true
+        message = "正在检查订阅文件：解析并抽测线路，请稍候…"
+        // 协程取消也复位 checkingSource，不让按钮永久禁用
+        val result = try {
+            SourcePrecheck.checkLocal(content, store)
+        } finally {
+            checkingSource = false
+        }
+        return when (result) {
+            is SourceCheckResult.Failed -> {
+                message = "未导入：${result.reason}"
+                false
+            }
+            is SourceCheckResult.Ok -> {
+                sources += store.importLocalSource(name, content)
+                persistSources()
+                message = "已从文件导入「$name」，${result.describe()}，正在刷新频道…"
+                onSourcesChanged(emptyList())
+                true
+            }
+        }
     }
 
-    fun addSource() {
+    /**
+     * 手动添加（第4项）：地址格式/上限/去重先拦，再拉取预检，
+     * 预检失败只写 message、不添加、不清输入，方便改地址重试；
+     * 通过才入库、清输入并刷新。
+     * 挂起函数：预检要发网络请求，调用方在协程里调（见 SourceAddForm）。
+     */
+    suspend fun addSource(): Boolean {
+        if (checkingSource) return false
         syncExternalChanges()
         val url = newUrl.trim()
         if (!(url.startsWith("http://") || url.startsWith("https://"))) {
             message = "地址需以 http:// 或 https:// 开头。"
-            return
+            return false
         }
-        checkAddable(url)?.let { message = it; return }
-        sources += SourceConfig(newName.trim().ifBlank { "订阅源 ${sources.size + 1}" }, url)
-        persistSources()
-        newName = ""; newUrl = ""
-        message = "已添加，正在刷新频道…"
-        onSourcesChanged(emptyList())
+        checkAddable(url)?.let { message = it; return false }
+        val displayName = newName.trim().ifBlank { "订阅源 ${sources.size + 1}" }
+        checkingSource = true
+        message = "正在检查订阅源：拉取并抽测线路，请稍候…"
+        // 协程取消也复位 checkingSource，不让按钮永久禁用
+        val result = try {
+            SourcePrecheck.checkRemote(url, store.globalUserAgent, store)
+        } finally {
+            checkingSource = false
+        }
+        return when (result) {
+            is SourceCheckResult.Failed -> {
+                message = "未添加：${result.reason}"
+                false
+            }
+            is SourceCheckResult.Ok -> {
+                sources += SourceConfig(displayName, url)
+                persistSources()
+                newName = ""; newUrl = ""
+                message = "已添加「$displayName」，${result.describe()}，正在刷新频道…"
+                onSourcesChanged(emptyList())
+                true
+            }
+        }
     }
 
     // 文本字段改动标记：退出设置自动保存后据此刷新生效
@@ -615,6 +685,14 @@ private fun AboutBlock(state: AppState, big: Boolean, version: String = AppState
                 modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Yt.Accent)
                     .padding(horizontal = 8.dp, vertical = 3.dp)
             )
+            Spacer(Modifier.width(8.dp))
+            // 分发版本标签：公开版 / 自用版，装机后一眼能区分
+            Text(
+                AppDistribution.EDITION_LABEL, color = Yt.TextMain, fontSize = (fs - 2).sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(Yt.Card)
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            )
         }
         Text(
             "YunMu Live · 一屏万象，云端直连",
@@ -850,6 +928,8 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
     var pushUrl by remember { mutableStateOf<String?>(null) }
     var status by remember { mutableStateOf("正在启动…") }
     var remainSec by remember { mutableIntStateOf(300) }
+    // 预检是挂起函数，确认添加放协程里调（第4项）
+    val scope = rememberCoroutineScope()
     // 待确认的推送（未保存）与保存成功标记
     var pending by remember { mutableStateOf<Pair<String, String>?>(null) }
     var savedName by remember { mutableStateOf<String?>(null) }
@@ -973,19 +1053,26 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
                     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         YtPrimaryButton(
                             onClick = {
-                                if (form.addPushedSource(name, url)) {
-                                    savedName = name.ifBlank { "订阅源" }
-                                    status = "添加成功。"
-                                } else {
-                                    status = form.message
-                                    pending = null
+                                // 确认添加先预检（第4项）：失败只提示、不关闭弹窗，
+                                // 方便用户放弃或重推；成功才记名并关弹窗
+                                scope.launch {
+                                    if (form.addPushedSource(name, url)) {
+                                        savedName = name.ifBlank { "订阅源" }
+                                        status = "添加成功。"
+                                    } else {
+                                        status = form.message
+                                    }
                                 }
                             },
+                            enabled = !form.checkingSource,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.focusRequester(confirmFocus)
                         ) {
-                            Text("确认添加", fontSize = if (big) 20.sp else 16.sp,
-                                fontWeight = FontWeight.Bold)
+                            Text(
+                                if (form.checkingSource) "正在检查…" else "确认添加",
+                                fontSize = if (big) 20.sp else 16.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                         YtSecondaryButton(
                             onClick = { closeNow() },
@@ -1896,6 +1983,7 @@ internal fun programmeBadge(state: AppState, channel: Channel, programme: Progra
 @Composable
 private fun SourceAddForm(form: SettingsForm, big: Boolean) {
     val fs = if (big) 19 else 16
+    val scope = rememberCoroutineScope()
     if (big) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             YtTextField(form.newName, { form.newName = it }, "新源名称",
@@ -1911,13 +1999,18 @@ private fun SourceAddForm(form: SettingsForm, big: Boolean) {
             Modifier.fillMaxWidth(), fontSize = fs,
             placeholder = "https://example.com/iptv.m3u")
     }
+    // 添加先预检（第4项）：挂起函数放协程里调；检查中禁用按钮防重复提交
     YtPrimaryButton(
-        onClick = { form.addSource() },
+        onClick = { scope.launch { form.addSource() } },
+        enabled = !form.checkingSource,
         shape = RoundedCornerShape(14.dp),
         modifier = if (big) Modifier else Modifier.fillMaxWidth()
     ) {
         Icon(Icons.Filled.Add, contentDescription = null)
         Spacer(Modifier.width(6.dp))
-        Text("添加订阅源", fontSize = fs.sp, fontWeight = FontWeight.Bold)
+        Text(
+            if (form.checkingSource) "正在检查订阅源…" else "添加订阅源",
+            fontSize = fs.sp, fontWeight = FontWeight.Bold
+        )
     }
 }

@@ -490,6 +490,16 @@ fun TvApp(state: AppState, activity: MainActivity) {
                     KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> {
                         state.stepChannel(1); return@handler true
                     }
+                    // 频道键在失败卡下也直接换台（旧版靠落到通用分支才生效，
+                    // 与面板/工具条状态耦合；这里显式处理，失败态换台不依赖
+                    // 后面的通用分支）。媒体键上下台走 MainActivity
+                    // .handleMediaKey → stepChannel，同样不被 playError 拦截。
+                    KeyEvent.KEYCODE_CHANNEL_UP -> {
+                        state.stepChannel(1); return@handler true
+                    }
+                    KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                        state.stepChannel(-1); return@handler true
+                    }
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
                     KeyEvent.KEYCODE_NUMPAD_ENTER -> return@handler false
                 }
@@ -1945,12 +1955,14 @@ private fun TvChannelPanel(
     Box(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxSize()) {
             // 左侧选台面板（半透明，播放画面在右侧继续可见）
+            // 去色块（第2项）：不用 Yt.Panel 实色底与描边框，只留一层中性
+            // 半透明黑纱（ScrimMedium）衬在播放画面上，文字靠自身颜色保证可读，
+            // 不靠色块衬底；黑纱无色相，TV 深色与手机浅色主题下都只是压暗画面。
             Column(
                 Modifier.padding(start = 20.dp, top = 20.dp, bottom = 20.dp)
                     .fillMaxWidth(0.38f).fillMaxHeight()
                     .clip(RoundedCornerShape(22.dp))
-                    .background(Yt.Panel)
-                    .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                    .background(Yt.ScrimMedium)
                     .padding(horizontal = 20.dp, vertical = 16.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2102,8 +2114,8 @@ private fun TvChannelPanel(
                         Modifier.align(Alignment.BottomEnd)
                             .padding(end = 28.dp, bottom = 28.dp)
                             .width(300.dp)
-                            .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
-                            .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                            // 预览卡同步去色块（第2项）：与选台面板同一层黑纱，无描边框
+                            .clip(RoundedCornerShape(22.dp)).background(Yt.ScrimMedium)
                             .padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -2141,8 +2153,9 @@ private fun TvChannelPanel(
                 contentAlignment = Alignment.Center
             ) {
                 Column(
-                    Modifier.width(560.dp).clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
-                        .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                    // 搜索弹窗同步去色块（第2项）：与选台面板同一层黑纱，无描边框；
+                    // 外层遮罩（Bg 60%）仍保留，弹窗与播放画面分层才看得清
+                    Modifier.width(560.dp).clip(RoundedCornerShape(22.dp)).background(Yt.ScrimMedium)
                         .padding(24.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
@@ -2162,8 +2175,9 @@ private fun TvChannelPanel(
                             focusedTextColor = Yt.TextMain,
                             unfocusedTextColor = Yt.TextMain,
                             cursorColor = Yt.Accent,
-                            focusedContainerColor = Yt.Card,
-                            unfocusedContainerColor = Yt.Card
+                            // 输入框底同步透明（第2项）：只留描边，不铺卡片底色
+                            focusedContainerColor = Color.Transparent,
+                            unfocusedContainerColor = Color.Transparent
                         ),
                         modifier = Modifier.fillMaxWidth().focusRequester(fieldFocus)
                             .focusProperties {
@@ -2174,7 +2188,8 @@ private fun TvChannelPanel(
                             }
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        YtPrimaryButton(
+                        // 弹窗按钮同步透明（第2项）：不用实色主/次按钮，聚焦只描边+主色字
+                        YtGhostButton(
                             onClick = {
                                 showSearch = false
                                 focusedIndex = visible.firstOrNull()?.first ?: focusedIndex
@@ -2196,7 +2211,7 @@ private fun TvChannelPanel(
                         ) {
                             Text("查看结果", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                         }
-                        YtSecondaryButton(
+                        YtGhostButton(
                             onClick = {
                                 query = ""; showSearch = false
                                 scope.launch { delay(80); focusGroup(-1) }
@@ -2289,10 +2304,12 @@ private fun TvGroupItem(
         Modifier.fillMaxWidth()
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(RoundedCornerShape(16.dp))
-            .background(if (focused || selected) Yt.Selected else Yt.BtnBg)
+            // 分组行透明（第2项）：无底；聚焦 2dp 主色描边、选中 1dp 主色描边，
+            // 其余无描边；聚焦/选中只用主色文字区分，不铺橙底
+            .background(Color.Transparent)
             .border(
-                if (focused) 3.dp else if (selected) 2.dp else 1.dp,
-                if (focused || selected) Yt.Cream else Yt.BtnBorder,
+                if (focused) 2.dp else if (selected) 1.dp else 0.dp,
+                if (focused || selected) Yt.Accent else Color.Transparent,
                 RoundedCornerShape(16.dp)
             )
             .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocus() }
@@ -2315,7 +2332,7 @@ private fun TvGroupItem(
         }
         Text(
             label,
-            color = if (focused || selected) Yt.OnSelected else Yt.BtnText,
+            color = if (focused || selected) Yt.Accent else Yt.BtnText,
             fontSize = 19.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
             maxLines = 1,
@@ -2325,7 +2342,7 @@ private fun TvGroupItem(
                 .then(if (focused) Modifier.basicMarquee() else Modifier)
         )
         if (count != null) {
-            Text("$count", color = if (focused || selected) Yt.OnSelected else Yt.TextSub, fontSize = 15.sp)
+            Text("$count", color = if (focused || selected) Yt.Accent else Yt.TextSub, fontSize = 15.sp)
         }
     }
 }
@@ -2353,10 +2370,12 @@ private fun TvChannelItem(
                 shadowElevation = if (focused) 6f else 0f
             }
             .clip(RoundedCornerShape(18.dp))
-            .background(if (focused) Yt.Selected else Yt.BtnBg)
+            // 频道行透明（第2项）：无底；聚焦只加 2dp 主色描边，
+            // 未聚焦无描边；聚焦只用主色文字区分，不铺橙底
+            .background(Color.Transparent)
             .border(
-                if (focused) 3.dp else 1.dp,
-                if (focused) Yt.Cream else Yt.BtnBorder,
+                if (focused) 2.dp else 0.dp,
+                if (focused) Yt.Accent else Color.Transparent,
                 RoundedCornerShape(18.dp)
             )
             .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocused() }
@@ -2371,7 +2390,7 @@ private fun TvChannelItem(
     ) {
         Text(
             "${index + 1}",
-            color = if (focused) Yt.OnSelected else if (isCurrent) Yt.Live else Yt.TextSub,
+            color = if (focused) Yt.Accent else if (isCurrent) Yt.Live else Yt.TextSub,
             fontSize = 17.sp, fontWeight = FontWeight.Bold,
             modifier = Modifier.width(36.dp)
         )
@@ -2381,7 +2400,7 @@ private fun TvChannelItem(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     channel.name,
-                    color = if (focused) Yt.OnSelected else Yt.BtnText,
+                    color = if (focused) Yt.Accent else Yt.BtnText,
                     fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     // 聚焦时长频道名跑马看全，未聚焦省略号
@@ -2399,19 +2418,14 @@ private fun TvChannelItem(
                 }
                 if (isCurrent) {
                     Spacer(Modifier.width(10.dp))
-                    Box(
-                        Modifier.clip(RoundedCornerShape(8.dp))
-                            .background(Yt.Live.copy(alpha = 0.18f))
-                            .padding(horizontal = 10.dp, vertical = 3.dp)
-                    ) {
-                        Text("播放中", color = Yt.Live, fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold)
-                    }
+                    // 「播放中」只留绿色粗字，不铺底色块（第2项）
+                    Text("播放中", color = Yt.Live, fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold)
                 }
             }
             Text(
                 now?.title ?: channel.group,
-                color = if (focused) Yt.OnSelected else Yt.TextSub, fontSize = 14.sp,
+                color = if (focused) Yt.Accent else Yt.TextSub, fontSize = 14.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis
             )
             if (now != null && (focused || isCurrent)) {
@@ -2420,7 +2434,7 @@ private fun TvChannelItem(
         }
         if (channel.lines.size > 1) {
             Spacer(Modifier.width(10.dp))
-            Text("${channel.lines.size} 线路", color = if (focused) Yt.OnSelected else Yt.TextSub, fontSize = 14.sp)
+            Text("${channel.lines.size} 线路", color = if (focused) Yt.Accent else Yt.TextSub, fontSize = 14.sp)
         }
     }
 }
@@ -2484,10 +2498,12 @@ private fun TvProgrammeResults(
                     Row(
                         Modifier.fillMaxWidth()
                             .clip(RoundedCornerShape(16.dp))
-                            .background(if (focused) Yt.Selected else Yt.BtnBg)
+                            // 节目结果行同步透明（第2项）：无底；聚焦 2dp 主色描边，
+                            // 未聚焦无描边；聚焦只用主色文字区分
+                            .background(Color.Transparent)
                             .border(
-                                if (focused) 3.dp else 1.dp,
-                                if (focused) Yt.Cream else Yt.BtnBorder,
+                                if (focused) 2.dp else 0.dp,
+                                if (focused) Yt.Accent else Color.Transparent,
                                 RoundedCornerShape(16.dp)
                             )
                             .onFocusChanged { focused = it.isFocused }
@@ -2502,24 +2518,22 @@ private fun TvProgrammeResults(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(hit.programme.title, color = if (focused) Yt.OnSelected else Yt.BtnText, fontSize = 21.sp,
+                            Text(hit.programme.title, color = if (focused) Yt.Accent else Yt.BtnText, fontSize = 21.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
                                 "${hit.channel.name} · ${programmeWhenLabel(hit.programme)}" +
                                     "–${fmtTime(hit.programme.stopMs)}",
-                                color = if (focused) Yt.OnSelected else Yt.TextSub, fontSize = 17.sp,
+                                color = if (focused) Yt.Accent else Yt.TextSub, fontSize = 17.sp,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis
                             )
                         }
                         Spacer(Modifier.width(10.dp))
                         if (state.isReminded(hit.channel, hit.programme)) {
+                            // 「已预约」只留主色粗字，不铺底色块（第2项）
                             Text(
                                 "已预约", color = Yt.Accent, fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clip(RoundedCornerShape(8.dp))
-                                    .background(Yt.Accent.copy(alpha = 0.16f))
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                                fontWeight = FontWeight.Bold
                             )
                             Spacer(Modifier.width(8.dp))
                         }
@@ -2528,12 +2542,10 @@ private fun TvProgrammeResults(
                             "可回看" -> Yt.Accent
                             else -> Yt.TextSub
                         }
+                        // 状态标记只留彩色粗字，不铺底色块（第2项）
                         Text(
                             badge, color = badgeColor, fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clip(RoundedCornerShape(8.dp))
-                                .background(badgeColor.copy(alpha = 0.16f))
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                            fontWeight = FontWeight.Bold
                         )
                     }
                 }

@@ -1,6 +1,6 @@
 {
-  "version": "1.0.2",
-  "name": "云幕直播 v1.0.2",
-  "notes": "同频道不同分辨率合并优选高分辨率，手机频道按钮重调。",
+  "version": "1.0.3",
+  "name": "云幕直播 v1.0.3",
+  "notes": "修复DNS报错换台、选台页透明、无声提示、订阅预检；公开版/自用版双版本。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }
