@@ -1,0 +1,21 @@
+name: update-release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APKs
+        run: |
+          curl -L -o yunmu-tv-v1.0.0.apk "https://muse.ai/files/1454263031105076/1101520732959995/g9pv2bdw4mqt1eese93s9j47/yunmu-tv-v1.0.0.apk"
+          curl -L -o yunmu-phone-v1.0.0.apk "https://muse.ai/files/1454263031105076/1674876714422526/6u8nudo8chtx7tz9s17se8p3/yunmu-phone-v1.0.0.apk"
+          echo "64d3fdc332159a16878cdd96fc6300eaa94d1c33dc4154547547f84d58f996f3  yunmu-tv-v1.0.0.apk" | sha256sum -c -
+          echo "d1fe829bc9914f5e88803a29e2b78e430f4260294dfcc5e0bd74e61eabdbc106  yunmu-phone-v1.0.0.apk" | sha256sum -c -
+      - name: Replace release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v1.0.0 yunmu-tv-v1.0.0.apk yunmu-phone-v1.0.0.apk --repo Young1120/yunmu-live --clobber
+          gh release edit v1.0.0 --repo Young1120/yunmu-live --notes "1.0.0 正式版：全面审计修复，隐私防护、播放兼容与焦点交互已加固；家长锁已删除。TV 版 com.yunmu.tv，手机版 com.yunmu.app，同签名覆盖升级。GPL-3.0，公开版不内置默认源，请自行添加订阅。"
