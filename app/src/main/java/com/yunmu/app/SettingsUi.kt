@@ -234,8 +234,22 @@ class SettingsForm(
         return null
     }
 
-    private fun normalizeUrl(url: String): String =
-        url.trim().trimEnd('/')
+    // 订阅地址归一化（去重比较用）：scheme/host 小写、去尾斜杠、保留 path/query，
+    // 与 AppState.normalizeSourceUrl 同款口径。旧代码只 trim + 去尾斜杠，
+    // scheme/host 大小写不同的同一地址（如 HTTP://EXAMPLE.COM/x 与
+    // http://example.com/x）会被当成两个源重复添加，加载时才去重，
+    // 设置页里却显示两条。
+    private fun normalizeUrl(url: String): String {
+        val trimmed = url.trim()
+        val uri = runCatching { android.net.Uri.parse(trimmed) }.getOrNull()
+            ?: return trimmed.lowercase()
+        val scheme = uri.scheme?.lowercase() ?: return trimmed.lowercase()
+        val host = uri.host?.lowercase() ?: return trimmed.lowercase()
+        val port = if (uri.port > 0) ":${uri.port}" else ""
+        val path = uri.path.orEmpty().trimEnd('/')
+        val query = uri.query?.let { "?$it" } ?: ""
+        return "$scheme://$host$port$path$query"
+    }
 
     /**
      * 扫码推送确认后添加（第4项）：上限/重复先拦，再拉取预检，
@@ -1191,7 +1205,11 @@ private fun SourceAddButtons(form: SettingsForm, big: Boolean) {
                         ?.substringBeforeLast(".")?.ifBlank { null } ?: "本地文件"
                     val bytes = readLimited(context, uri, 10 * 1024 * 1024)
                         ?: error("无法读取文件")
-                    val text = bytes.toString(Charsets.UTF_8)
+                    // 文件内容走统一解码（BOM→UTF-8 严格→GBK 回退）：
+                    // 旧代码 bytes.toString(UTF_8) 直接解，GBK 编码的订阅文件
+                    // 导入后频道名全是乱码、甚至解析失败；网络拉取与本地源
+                    // 读取都走这套解码，文件导入保持一致
+                    val text = Fetcher.decodeTextBytes(bytes, null)
                     if (!text.contains("#EXTINF") && !text.contains(",#genre#") &&
                         !text.contains("://")
                     ) error("不是有效的 m3u/txt 订阅文件")
@@ -1959,10 +1977,18 @@ internal fun handleProgrammeAction(
             }
         }
         else -> {
+            // toggleReminder 失败（已达上限/节目已开播）与取消成功都返回 false，
+            // 旧代码一律报“已取消预约”：未来节目点预约撞上限时用户会以为
+            // 自己取消了预约。先记下单前是否已预约再区分；新增失败不额外
+            // 提示，toggleReminder 已通过 switchNotice 报了具体原因
+            // （上限/已开播），UI 的 noticeEvent 会把它弹出来
+            val wasReminded = state.isReminded(channel, programme)
             val added = state.toggleReminder(channel, programme)
-            onToast(if (added)
-                "已预约「${programme.title}」，${programmeWhenLabel(programme)} 开始前提醒（应用运行中）"
-            else "已取消预约「${programme.title}」")
+            if (added) {
+                onToast("已预约「${programme.title}」，${programmeWhenLabel(programme)} 开始前提醒（应用运行中）")
+            } else if (wasReminded) {
+                onToast("已取消预约「${programme.title}」")
+            }
             false
         }
     }

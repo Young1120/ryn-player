@@ -1,6 +1,7 @@
 package com.yunmu.app
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -22,6 +23,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.rtmp.RtmpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
@@ -151,13 +153,14 @@ class AppState(
     /** 无声风险提示（无音轨/音轨未选中/音频编码设备不支持），UI 展示；正常有声时为 null */
     var noAudioWarning by mutableStateOf<String?>(null)
         private set
-    /** 当前线路探测到的、存在但本设备不支持解码的音频编码（AC3/DTS/EAC3 等）：
+    /** 当前线路探测到的、存在但本设备不支持解码的音频编码（AC3/DTS/EAC3/MP2 等）：
      * ExoPlayer 对无解码器的编码直接不选轨、也不报 onPlayerError，
-     * 只剩有画面没声音；updateTrackOptions 里被跳过的轨单独记在这里，
+     * 只剩有画面没声音；updateTrackOptions 里被跳过的轨单独记在这里
+     * （存 AudioCodecPolicy 给出的显示名，如 MP2、AC3），
      * 供无声提示区分“源没有音轨”和“有音轨但设备解不了”，否则一律报
      * “没有音轨”会误导用户去换源。ffprobe 对照见 scheduleNoAudioCheck
      * 上方的注释；本机无真机实测结论，不断言某具体频道属于哪一类。 */
-    var unsupportedAudioMimes by mutableStateOf<List<String>>(emptyList())
+    var unsupportedAudioLabels by mutableStateOf<List<String>>(emptyList())
         private set
     /** 分组频道数缓存（全部/收藏/最近/已隐藏/地区·X/各订阅分组），UI 用 groupCount() 读 */
     var groupCounts by mutableStateOf<Map<String, Int>>(emptyMap())
@@ -193,12 +196,19 @@ class AppState(
                             mimeType, requiresSecureDecoder, requiresTunnelingDecoder
                         )
                     }.getOrDefault(emptyList())
-                    if (store.preferSoftwareDecoder) {
-                        // 兼容优先：系统软件解码器排前（治硬解花屏/没声音），硬件兜底
-                        all.sortedByDescending { info ->
-                            val n = info.name.lowercase()
-                            n.startsWith("omx.google") || n.startsWith("c2.android")
-                        }
+                    // 生效方向：本次播放的临时试用（解码失败/冻结后只对当前线路
+                    // 试一次另一侧）优先于用户设置；都没指定时按系统默认顺序。
+                    // 兼容优先时按 MediaCodecInfo 的 hardwareAccelerated/
+                    // softwareOnly 标志分软件/硬件，不再按名字前缀猜
+                    // （厂商软件解码器不叫 omx.google/c2.android，按名字会漏排；
+                    // 硬件解码器也可能叫 c2.*，按名字会误排）。组内保持原顺序。
+                    val preferSoftware = decoderOverride ?: store.preferSoftwareDecoder
+                    if (preferSoftware) {
+                        all.sortedWith(
+                            compareByDescending<MediaCodecInfo> {
+                                it.softwareOnly || !it.hardwareAccelerated
+                            }
+                        )
                     } else all
                 }
         )
@@ -225,9 +235,14 @@ class AppState(
             val screenH = minOf(metrics.widthPixels, metrics.heightPixels)
             trackSelectionParameters = trackSelectionParameters.buildUpon()
                 .setPreferredAudioLanguages("zh", "chi", "zho", "en")
-                // 音轨偏好 AAC 优先（兼容性最好），其次 MP3；治多音轨源默认选到
-                // 设备解不了的 AC3/DTS 导致有画面没声音
-                .setPreferredAudioMimeTypes(MimeTypes.AUDIO_AAC, MimeTypes.AUDIO_MPEG)
+                // 音轨偏好 AAC 优先（兼容性最好），其次 MP3/MP2；治多音轨源默认选到
+                // 设备解不了的 AC3/DTS 导致有画面没声音。偏好只是排序不是过滤：
+                // AC3/EAC3/DTS 故意不进偏好表（多音轨时不抢 AAC 的位置），单音轨源
+                // 仍按设备支持情况选；MP2 列进来是让带 MP2 解码器的设备也能正常
+                // 排到它（无解码器的设备上它照样不选，见 AudioCodecPolicy）。
+                .setPreferredAudioMimeTypes(
+                    MimeTypes.AUDIO_AAC, MimeTypes.AUDIO_MPEG, MimeTypes.AUDIO_MPEG_L2
+                )
                 .setMaxVideoSize(
                     if (screenW > 0) minOf(screenW, 1920) else 1920,
                     if (screenH > 0) minOf(screenH, 1080) else 1080
@@ -272,8 +287,23 @@ class AppState(
     private var hasBeenReady = false
     /** 当前线路是否已同线路快速重连过一次 */
     private var reconnectTried = false
-    /** 当前线路是否已因解码失败自动换过一次兼容解码（每台只试一次，防循环重播） */
-    private var decoderFallbackTried = false
+    /** 本次播放是否已试过另一侧解码器（每线路只试一次，防循环重播） */
+    private var decoderTrialDone = false
+    /** 本次播放临时试用的解码方向：true=软件，false=硬件，null=用用户设置。
+     * 解码失败/冻结/掉帧严重时才置值，只对当前线路试一次，不写 Store、
+     * 不改用户设置；换线路/换台/用户改设置时清零（见 playUrl 与
+     * updatePreferSoftwareDecoder）。选择器每次选解码器都重读它。 */
+    private var decoderOverride: Boolean? = null
+    /** 当前源生效的时刻（elapsedRealtime 毫秒）：AnalyticsListener 的
+     * 时间线/节目切换事件记。迟到错误归因用：错误 EventTime 早于此时刻
+     * 的，一定属于上一个源，不算到新台上。 */
+    private var currentSourceSinceElapsedMs = 0L
+    /** 掉帧统计窗口：窗口起点（毫秒）与窗口内掉帧数；窗口一满 10 秒重开 */
+    private var droppedWindowStartMs = 0L
+    private var droppedInWindow = 0
+    /** 本次播放是否已因掉帧严重处理过一次（解码试用会清掉它，让试完仍
+     * 严重的下一波能继续走切线；切线/提示后置位，本次播放不再重复处理） */
+    private var droppedFramesActionDone = false
     /** 当前播放地址与推断格式（解析失败时换格式重试、失败提示带域名用） */
     private var currentPlayUrl: String = ""
     private var currentMime: String? = null
@@ -362,7 +392,9 @@ class AppState(
         }
     }
 
-    /** 画面冻结处理：回看重连一次；直播按卡顿切线；关自动切线只提示 */
+    /** 画面冻结处理：回看重连一次；直播先试另一侧解码器（冻结多为解码器
+     * 假死/输出异常，换线治不了同编码的解码问题），再按卡顿切线；
+     * 关自动切线只提示 */
     private fun onFrozen() {
         if (!canAutoAct() || playError != null) return
         if (isCatchup) {
@@ -372,6 +404,9 @@ class AppState(
             }
             return
         }
+        // 冻结（位置不推进但不断开）先试另一侧解码器同线重播一次：
+        // 换线换的是服务器，同编码在新线路上一样解不了；试用不改用户设置
+        if (tryDecoderTrial("画面冻结")) return
         if (!autoSwitchEnabled) {
             if (!stallNoticeShown) {
                 stallNoticeShown = true
@@ -437,6 +472,54 @@ class AppState(
         return true
     }
 
+    /**
+     * 解码器试用：本次播放把解码方向换到另一侧（硬件↔软件）同线重播一次。
+     * 只改本次播放的临时方向，不写 Store、不改用户设置；换线路/换台时清零。
+     * 返回 true=已发起试用，false=已试过/回看/暂停后台（调用方走下一步）。
+     * 试用时清掉帧窗口与处理标志：试完仍严重时重新攒满阈值才再处理，
+     * 不在同一波掉帧里连跳两次。
+     */
+    private fun tryDecoderTrial(reason: String): Boolean {
+        if (isCatchup || decoderTrialDone || !canAutoAct() || currentIndex < 0) return false
+        decoderTrialDone = true
+        val current = decoderOverride ?: store.preferSoftwareDecoder
+        decoderOverride = !current
+        droppedWindowStartMs = 0L
+        droppedInWindow = 0
+        droppedFramesActionDone = false
+        notifySwitch(
+            "$reason，已切换${if (!current) "兼容" else "硬件"}解码重试…"
+        )
+        playLine(currentIndex, currentLine, auto = true, keepTried = true)
+        return true
+    }
+
+    /**
+     * 掉帧严重处理（AnalyticsListener 掉帧回调攒满阈值时调）：
+     * 掉帧是播放中才有的症状（位置在推进，只是帧被大量丢掉），缓冲/冻结
+     * 的卡顿逻辑覆盖不到。先试另一侧解码器（解码器跟不上或输出异常是
+     * 常见根因），再按分辨率降档切线（低分辨率更轻）；都不行只提示。
+     * 音画不同步没有直接可调的接口：ExoPlayer 内部以音频时钟为准同步，
+     * 视频解码慢/丢帧就是画面落后于声音的可观测形态，走同一条处理链。
+     */
+    private fun onSevereDroppedFrames() {
+        if (!canAutoAct() || playError != null || isCatchup) return
+        if (tryDecoderTrial("视频掉帧严重")) return
+        val ch = currentChannel ?: return
+        val next = AutoSwitchPolicy.nextUntriedLinePreferLowerRes(
+            currentLine, ch.lines.map { it.resolution }, triedLines
+        )
+        if (next != null && autoSwitchEnabled) {
+            lastStallSwitchAt = now()
+            notifySwitch("线路 ${currentLine + 1} 掉帧严重，已自动切换到线路 ${next + 1}")
+            playLine(currentIndex, next, auto = true)
+        } else if (next == null) {
+            notifySwitch("视频掉帧严重，可手动切线路或切换兼容解码试试")
+        } else {
+            notifySwitch("视频掉帧严重（已关闭自动切换线路，可手动切线路或切换兼容解码）")
+        }
+    }
+
     /** 卡顿处理：先同线路快速重连一次，再卡才换线；冷却期内延后判定 */
     private fun onStall() {
         if (isCatchup || !autoSwitchEnabled || playError != null) return
@@ -463,6 +546,29 @@ class AppState(
         autoSwitchToNext("不稳定")
     }
 
+    /** 当前是否有已连接的网络（DNS 归因用：无网时解析失败不是域名问题）。
+     * 取不到服务时按有网走原归因，不误判。activeNetworkInfo 在新版 API
+     * 已废弃但仍可用，minSdk 23 下它是最稳的同步查询。 */
+    @Suppress("DEPRECATION")
+    private fun isNetworkConnected(): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
+            as? ConnectivityManager ?: return true
+        return cm.activeNetworkInfo?.isConnected == true
+    }
+
+    /**
+     * DNS 失败的补充提示：有网还解析失败时，域名本身不存在的可能性最大
+     * （如订阅源把 ali-m-l.cztv.com 写成不存在的 ali-m-l-cztv.com），
+     * 提醒用户查订阅源地址而不是反复重试同一条死线路；无网时不追加
+     * （原因在网络不在地址）。
+     */
+    private fun dnsSourceHint(cause: Throwable): String {
+        val dnsFailed = generateSequence(cause) { it.cause }
+            .any { it is java.net.UnknownHostException }
+        return if (dnsFailed && isNetworkConnected())
+            "；该域名无法解析，可能是订阅源里的地址写错了" else ""
+    }
+
     /** 播放错误码 -> 用户能懂的具体原因 */
     private fun playbackErrorReason(error: PlaybackException): String {
         val cause = generateSequence(error as Throwable) { it.cause }.toList()
@@ -479,11 +585,23 @@ class AppState(
         // 原因链优先于错误码归因：ExoPlayer 把 DNS 失败包成
         // ERROR_CODE_IO_NETWORK_CONNECTION_FAILED，不拆原因链就只能报
         // 含糊的“网络连接失败”；DNS 失败 / 超时 / 404 各自明示，互不串味。
+        // 注意 UnknownHostException 不只代表“域名坏了”：没网时解析器同样
+        // 报它，先分网络未连接，别把“没网”说成“域名坏了”。
         if (cause.any { it is java.net.UnknownHostException }) {
-            return "DNS 解析失败（域名无法解析，检查网络/DNS）"
+            return if (!isNetworkConnected()) "网络未连接（请检查 Wi-Fi/网络后重试）"
+            else "DNS 解析失败（域名无法解析，检查网络/DNS）"
         }
         if (cause.any { it is java.net.SocketTimeoutException }) {
             return "连接超时（网络太慢或服务器不可达）"
+        }
+        if (cause.any { it is java.net.ConnectException }) {
+            return "连接被服务器拒绝（服务器可能已停服或端口未开）"
+        }
+        if (cause.any { it is java.net.SocketException }) {
+            return "网络连接中断（连接被重置或网络不可达）"
+        }
+        if (cause.any { it is javax.net.ssl.SSLException }) {
+            return "安全连接失败（证书或 TLS 握手问题）"
         }
         return when (error.errorCode) {
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
@@ -521,6 +639,69 @@ class AppState(
         timeline.getWindow(player.currentMediaItemIndex, window)
         window.durationMs
     }.getOrDefault(C.TIME_UNSET)
+
+    /**
+     * 播放分析监听，只做三件事：
+     * 1) 迟到错误归因：时间线/节目切换事件记下当前源生效的时刻，错误
+     *    EventTime 早于此时刻的一律丢弃（换台竞态：旧源错误晚到不能算到
+     *    新台上）。EventTime 按播放器更新顺序单调，同一批事件内时间戳
+     *    相同按“不算迟到”，宁可放过一次迟到也不误杀新源的真实错误。
+     *    另两道旧防线（URI 比对、IDLE 检查）保留在 handlePlayerError 里。
+     * 2) 掉帧统计：播放中大量丢帧（位置在推进）是缓冲/冻结逻辑覆盖不到
+     *    的症状，攒满阈值按解码问题处理。
+     * 3) 错误处理入口：AnalyticsCollector 在播放器构造时最先注册为
+     *    Player.Listener，同一错误先到这里，且只有这里能拿到带时间的
+     *    EventTime，所以错误处理统一走这里，Player.Listener 不再重写
+     *    onPlayerError，避免同一错误处理两次。
+     */
+    private val analyticsListener = object : AnalyticsListener {
+        override fun onTimelineChanged(eventTime: AnalyticsListener.EventTime, reason: Int) {
+            // 每次 setMediaSource 都产生新时间线（含同一频道重播）：
+            // 以此为“当前源生效时刻”
+            if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+                currentSourceSinceElapsedMs = eventTime.realtimeMs
+            }
+        }
+
+        override fun onMediaItemTransition(
+            eventTime: AnalyticsListener.EventTime,
+            mediaItem: MediaItem?,
+            reason: Int
+        ) {
+            currentSourceSinceElapsedMs = eventTime.realtimeMs
+        }
+
+        override fun onPlayerError(
+            eventTime: AnalyticsListener.EventTime,
+            error: PlaybackException
+        ) {
+            if (eventTime.realtimeMs < currentSourceSinceElapsedMs) return
+            handlePlayerError(error)
+        }
+
+        override fun onDroppedVideoFrames(
+            eventTime: AnalyticsListener.EventTime,
+            droppedFrames: Int,
+            elapsedMs: Long
+        ) {
+            if (!canAutoAct() || playError != null || isCatchup) return
+            if (player.playbackState != Player.STATE_READY) return
+            val nowMs = now()
+            if (droppedWindowStartMs == 0L ||
+                nowMs - droppedWindowStartMs > AutoSwitchPolicy.DROPPED_FRAMES_WINDOW_MS
+            ) {
+                droppedWindowStartMs = nowMs
+                droppedInWindow = 0
+            }
+            droppedInWindow += droppedFrames
+            if (!droppedFramesActionDone &&
+                AutoSwitchPolicy.isSevereDroppedFrames(droppedInWindow)
+            ) {
+                droppedFramesActionDone = true
+                onSevereDroppedFrames()
+            }
+        }
+    }
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
@@ -661,7 +842,14 @@ class AppState(
             applyRememberedTracks()
         }
 
-        override fun onPlayerError(error: PlaybackException) {
+    }
+
+    /**
+     * 播放错误处理（唯一入口：AnalyticsListener.onPlayerError，带 EventTime
+     * 做迟到归因；Player.Listener 不再重写 onPlayerError，避免同一错误
+     * 处理两次）。
+     */
+    private fun handlePlayerError(error: PlaybackException) {
             // 迟到错误防护：用户已换台后，旧源的错误回调可能晚到；
             // 此时播放器当前 mediaItem 已是新频道地址，与旧报错无关，
             // 不处理——否则会把新频道也打上旧频道的失败卡（换台“不起作用”）
@@ -814,24 +1002,18 @@ class AppState(
                 playError = "回看播放失败：$reason（服务器 $host），可重试或返回直播"
                 return
             }
-            // 解码失败先换兼容解码同线重试一次，再切线：硬解不支持某编码
-            // 时，换到同编码的线路也一样解不了，切线治标不治本；软件解码
-            // 只对有软件解码器的编码有效（AAC/MP3 等），AC3/DTS/EAC3 在
-            // AOSP 一般没有软件解码器，换了也一样无声，那时再走下面切线/
-            // 报错，原因由无声检测的编码提示说明。选择器每次选解码器都重读
-            // store.preferSoftwareDecoder，改设置 + 同线重播即可生效，
-            // 不用重建播放器；只在直播做，回看失败仍走上面的重连一次。
+            // 解码失败先试另一侧解码器同线重试一次，再切线：硬解不支持某编码
+            // 时，换到同编码的线路也一样解不了，切线治标不治本；反过来软件
+            // 解不动的高码率/4K 流也可能硬解能播，所以两个方向都只试一次。
+            // 试用是本次播放临时的（不写 Store、不改用户设置）。MP2 这类
+            // 根本没有解码器的编码不在此列——它连选轨都不会被选，不会走到
+            // 这里报错，无声走无声检测分支。只在直播做，回看失败仍走上面
+            // 的重连一次。
             if (!isCatchup && (error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED) &&
-                !preferSoftwareDecoder && !decoderFallbackTried && canAutoAct() &&
-                currentIndex >= 0
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED)
             ) {
-                decoderFallbackTried = true
-                preferSoftwareDecoder = true
-                store.preferSoftwareDecoder = true
-                notifySwitch("解码失败，已切换兼容解码重试…")
-                playLine(currentIndex, currentLine, auto = true, keepTried = true)
-                return
+                if (tryDecoderTrial("解码失败")) return
             }
             if (autoSwitchEnabled && autoSwitchToNext("播放失败")) return
             // 单线路频道：自动重连一次再报失败（多线路已在上面换线；暂停/后台不唤醒）
@@ -845,9 +1027,8 @@ class AppState(
                 return
             }
             buffering = false
-            playError = "播放失败：$reason（服务器 $host）"
+            playError = "播放失败：$reason（服务器 $host）" + dnsSourceHint(error)
         }
-    }
 
     /**
      * 无声检测：出画面 3 秒后查音轨——无音轨、音轨未选中、或音频编码设备
@@ -871,26 +1052,57 @@ class AppState(
             delay(3_000)
             if (event != playEvent || !canAutoAct() || playError != null) return@launch
             val warning = when {
-                unsupportedAudioMimes.isNotEmpty() ->
-                    "当前线路音频为 ${unsupportedAudioMimes.joinToString("、") { audioCodecDisplayName(it) }}，" +
-                        "本设备没有对应解码器所以无声，可切线路试试"
+                unsupportedAudioLabels.isNotEmpty() -> {
+                    // MP2 单独写清：MPEG-1/2 Layer II 在不少电视上没有解码器，
+                    // 不是“源没给音轨”也不是网络问题，换 AAC 线路才能出声
+                    if (unsupportedAudioLabels == listOf("MP2")) {
+                        "当前线路音频为 MP2（MPEG-1/2 Layer II），本设备没有 MP2 解码器所以无声，" +
+                            "可切到 AAC 线路试试"
+                    } else {
+                        "当前线路音频为 ${unsupportedAudioLabels.joinToString("、")}，" +
+                            "本设备没有对应解码器所以无声，可切线路试试"
+                    }
+                }
                 audioTracks.isEmpty() ->
                     "当前线路没有音轨，可能无声，可切线路试试"
                 audioTracks.none { it.selected } ->
                     "当前线路音轨未选中，可能无声，可在音轨菜单选择或切线路"
                 else -> null
             }
-            if (warning != null && noAudioWarning != warning) {
+            if (warning == null) {
+                noAudioWarning = null
+                return@launch
+            }
+            // 编码不支持（如 MP2/AC3/DTS）时自动切线比只提示更有用：
+            // 同频道其他线路常是 AAC/MP3，换一条就能出声。单线路、关了
+            // 自动切线、回看时只提示不切；切完一圈仍无声就停在当前线路
+            // 只留提示，不报失败卡（画面还在播，报失败卡会把能看的画面掐掉）。
+            // triedLines 保证每条线最多试一次，不循环。
+            if (unsupportedAudioLabels.isNotEmpty() && autoSwitchEnabled &&
+                !isCatchup && canAutoAct()
+            ) {
+                val next = AutoSwitchPolicy.nextUntriedLine(
+                    currentLine, currentChannel?.lines?.size ?: 0, triedLines
+                )
+                if (next != null) {
+                    notifySwitch(
+                        "当前线路音频为 ${unsupportedAudioLabels.joinToString("、")}，" +
+                            "本设备没有对应解码器，已自动切换到线路 ${next + 1}"
+                    )
+                    playLine(currentIndex, next, auto = true)
+                    return@launch
+                }
+            }
+            if (noAudioWarning != warning) {
                 noAudioWarning = warning
                 notifySwitch(warning)
-            } else if (warning == null) {
-                noAudioWarning = null
             }
         }
     }
 
     init {
         player.addListener(listener)
+        player.addAnalyticsListener(analyticsListener)
         seedDefaultSource()
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
     }
@@ -928,6 +1140,7 @@ class AppState(
         updateJob?.cancel(); updateJob = null
         reminderJob?.cancel(); reminderJob = null
         player.removeListener(listener)
+        player.removeAnalyticsListener(analyticsListener)
         player.release()
     }
 
@@ -938,6 +1151,8 @@ class AppState(
         if (preferSoftwareDecoder == enabled) return
         preferSoftwareDecoder = enabled
         store.preferSoftwareDecoder = enabled
+        // 用户亲手改了方向：本次播放的临时试用作废，以用户选择为准
+        decoderOverride = null
         // 切换后重播当前节目使新解码方式立即生效；暂停/后台不唤醒，
         // 下次手动播放时解码器选择器会读到新设置自然生效
         if (currentIndex >= 0 && canAutoAct()) {
@@ -1088,21 +1303,6 @@ class AppState(
     private fun trackId(format: androidx.media3.common.Format): String =
         "${format.language.orEmpty()}|${format.label.orEmpty()}|${format.codecs.orEmpty()}"
 
-    /** 音频 mime → 用户能懂的编码名（无声提示用，未列出的取 mime 子类型大写） */
-    private fun audioCodecDisplayName(mime: String?): String {
-        val lower = mime?.lowercase() ?: return "未知编码"
-        return when (lower) {
-            MimeTypes.AUDIO_AC3 -> "AC3"
-            MimeTypes.AUDIO_E_AC3 -> "EAC3"
-            MimeTypes.AUDIO_DTS -> "DTS"
-            "audio/vnd.dts.hd" -> "DTS-HD"
-            "audio/truehd" -> "TrueHD"
-            MimeTypes.AUDIO_AAC -> "AAC"
-            MimeTypes.AUDIO_MPEG -> "MP3"
-            else -> lower.substringAfter('/').uppercase()
-        }
-    }
-
     private fun updateTrackOptions(tracks: Tracks) {
         fun options(type: Int, kind: String): List<TrackOption> {
             val list = mutableListOf<TrackOption>()
@@ -1127,12 +1327,19 @@ class AppState(
         // 存在但设备不支持的音频轨单独收集（options() 里因 isTrackSupported
         // 为 false 被跳过）：无声时才能区分“源没给音轨”和“给了但解不了”，
         // 后者不报 onPlayerError，只剩有画面没声音，不记下来就永远误报。
-        unsupportedAudioMimes = buildList {
+        // 存显示名（mime + CODECS 一起判断：TS 里 MP2 报 audio/mpeg-L2，
+        // HLS 里可能只在 CODECS 写 mp2，见 AudioCodecPolicy）。
+        unsupportedAudioLabels = buildList {
             tracks.groups.forEach { group ->
                 if (group.type != C.TRACK_TYPE_AUDIO) return@forEach
                 for (ti in 0 until group.length) {
                     if (!group.isTrackSupported(ti)) {
-                        group.getTrackFormat(ti).sampleMimeType?.let { add(it) }
+                        val format = group.getTrackFormat(ti)
+                        add(
+                            AudioCodecPolicy.displayName(
+                                format.sampleMimeType, format.codecs
+                            )
+                        )
                     }
                 }
             }
@@ -1281,6 +1488,7 @@ class AppState(
         val restoredDecoder = store.preferSoftwareDecoder
         if (restoredDecoder != preferSoftwareDecoder) {
             preferSoftwareDecoder = restoredDecoder
+            decoderOverride = null
             if (currentIndex >= 0 && canAutoAct()) {
                 val programme = catchupProgramme
                 if (programme != null) {
@@ -1556,7 +1764,7 @@ class AppState(
         hasBeenReady = false
         liveResyncInProgress = false
         noAudioWarning = null
-        unsupportedAudioMimes = emptyList()
+        unsupportedAudioLabels = emptyList()
         playEvent++
     }
 
@@ -1614,8 +1822,13 @@ class AppState(
             // playEvent++ 还有副作用：旧台残留的起播/卡顿计时按 playEvent
             // 校验，落位后它们到点自动作废，不再误伤新台。
             if (!auto) landOnFailedSwitch(channelIndex, safeLine, ch)
-            val reason = if (e is java.net.UnknownHostException) "DNS 解析失败"
-            else e.message ?: "地址校验未通过"
+            // 归因分清：没网时解析器同样报 UnknownHostException，先分网络
+            // 未连接，别把“没网”说成“域名坏了”；私有地址拒绝沿用校验原文
+            val reason = when {
+                e is java.net.UnknownHostException && !isNetworkConnected() -> "网络未连接"
+                e is java.net.UnknownHostException -> "DNS 解析失败"
+                else -> e.message ?: "地址校验未通过"
+            }
             if (catchup == null && autoSwitchEnabled && canAutoAct()) {
                 val next = AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
                 if (next != null) {
@@ -1625,7 +1838,8 @@ class AppState(
                     return
                 }
             }
-            playError = "播放失败：$reason（服务器 ${PlaybackUrls.hostOf(url)}），可重试或手动切线路"
+            playError = "播放失败：$reason（服务器 ${PlaybackUrls.hostOf(url)}），可重试或手动切线路" +
+                dnsSourceHint(e)
             notifySwitch("线路 ${safeLine + 1} $reason")
             return
         }
@@ -1635,7 +1849,7 @@ class AppState(
         bufferStarts.clear()
         stallNoticeShown = false
         noAudioWarning = null
-        unsupportedAudioMimes = emptyList()
+        unsupportedAudioLabels = emptyList()
         if (!auto) {
             triedLines.clear()
             lastStallSwitchAt = 0L
@@ -1644,7 +1858,12 @@ class AppState(
         if (!keepTried) {
             reconnectTried = false
             catchupRetryTried = false
-            decoderFallbackTried = false
+            // 换线路/换台：上条线路的解码试用与掉帧统计清零，试用方向回到用户设置
+            decoderTrialDone = false
+            decoderOverride = null
+            droppedWindowStartMs = 0L
+            droppedInWindow = 0
+            droppedFramesActionDone = false
         }
         // 新起播（换台/手动切线）重置 RTSP 回落状态，从 TCP 重新开始
         if (!auto) {
@@ -1766,6 +1985,28 @@ class AppState(
                 }
             }
         }
+        // 手动换台后在后台预解析接下来几台与本台其余线路的域名：预检只缓存
+        // 通过结论 60 秒，提前解析让下次换台/切线命中缓存，不在主线程等 DNS。
+        // 只做 DNS 解析不发播放请求，失败静默（起播时预检还会再判一次）；
+        // 自动切线/重连时不重复预热（当时首要任务是把当前台播出来）。
+        if (!auto) prewarmDnsForUpcoming()
+    }
+
+    /** 后台 DNS 预热：本台其余线路优先（自动切线最可能用到），再取顺序下
+     * 3 台的首选线路；去重后最多 6 个地址，IO 线程跑，不阻塞换台 */
+    private fun prewarmDnsForUpcoming() {
+        val idx = currentIndex
+        if (idx < 0) return
+        val urls = buildList {
+            currentChannel?.lines?.forEach { add(it.url) }
+            for (step in 1..3) {
+                channels.getOrNull(idx + step)?.lines?.getOrNull(0)?.let { add(it.url) }
+            }
+        }.distinct().take(6)
+        if (urls.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            for (url in urls) runCatching { Fetcher.validateTargetUrl(url) }
+        }
     }
 
     /** 播放频道（优先用记住的好线路）；选台失败记日志并提示，不静默无反应 */
@@ -1858,7 +2099,16 @@ class AppState(
     private var cachedGroups: List<String> = emptyList()
 
     private fun computeGroupKey(): Int {
-        var h = System.identityHashCode(channels)
+        // 内容键：频道 key/分组/名称 + 隐藏/收藏/最近。旧代码用
+        // System.identityHashCode(channels)，新列表对象可能复用已回收
+        // 旧对象的 identityHash，撞键会返回过期分组与计数；内容键
+        // 不依赖对象地址。String.hashCode 有缓存，800 频道扫一遍也便宜
+        var h = 17
+        channels.forEach { ch ->
+            h = 31 * h + ch.key.hashCode()
+            h = 31 * h + ch.group.hashCode()
+            h = 31 * h + ch.name.hashCode()
+        }
         h = 31 * h + hiddenChannels.toList().hashCode()
         h = 31 * h + favorites.toList().hashCode()
         h = 31 * h + recent.toList().hashCode()
@@ -2007,7 +2257,8 @@ class AppState(
             // 线路集合/顺序可能已变，旧的已试记录不再对应新线路
             triedLines.clear()
             reconnectTried = false
-            decoderFallbackTried = false
+            decoderTrialDone = false
+            decoderOverride = null
         }
         refresh()
     }
@@ -2152,6 +2403,9 @@ class AppState(
     private suspend fun loadAllInner(refreshNetwork: Boolean, generation: Int) {
         val allSources = store.loadSources()
         val droppedLegacy = store.droppedLegacySources
+        // 订阅主串损坏时 loadSources 已从备份串恢复，状态里明说，
+        // 不让用户误以为订阅是凭空变少的
+        val restoredBackup = store.restoredSourcesFromBackup
         // 去重（同地址只拉一次，防重复 key）+ 启用源上限 50
         val enabledSources = allSources
             .filter { it.enabled && it.url.isNotBlank() }
@@ -2360,6 +2614,7 @@ class AppState(
                 if (skippedRtmpsTotal > 0) append("，跳过 $skippedRtmpsTotal 条 rtmps 线路（播放器不支持）")
                 if (errors.isNotEmpty()) append("；部分源失败：${errors.joinToString("；")}")
                 if (droppedLegacy > 0) append("；旧版账号登录订阅已不支持，请改用 m3u 地址重新添加")
+                if (restoredBackup) append("；订阅数据损坏，已从备份恢复，请检查订阅是否完整")
             }
         } else if (merged.isEmpty()) {
             // 新源全部拉取失败且无缓存：清掉旧列表，不再显示已更换掉的频道

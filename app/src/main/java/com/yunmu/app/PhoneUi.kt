@@ -1295,7 +1295,7 @@ private fun PhoneTabContent(
                 val keyboard = LocalSoftwareKeyboardController.current
                 LaunchedEffect(Unit) {
                     delay(80)
-                    runCatching { searchFocus.requestFocus(); true }
+                    runCatching { searchFocus.requestFocus() }
                     keyboard?.show()
                 }
                 OutlinedTextField(

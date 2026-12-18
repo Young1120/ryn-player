@@ -122,8 +122,16 @@ object UrlSafety {
         ) return true
         // 无点主机名（如 nas、router）只可能是内网名
         if (!host.contains('.') && !host.contains(':')) return true
-        // IPv6 字面量
+        // IPv6 字面量：先按字面解析判定——展开形写法的映射地址
+        // （0:0:0:0:0:ffff:7f00:1）与回环（0:0:0:0:0:0:0:1）不走
+        // "::ffff:" 前缀分支，旧代码只认压缩形，会把它们当公网放行；
+        // 解析出的地址按字节判定，映射地址按内嵌 IPv4 判定。
+        // 含冒号的一定是 IP 字面量，getByName 不查 DNS；解析失败
+        // （如带 zone id）再回落前缀判断。
         if (host.contains(':')) {
+            runCatching { InetAddress.getByName(host) }.getOrNull()?.let {
+                return isPrivateAddress(it)
+            }
             return host == "::1" || host == "::" ||
                 host.startsWith("fe8") || host.startsWith("fe9") ||
                 host.startsWith("fea") || host.startsWith("feb") || // fe80::/10 链路本地
@@ -162,6 +170,12 @@ object UrlSafety {
         if (bytes.size == 16 && bytes.slice(0..9).all { it == 0.toByte() } &&
             bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()
         ) {
+            val v4 = bytes.slice(12..15).map { it.toInt() and 0xFF }
+            return isPrivateHost("${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}")
+        }
+        // ::a.b.c.d 兼容形（已废弃但解析器仍认）：前 12 字节全零时
+        // 末 4 字节就是内嵌 IPv4，同样按 IPv4 判定，否则 ::127.0.0.1 漏网
+        if (bytes.size == 16 && bytes.slice(0..11).all { it == 0.toByte() }) {
             val v4 = bytes.slice(12..15).map { it.toInt() and 0xFF }
             return isPrivateHost("${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}")
         }
@@ -1101,6 +1115,10 @@ class Store(context: Context) {
     var droppedLegacySources = 0
         private set
 
+    /** 本次读取时订阅主串损坏、已从备份串恢复（供 UI 提示用户检查订阅） */
+    var restoredSourcesFromBackup = false
+        private set
+
     /** 本次读取时逐条跳过的损坏订阅条目数量 */
     var skippedBadSources = 0
         private set
@@ -1137,11 +1155,20 @@ class Store(context: Context) {
     fun loadSources(): MutableList<SourceConfig> {
         droppedLegacySources = 0
         skippedBadSources = 0
+        restoredSourcesFromBackup = false
         val raw = prefs.getString("sources", null)
         // 新装默认无订阅源；已保存过的订阅（含旧版本地数据）原样保留
         if (raw == null) return mutableListOf()
         val list = mutableListOf<SourceConfig>()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return list
+        // 主串整串解析失败（如写盘中途被杀导致半截 JSON）不再直接返回空表：
+        // 空表会让 UI 显示“还没有订阅源”，用户此时新增订阅一保存就把
+        // 旧订阅永久覆盖。先读 saveSources 每次写前备份的上一份可解析旧串；
+        // 合法空串 "[]" 能正常解析，不会误触发回退、不会复活已删订阅
+        val arr = runCatching { JSONArray(raw) }.getOrNull()
+            ?: runCatching {
+                JSONArray(prefs.getString("sources_prev", null) ?: "")
+            }.getOrNull()?.also { restoredSourcesFromBackup = true }
+            ?: return list
         for (i in 0 until arr.length()) {
             // 逐条容错：一条损坏只跳过该条，不让全部订阅消失
             runCatching {
@@ -1175,6 +1202,13 @@ class Store(context: Context) {
         // 删源删缓存：保存前先记旧地址，保存后清掉已移除源的订阅缓存（本地文件由调用方删）；
         // 备份恢复等需要原子性的场景可先关掉，全部成功后再统一清理
         val oldUrls = loadSources().map { it.url }.toSet()
+        // 写新串之前，把当前能解析的旧串备份到 sources_prev：
+        // 下次 loadSources 主串损坏时读它恢复，不让一次写坏丢整库订阅；
+        // 当前主串本身已损坏时不覆盖备份（留着上一份好的）
+        val prevRaw = prefs.getString("sources", null)
+        if (prevRaw != null && runCatching { JSONArray(prevRaw) }.isSuccess) {
+            prefs.edit().putString("sources_prev", prevRaw).apply()
+        }
         val arr = JSONArray()
         sources.forEach {
             arr.put(
@@ -1680,6 +1714,8 @@ object FetchErrors {
  *   只有「可测线路全部失败」才拒绝——单个死链在大型公开源里常见，
  *   全拒会误杀好源；部分失败只记警告随成功消息一起报；
  *   非 http(s) 线路（rtmp/rtsp 等）无法用 HTTP 抽测，计入跳过、不判死；
+ *   域名无法解析（DNS 失败）不是“无法抽测”，是确定死链，记失败不记跳过，
+ *   这样域名写错的源在添加时就会警告点名，不等播到才暴露；
  * - 版本比对：同一地址已有缓存时算 SHA-256，比对内容是否与缓存一致
  *   （一致即无更新）；再与已有订阅的缓存解析结果比对频道重合数，
  *   重合只提示、不拦截——重合源当备份是合法用法。
@@ -1703,7 +1739,7 @@ sealed class SourceCheckResult {
             append("共 $channelCount 个频道、$lineCount 条线路")
             val probed = probeOk + probeFailed
             if (probed > 0) append("，可播抽测 $probeOk/$probed 通过")
-            if (probeSkipped > 0) append("，$probeSkipped 条非 http(s) 线路未抽测")
+            if (probeSkipped > 0) append("，$probeSkipped 条线路未抽测（非 http(s) 或内网地址）")
             if (unchangedFromCache) append("；内容与本地缓存版本一致，无更新")
             if (overlapCount > 0) append("；其中 $overlapCount 个频道已存在于其他订阅中")
             if (warnings.isNotEmpty()) append("。注意：${warnings.joinToString("；")}")
@@ -1753,6 +1789,23 @@ object SourcePrecheck {
             .map { it.trim() }.filter { it.isNotBlank() }.distinct()
     }
 
+    /**
+     * 地址校验失败的抽测分类（纯逻辑）：DNS 解析失败与地址格式错误是确定
+     * 死链，记 Failed（全死才拒、部分死只警告并点名域名，判定口径不变）；
+     * 私有地址拒绝是安全策略不是源坏了，仍记跳过。
+     */
+    fun classifyValidationFailure(e: Throwable): ProbeOutcome = when (e) {
+        is UnknownHostException -> ProbeOutcome.Failed("DNS 解析失败")
+        is IllegalStateException -> {
+            if (e.message?.contains("地址格式错误") == true) {
+                ProbeOutcome.Failed("地址格式错误")
+            } else {
+                ProbeOutcome.Skipped("地址校验未通过，不抽测")
+            }
+        }
+        else -> ProbeOutcome.Skipped("地址校验未通过，不抽测")
+    }
+
     /** HTTP 状态码是否算通：2xx 正常，3xx 重定向（连接层默认跟随，见到即算通） */
     fun isOkHttpStatus(code: Int): Boolean = code in 200..399
 
@@ -1766,6 +1819,16 @@ object SourcePrecheck {
         val scheme = trimmed.substringBefore("://", "").lowercase(Locale.ROOT)
         if (scheme != "http" && scheme != "https") {
             return ProbeOutcome.Skipped("非 http(s) 线路（$scheme），无法用 HTTP 抽测")
+        }
+        // 抽测只探公开地址：订阅内嵌的线路地址是订阅作者写的、不是用户填的，
+        // 私有/解析到内网的地址不发请求（播放时同样会被拦截），记跳过不判死；
+        // 否则恶意订阅可借“添加前抽测”让电视向内网发请求（SSRF）。
+        // 但地址校验失败要分清：DNS 解析失败是确定死链（域名不存在，再试也
+        // 不通），记 Failed 而不是跳过——否则域名写错的源（如把
+        // ali-m-l.cztv.com 写成不存在的 ali-m-l-cztv.com）抽测时悄悄跳过、
+        // 添加后才在播放失败卡里暴露；分类逻辑抽成纯函数便于单测。
+        runCatching { Fetcher.validateTargetUrl(trimmed) }.onFailure { e ->
+            return classifyValidationFailure(e)
         }
         var lastCode = -1
         var lastError: Exception? = null
@@ -1977,12 +2040,17 @@ object Fetcher {
      * 瞬间有效，连接层仍可能再次解析，属 TOCTOU 残留风险，已在注释中明示，
      * 彻底防住需连接层按校验过的 IP 直连，本文件不改连接层实现。
      * 换台时同域名反复 InetAddress.getAllByName 会拖慢起播、弱网下还可能
-     * 超时误判：只缓存“通过”的结论 60 秒，失败（DNS 失败/解析到私有地址）
-     * 一律不缓存，下次换台重新解析。
+     * 超时误判：只缓存“通过”的结论 60 秒，解析到私有地址的拒绝不缓存，
+     * 下次换台重新解析；DNS 解析失败（UnknownHostException）单独记 10 秒
+     * 否定缓存——同一坏域名多频道共用时，每次换台都在主线程重新解析，
+     * 弱网下解析器还可能挂数秒，10 秒到期重查，DNS 恢复后最多晚 10 秒发现。
      */
     private val targetCheckCache =
         java.util.concurrent.ConcurrentHashMap<String, Long>()
     private const val TARGET_CHECK_CACHE_TTL_MS = 60_000L
+    private val targetCheckFailureCache =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private const val TARGET_CHECK_FAILURE_TTL_MS = 10_000L
 
     private fun checkTargetPublic(url: String, allowPrivate: Boolean) {
         if (allowPrivate) return
@@ -2001,11 +2069,24 @@ object Fetcher {
         if (cachedAt != null &&
             System.currentTimeMillis() - cachedAt < TARGET_CHECK_CACHE_TTL_MS
         ) return
+        // 10 秒内刚 DNS 失败过：直接按失败处理，不在主线程重复解析
+        // （起播仍按失败原因切线/报错，提示与重查时一致）
+        val failedAt = targetCheckFailureCache[host]
+        if (failedAt != null &&
+            System.currentTimeMillis() - failedAt < TARGET_CHECK_FAILURE_TTL_MS
+        ) throw UnknownHostException("DNS 解析失败：$host")
         val addresses = runCatching { InetAddress.getAllByName(host) }.getOrNull()
-            ?: throw UnknownHostException("DNS 解析失败：$host")
+            ?: run {
+                targetCheckFailureCache[host] = System.currentTimeMillis()
+                throw UnknownHostException("DNS 解析失败：$host")
+            }
         if (addresses.any { UrlSafety.isPrivateAddress(it) }) {
             throw IllegalStateException("域名解析到私有地址，已拒绝（DNS 重绑定防护）：$host")
         }
+        // 结论缓存只增不减：恶意订阅带大量不同域名会无限膨胀；
+        // 超限清空重查，代价只是下次换台多一次 DNS 解析
+        if (targetCheckCache.size > 1000) targetCheckCache.clear()
+        targetCheckFailureCache.remove(host)
         targetCheckCache[host] = System.currentTimeMillis()
     }
 

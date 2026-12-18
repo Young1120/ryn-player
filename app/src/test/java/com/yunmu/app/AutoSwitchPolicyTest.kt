@@ -52,4 +52,73 @@ class AutoSwitchPolicyTest {
         )
         assertEquals(0L, AutoSwitchPolicy.cooldownRemainingMs(last, last + 99_000))
     }
+
+    @Test
+    fun audioCodecDisplayNameMapsMp2FromMimeAndCodecs() {
+        // TS 里 MP2 按帧头报 audio/mpeg-L2；HLS 里可能只在 CODECS 写 mp2
+        assertEquals("MP2", AudioCodecPolicy.displayName("audio/mpeg-L2", null))
+        assertEquals("MP2", AudioCodecPolicy.displayName("audio/mpeg", "mp2"))
+        assertEquals("MP1", AudioCodecPolicy.displayName("audio/mpeg-L1", null))
+        // 同 mime 不同层不能混：audio/mpeg 无 codecs 时是 MP3
+        assertEquals("MP3", AudioCodecPolicy.displayName("audio/mpeg", null))
+        assertEquals("AC3", AudioCodecPolicy.displayName("audio/ac3", null))
+        assertEquals("EAC3", AudioCodecPolicy.displayName("audio/eac3", null))
+        assertEquals("DTS", AudioCodecPolicy.displayName("audio/vnd.dts", null))
+        assertEquals("AAC", AudioCodecPolicy.displayName("audio/mp4a-latm", null))
+        assertEquals("未知编码", AudioCodecPolicy.displayName(null, null))
+    }
+
+    @Test
+    fun audioCodecIsMp2() {
+        assertTrue(AudioCodecPolicy.isMp2("audio/mpeg-L2", null))
+        assertTrue(AudioCodecPolicy.isMp2("audio/mpeg", "mp2"))
+        assertFalse(AudioCodecPolicy.isMp2("audio/mpeg", null))
+        assertFalse(AudioCodecPolicy.isMp2("audio/mpeg", "mp4a.40.2"))
+        assertFalse(AudioCodecPolicy.isMp2("audio/mp4a-latm", null))
+    }
+
+    @Test
+    fun severeDroppedFramesNeedsThreshold() {
+        assertFalse(AutoSwitchPolicy.isSevereDroppedFrames(59))
+        assertTrue(AutoSwitchPolicy.isSevereDroppedFrames(60))
+        assertTrue(AutoSwitchPolicy.isSevereDroppedFrames(600))
+    }
+
+    @Test
+    fun nextUntriedLinePreferLowerResPicksHighestLower() {
+        // 当前 1080p：未试线路里最高低于 1080p 的是 720p，不是顺序下一条
+        assertEquals(
+            1,
+            AutoSwitchPolicy.nextUntriedLinePreferLowerRes(
+                0, listOf(1080, 720, 1080), setOf(0)
+            )
+        )
+        // 当前 720p：低于它的只有 480p
+        assertEquals(
+            2,
+            AutoSwitchPolicy.nextUntriedLinePreferLowerRes(
+                1, listOf(1080, 720, 480), setOf(1)
+            )
+        )
+        // 没有更低档时按顺序取下一条未试线路
+        assertEquals(
+            0,
+            AutoSwitchPolicy.nextUntriedLinePreferLowerRes(
+                2, listOf(1080, 720, 480), setOf(2)
+            )
+        )
+        // 分辨率未知时退化为顺序选线
+        assertEquals(
+            1,
+            AutoSwitchPolicy.nextUntriedLinePreferLowerRes(
+                0, listOf(0, 0, 0), setOf(0)
+            )
+        )
+        // 全部试过返回 null
+        assertNull(
+            AutoSwitchPolicy.nextUntriedLinePreferLowerRes(
+                0, listOf(1080, 720), setOf(0, 1)
+            )
+        )
+    }
 }

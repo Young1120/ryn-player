@@ -310,7 +310,8 @@ fun TvApp(state: AppState, activity: MainActivity) {
             runCatching { emptyStateFocus.requestFocus() }
         }
     }
-    // 播放失败卡出现（且无覆盖层遮挡）时初始聚焦「重试本线路」
+    // 播放失败卡出现（且无覆盖层遮挡）时初始聚焦「选台」：确认键直接打开
+    // 选台页，不再只能重试同一条死线路
     LaunchedEffect(state.playError, anyOverlay) {
         if (state.playError != null && !anyOverlay) {
             delay(80)
@@ -474,10 +475,11 @@ fun TvApp(state: AppState, activity: MainActivity) {
                     else -> false
                 }
             }
-            // 失败卡显示时方向键不再交给焦点系统：卡上两个按钮的上下是 Cancel，
-            // 遥控器按 ↑/↓/←/→ 换不了台，只能干看着失败卡（真机反馈的根因）。
-            // 改为方向键直接换台（↑/← 上一台，↓/→ 下一台），确认键仍走焦点系统
-            // 点卡上「重试/切换线路」；无订阅卡仍全部放行焦点系统。
+            // 失败卡显示时：↑/↓ 直接换台（卡上按钮的上下是 Cancel，方向键
+            // 交给焦点系统会换不了台、只能干看着失败卡，真机反馈的根因），
+            // ←/→ 交给焦点系统在卡上按钮间移动（选台/重试/切换线路），
+            // 确认键执行聚焦的按钮（初始聚焦「选台」，确认键直接打开选台页，
+            // 不再只能重试同一条死线路）。无订阅卡仍全部放行焦点系统。
             // 注意：这里按当前状态现算，不用组合期的 val 快照（闭包会捕获旧值）。
             val emptyCardVisible = (state.noSources || state.loadFailed) &&
                 state.channels.isEmpty() && !state.loading && !showSettings
@@ -486,22 +488,25 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 !showTracks && !showGuide && !showCatchupEnded
             if (failureCardVisible) {
                 when (event.keyCode) {
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    KeyEvent.KEYCODE_DPAD_UP -> {
                         state.stepChannel(-1); return@handler true
                     }
-                    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
                         state.stepChannel(1); return@handler true
                     }
-                    // 频道键在失败卡下也直接换台（旧版靠落到通用分支才生效，
-                    // 与面板/工具条状态耦合；这里显式处理，失败态换台不依赖
-                    // 后面的通用分支）。媒体键上下台走 MainActivity
-                    // .handleMediaKey → stepChannel，同样不被 playError 拦截。
+                    // ←/→ 不劫持：放行给焦点系统在卡上按钮间移动
+                    // （选台/重试/切换线路）；频道键在失败卡下也直接换台
+                    // （旧版靠落到通用分支才生效，与面板/工具条状态耦合；
+                    // 这里显式处理，失败态换台不依赖后面的通用分支）。
+                    // 媒体键上下台走 MainActivity.handleMediaKey → stepChannel，
+                    // 同样不被 playError 拦截。
                     KeyEvent.KEYCODE_CHANNEL_UP -> {
                         state.stepChannel(1); return@handler true
                     }
                     KeyEvent.KEYCODE_CHANNEL_DOWN -> {
                         state.stepChannel(-1); return@handler true
                     }
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
                     KeyEvent.KEYCODE_NUMPAD_ENTER -> return@handler false
                 }
@@ -720,22 +725,35 @@ fun TvApp(state: AppState, activity: MainActivity) {
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "方向键换台、确认键点下方按钮重试或切换线路；频道键换台、菜单键进设置。",
+                        "↑/↓ 换台，←/→ 选下方按钮（选台/重试/切换线路），确认键执行；频道键换台、菜单键进设置。",
                         color = Yt.TextSub, fontSize = 15.sp
                     )
                     Spacer(Modifier.height(18.dp))
                     val hasMultiLines = (state.currentChannel?.lines?.size ?: 0) > 1
                     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                        // 「选台」放首位并初始聚焦：失败卡上确认键直接打开选台页
+                        // （与播放中按确认键选台一致），不再只能重试同一条死线路；
+                        // ←/→ 在三个按钮间移动，↑/↓ 与频道键照常换台
                         YtPrimaryButton(
-                            onClick = { state.retryCurrent() },
+                            onClick = { showPanel = true; showInfo = false },
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.focusRequester(failureFocus)
                                 .focusProperties {
                                     left = FocusRequester.Cancel
                                     up = FocusRequester.Cancel
                                     down = FocusRequester.Cancel
-                                    if (!hasMultiLines) right = FocusRequester.Cancel
                                 }
+                        ) {
+                            Text("选台", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        }
+                        YtSecondaryButton(
+                            onClick = { state.retryCurrent() },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.focusProperties {
+                                up = FocusRequester.Cancel
+                                down = FocusRequester.Cancel
+                                if (!hasMultiLines) right = FocusRequester.Cancel
+                            }
                         ) {
                             Icon(Icons.Filled.Refresh, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
@@ -1869,14 +1887,17 @@ private fun TvChannelPanel(
         val requester = if (index < 0) searchFocus
         else groups.getOrNull(index)?.let { groupFocusRequester(it) }
         // requestFocus 返回 false（节点尚未组合/暂不可聚焦）与抛异常一样
-        // 都算没拿到焦点：先滚动再延迟重试一次；旧代码只判 isFailure，
-        // false 不抛异常就被当成功，焦点直接丢了
-        val gotFocus = runCatching { requester?.requestFocus(); true }.getOrDefault(false)
+        // 都算没拿到焦点：先滚动再延迟重试一次。注意 runCatching 块的值
+        // 必须是 requestFocus() 本身的返回值——旧代码写成
+        // runCatching { requestFocus(); true } 时块值恒为 true，
+        // 返回 false 也被当成功，重试分支永不执行，焦点直接丢了。
+        // 本版 Compose requestFocus() 返回 Unit、无成败返回值：只判异常
+        val gotFocus = runCatching { requester?.requestFocus() }.isSuccess
         if (requester == null || !gotFocus) {
             scope.launch {
                 if (index >= 0) groupListState.scrollToItem(index)
                 delay(60)
-                runCatching { requester?.requestFocus(); true }
+                runCatching { requester?.requestFocus() }
             }
         }
     }
@@ -1897,12 +1918,14 @@ private fun TvChannelPanel(
             return
         }
         // 同 focusGroup：返回 false 也算没拿到焦点，先滚动再延迟重试一次
-        if (!runCatching { channelTargetFocus.requestFocus(); true }.getOrDefault(false)) {
+        //（块值取 requestFocus() 返回值，不写成 { requestFocus(); true }，
+        // 后者恒为 true 会让重试分支死掉）
+        if (runCatching { channelTargetFocus.requestFocus() }.isFailure) {
             scope.launch {
                 channelListState.scrollToItem(channelTargetPos)
                 delay(60)
                 // 定位失败也要有反馈，不静默无反应
-                if (!runCatching { channelTargetFocus.requestFocus(); true }.getOrDefault(false)) {
+                if (runCatching { channelTargetFocus.requestFocus() }.isFailure) {
                     onToast("定位频道失败，请用方向键移动选择")
                 }
             }
@@ -1951,15 +1974,16 @@ private fun TvChannelPanel(
             focusedIndex = visible[channelTargetPos].first
             delay(120)
             // 返回 false（目标行尚未组合）也延迟重试一次，不只判异常
-            if (!runCatching { channelTargetFocus.requestFocus(); true }.getOrDefault(false)) {
+            //（块值取 requestFocus() 返回值，不写成 { requestFocus(); true }）
+            if (runCatching { channelTargetFocus.requestFocus() }.isFailure) {
                 delay(120)
-                runCatching { channelTargetFocus.requestFocus(); true }
+                runCatching { channelTargetFocus.requestFocus() }
             }
         } else {
             delay(120)
-            if (!runCatching { searchFocus.requestFocus(); true }.getOrDefault(false)) {
+            if (runCatching { searchFocus.requestFocus() }.isFailure) {
                 delay(120)
-                runCatching { searchFocus.requestFocus(); true }
+                runCatching { searchFocus.requestFocus() }
             }
         }
     }

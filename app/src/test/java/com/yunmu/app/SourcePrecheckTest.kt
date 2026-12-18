@@ -89,4 +89,43 @@ class SourcePrecheckTest {
         val outcome = SourcePrecheck.probeStreamUrl("rtmp://example.com/live/a")
         assertTrue(outcome is ProbeOutcome.Skipped)
     }
+
+    @Test
+    fun `classifyValidationFailure marks DNS failure as failed not skipped`() {
+        // 域名不存在是确定死链：抽测记不通（全死才拒、部分死只警告），
+        // 不能当“无法抽测”悄悄跳过，否则域名写错的源添加时不吭声
+        val outcome = SourcePrecheck.classifyValidationFailure(
+            java.net.UnknownHostException("DNS 解析失败：ali-m-l-cztv.com")
+        )
+        assertTrue(outcome is ProbeOutcome.Failed)
+        assertEquals(
+            "DNS 解析失败",
+            (outcome as ProbeOutcome.Failed).reason
+        )
+    }
+
+    @Test
+    fun `classifyValidationFailure marks malformed address as failed`() {
+        val outcome = SourcePrecheck.classifyValidationFailure(
+            IllegalStateException("地址格式错误，已拒绝：http://[::1")
+        )
+        assertTrue(outcome is ProbeOutcome.Failed)
+    }
+
+    @Test
+    fun `classifyValidationFailure keeps private address refusal as skipped`() {
+        // 私有地址拒绝是安全策略不是源坏了，仍记跳过、不判死
+        val outcome = SourcePrecheck.classifyValidationFailure(
+            IllegalStateException("域名解析到私有地址，已拒绝（DNS 重绑定防护）：example.com")
+        )
+        assertTrue(outcome is ProbeOutcome.Skipped)
+    }
+
+    @Test
+    fun `classifyValidationFailure skips other errors`() {
+        val outcome = SourcePrecheck.classifyValidationFailure(
+            IllegalStateException("地址指向私有网络，已拒绝：10.0.0.1")
+        )
+        assertTrue(outcome is ProbeOutcome.Skipped)
+    }
 }

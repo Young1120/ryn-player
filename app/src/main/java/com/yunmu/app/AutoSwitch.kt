@@ -23,6 +23,43 @@ object AutoSwitchPolicy {
     /** 稳定播放这么久才把当前线路记为「好线路」 */
     const val STABLE_RECORD_MS = 30_000L
 
+    /** 掉帧严重判定窗口：窗口内掉这么多帧视为解码器跟不上/输出异常 */
+    const val DROPPED_FRAMES_WINDOW_MS = 10_000L
+
+    /** 掉帧严重阈值：10 秒内掉 60 帧约等于丢 2.4 秒画面（25fps），
+     * 零星掉帧（起播抖动/个别坏帧）远到不了这个数，不误伤 */
+    const val DROPPED_FRAMES_THRESHOLD = 60
+
+    /** 窗口内掉帧数是否达到严重阈值 */
+    fun isSevereDroppedFrames(droppedInWindow: Int): Boolean =
+        droppedInWindow >= DROPPED_FRAMES_THRESHOLD
+
+    /**
+     * 掉帧严重时选线：同频道未试线路里优先选分辨率低于当前线路的最高档
+     * （低分辨率更轻，解码跟不上的概率更低）；没有更低档时按顺序取下一条
+     * 未试线路；全部试过返回 null。resolutions 与线路下标一一对应。
+     */
+    fun nextUntriedLinePreferLowerRes(
+        current: Int,
+        resolutions: List<Int>,
+        tried: Set<Int>
+    ): Int? {
+        if (resolutions.isEmpty()) return null
+        val currentRes = resolutions.getOrNull(current) ?: 0
+        if (currentRes > 0) {
+            var bestIdx: Int? = null
+            var bestRes = -1
+            resolutions.forEachIndexed { i, res ->
+                if (i !in tried && res in 1 until currentRes && res > bestRes) {
+                    bestRes = res
+                    bestIdx = i
+                }
+            }
+            if (bestIdx != null) return bestIdx
+        }
+        return nextUntriedLine(current, resolutions.size, tried)
+    }
+
     /**
      * 从当前线路之后环形找下一条还没试过的线路。
      * 全部试过返回 null（停在失败卡片，不再自动切换）。
@@ -147,6 +184,60 @@ object LiveWindowPolicy {
 
     /** 重同步期间起播超时计时是否暂停：重同步中暂停，不暂停会被超时打断 */
     fun startupTimerPaused(resyncing: Boolean): Boolean = resyncing
+}
+
+/**
+ * 音频编码识别（纯逻辑）：解复用层给出的 sampleMimeType 与 HLS 的 CODECS
+ * 字符串都可能说明编码，两者结合判断。mime 字符串照抄 MimeTypes 的取值，
+ * 不引 Media3 常量，保持本文件无 Android 依赖、可单测。
+ *
+ * MP2 的关键点：TS 里 MP2 帧头层位是 Layer II，Media3 按帧头报
+ * audio/mpeg-L2（不是 audio/mpeg）；而 Android 只强制要求 MP3
+ * （Layer III）解码器，AOSP 的 MP3 解码器只认 audio/mpeg，
+ * audio/mpeg-L2 在多数设备上没有任何系统解码器认领，轨道直接被标
+ * unsupported、不选轨、也不报 onPlayerError，只剩有画面没声音。
+ * 所以 MP2 无声一般不是选轨漏了，而是设备真没有该编码的解码器。
+ */
+object AudioCodecPolicy {
+    /** 是否 MP2（MPEG-1/2 Layer II）：mime 优先，CODECS 里写 mp2 也算 */
+    fun isMp2(mimeType: String?, codecs: String?): Boolean {
+        if (mimeType?.equals("audio/mpeg-L2", ignoreCase = true) == true) return true
+        return codecTokens(codecs).any { it == "mp2" || it.startsWith("mp2.") }
+    }
+
+    /** 是否 MP1（MPEG-1/2 Layer I） */
+    fun isMp1(mimeType: String?, codecs: String?): Boolean {
+        if (mimeType?.equals("audio/mpeg-L1", ignoreCase = true) == true) return true
+        return codecTokens(codecs).any { it == "mp1" || it.startsWith("mp1.") }
+    }
+
+    /** CODECS 字符串按逗号拆成小写 token（"mp2" / "mp4a.40.2" 这类写法） */
+    private fun codecTokens(codecs: String?): List<String> =
+        codecs?.split(',')?.map { it.trim().lowercase() }?.filter { it.isNotEmpty() }
+            ?: emptyList()
+
+    /** 音频 mime/codecs → 用户能懂的编码名（无声提示与音轨菜单用） */
+    fun displayName(mimeType: String?, codecs: String? = null): String {
+        val lower = mimeType?.lowercase()
+        return when {
+            lower == "audio/mpeg-l2" || isMp2(mimeType, codecs) -> "MP2"
+            lower == "audio/mpeg-l1" || isMp1(mimeType, codecs) -> "MP1"
+            lower == "audio/ac3" -> "AC3"
+            lower == "audio/eac3" || lower == "audio/eac3-joc" -> "EAC3"
+            lower == "audio/vnd.dts" -> "DTS"
+            lower == "audio/vnd.dts.hd" -> "DTS-HD"
+            lower == "audio/truehd" -> "TrueHD"
+            lower == "audio/mp4a-latm" || lower == "audio/aac" -> "AAC"
+            lower == "audio/mpeg" -> "MP3"
+            lower == "audio/opus" -> "Opus"
+            lower == "audio/vorbis" -> "Vorbis"
+            lower == "audio/flac" -> "FLAC"
+            lower == "audio/alac" -> "ALAC"
+            lower == "audio/raw" || lower == "audio/wav" -> "PCM"
+            lower != null -> lower.substringAfter('/').uppercase()
+            else -> "未知编码"
+        }
+    }
 }
 
 /**
