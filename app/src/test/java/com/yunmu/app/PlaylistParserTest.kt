@@ -99,6 +99,33 @@ class PlaylistParserTest {
     }
 
     @Test
+    fun `same channel different resolutions merge and keep resolution per line`() {
+        val text = """
+            #EXTM3U
+            #EXTINF:-1 tvg-name="CCTV1[1080][S]" group-title="央视",CCTV1
+            https://example.com/1080.m3u8
+            #EXTINF:-1 tvg-name="CCTV1[576][S]" group-title="央视",CCTV1
+            https://example.com/576.m3u8
+            #EXTINF:-1 tvg-name="CCTV-1" group-title="央视",CCTV-1 (720p)
+            https://example.com/720.m3u8
+        """.trimIndent()
+        val result = PlaylistParser.parse(text)
+        // 显示名带 (720p) 的那条也被归到同一频道，不再单独成台
+        assertEquals(1, result.channels.size)
+        assertEquals(3, result.channels[0].lines.size)
+        assertEquals(setOf(1080, 576, 720), result.channels[0].lines.map { it.resolution }.toSet())
+        // 频道 key 不含分辨率标记：收藏/回切/EPG 仍按同一频道走，不冲突
+        assertEquals("cctv1", result.channels[0].key)
+    }
+
+    @Test
+    fun `resolution in name does not merge cctv4k into cctv`() {
+        assertEquals("cctv4k", normalizeName("CCTV4K"))
+        assertEquals("cctv1", normalizeName("CCTV1[1080]"))
+        assertEquals("cctv1", normalizeName("CCTV-1 (720p)"))
+    }
+
+    @Test
     fun `empty and garbage input does not crash`() {
         assertTrue(PlaylistParser.parse("").channels.isEmpty())
         assertTrue(PlaylistParser.parse("hello world\nfoo,bar").channels.isEmpty())

@@ -33,6 +33,9 @@ data class StreamLine(
     val userAgent: String? = null,
     val referer: String? = null,
     val sourceName: String = "",
+    /** 分辨率（0 = 未知，其余为垂直像素如 720/1080/2160）：取自 tvg-name/频道名里的
+     * [1080]、(720p)、4K 等标记；同名频道合并后靠它区分线路、优选高分辨率 */
+    val resolution: Int = 0,
     /** 回看（catchup）可回看天数，0 = 未声明 */
     val catchupDays: Int = 0,
     /** 回看 URL 模板（catchup-source），含 {utc}/{lutc} 等占位符 */
@@ -254,8 +257,39 @@ object UrlSafety {
 // 规范化正则预编译：normalizeName 在频道/EPG 匹配中高频调用，不再每次编译
 private val normalizeRegex = Regex("[\\s\\-_/()（）\\[\\]]")
 
+/** 从频道名/tvg-name 里提取分辨率：4K 按 2160 计，取最高的数值标记；
+ * 无标记返回 0（未知）。只认数字标记，不猜 URL 里的分辨率。 */
+fun resolutionOf(vararg texts: String?): Int {
+    var best = 0
+    for (text in texts) {
+        val t = text ?: continue
+        if (Regex("4\\s*k", RegexOption.IGNORE_CASE).containsMatchIn(t)) best = maxOf(best, 2160)
+        Regex("(2160|1080|720|576|480)\\s*p?", RegexOption.IGNORE_CASE)
+            .findAll(t).forEach { best = maxOf(best, it.groupValues[1].toInt()) }
+    }
+    return best
+}
+
+/** 分辨率显示标签：2160 显示 4K，其余显示 720p/1080p，未知为空串 */
+fun resolutionLabel(resolution: Int): String = when {
+    resolution >= 2160 -> "4K"
+    resolution > 0 -> "${resolution}p"
+    else -> ""
+}
+
+// 分辨率标记只在作为独立标记时才从归一化名里剥离（如 "CCTV-1 (720p)"、"CCTV1[1080]"、
+// "湖南卫视 1080p"），让同名不同分辨率归到同一频道；紧贴在名尾的 4K（如 CCTV4K、
+// 湖南卫视4K）是频道名本身的一部分，不剥离，避免 CCTV4K 被误并进 CCTV。
+private val resolutionTokenRegex =
+    Regex("""[\s_\-(\[（【]+(2160|1080|720|576|480)\s*p?[)\]）】]?""", RegexOption.IGNORE_CASE)
+private val resolution4kTokenRegex =
+    Regex("""[\s_\-(\[（【]+4\s*k[)\]）】]?""", RegexOption.IGNORE_CASE)
+
 fun normalizeName(name: String): String {
-    val normalized = name.trim().lowercase(Locale.ROOT)
+    val withoutResolution = name.trim()
+        .replace(resolutionTokenRegex, "")
+        .replace(resolution4kTokenRegex, "")
+    val normalized = withoutResolution.lowercase(Locale.ROOT)
         .replace(normalizeRegex, "")
         .replace("频道", "")
         .replace("hd", "")
@@ -472,6 +506,9 @@ object PlaylistParser {
         var pendingGroup = "未分组"
         var pendingLogo: String? = null
         var pendingTvgId: String? = null
+        // 分辨率原始标记：tvg-name 里的 [1080] 等（显示名常是光秃秃的 CCTV1，
+// 分辨率只写在 tvg-name 里，不存下来合并后就分不清哪条是高清）
+        var pendingTvgName: String? = null
         var pendingUa: String? = null
         var pendingReferer: String? = null
         var pendingHeaders: MutableMap<String, String> = mutableMapOf()
@@ -530,6 +567,7 @@ object PlaylistParser {
                         ?.let { normalizeStreamUrl(it) }
                         ?.takeIf { UrlSafety.isPublicHttpUrl(it) }
                     pendingTvgId = attrs["tvg-id"] ?: attrs["tvg-name"]
+                    pendingTvgName = attrs["tvg-name"]
                     pendingUa = attrs["http-user-agent"]
                     pendingReferer = attrs["http-referrer"] ?: attrs["http-referer"]
                     // http-* 属性通用收集：http-cookie / http-origin 等一并带上
@@ -606,6 +644,7 @@ object PlaylistParser {
                                     pendingUa ?: pipe.headers["User-Agent"],
                                     pendingReferer ?: pipe.headers["Referer"],
                                     sourceName,
+                                    resolution = resolutionOf(pendingTvgName, pendingName),
                                     catchupDays = pendingCatchupDays ?: globalCatchupDays ?: 0,
                                     catchupSource = pendingCatchupSource ?: globalCatchupSource,
                                     catchupType = pendingCatchupType ?: globalCatchupType,
@@ -688,6 +727,7 @@ object PlaylistParser {
                         pipe.headers["User-Agent"],
                         pipe.headers["Referer"],
                         sourceName = sourceName,
+                        resolution = resolutionOf(name),
                         headers = pipe.headers
                     )
                 }
@@ -746,6 +786,9 @@ object PlaylistParser {
                     mergedChannel.lines[dupIndex] = old.copy(
                         userAgent = line.userAgent ?: old.userAgent,
                         referer = line.referer ?: old.referer,
+                        // 同 URL 线路分辨率取高者：先到的 576p 行被后到的 1080p 行
+                        // 覆盖标记时不丢分辨率
+                        resolution = maxOf(old.resolution, line.resolution),
                         catchupDays = if (old.catchupDays > 0) old.catchupDays else line.catchupDays,
                         catchupSource = old.catchupSource ?: line.catchupSource,
                         catchupType = old.catchupType ?: line.catchupType,

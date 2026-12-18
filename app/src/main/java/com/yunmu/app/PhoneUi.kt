@@ -1430,16 +1430,18 @@ private fun PhoneChannelList(
     }
 
     Column(modifier) {
-        // 分组 chips 横滚（分组多时可滑），右侧频道数固定不被挤出屏幕
+        // 分组 chips 横滚（分组多时可滑），右侧频道数固定不被挤出屏幕；
+        // chip 高 48dp、字 14sp、内边距 14dp：比之前 52dp/15sp/18dp 收一点，
+        // 长分组名（地区·黑龙江）与短名（全部）看起来不再忽大忽小
         Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 6.dp),
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
           // 分组再多也走 LazyRow，不一次性组合全部 chips
           LazyRow(
             Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(vertical = 2.dp)
           ) {
             items(groups, key = { it }) { g ->
@@ -1447,28 +1449,32 @@ private fun PhoneChannelList(
                 YtChip(
                     selected = selected,
                     onClick = { requestGroup(g) },
-                    modifier = Modifier.height(52.dp).padding(horizontal = 18.dp)
+                    modifier = Modifier.height(48.dp).padding(horizontal = 14.dp)
                 ) {
                     Text(
                         g,
                         color = ytChipContentColor(selected),
-                        fontSize = 15.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        maxLines = 1, softWrap = false
                     )
                 }
             }
           }
           Text("${visible.size} 个频道", color = Yt.TextSub, fontSize = 12.sp,
-              maxLines = 1)
+              maxLines = 1, softWrap = false)
         }
 
-        // 工具行：定位 / 排序 / 视图 / 刷新源，四等分一屏放下不横滚不截断
+        // 工具行：定位 / 排序 / 视图 / 刷新源。之前按权重四等分：窄屏（320dp）上
+        // 「定位」只分到约 54dp、「排序·收藏」约 93dp，装不下图标+文字被截成省略号；
+        // 改横向滚动、每个 chip 按内容自宽，字再也不会被截断，间距一律 8dp 均匀
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ToolChip(PhoneIcons.Locate, "定位", modifier = Modifier.weight(0.85f)) {
+            ToolChip(PhoneIcons.Locate, "定位") {
                 val pos = visible.indexOfFirst { it.first == state.currentIndex }
                 when {
                     state.currentIndex < 0 -> onToast("还没有正在播放的频道")
@@ -1486,14 +1492,13 @@ private fun PhoneChannelList(
             }
             ToolChip(
                 PhoneIcons.SortByName,
-                // 标签缩短（收藏优先→收藏）并给排序 chip 更宽份额，窄屏不截断
+                // 横滚后各 chip 按内容自宽，不再靠权重分宽度，标签不用再缩短迁就窄屏
                 when (state.channelSortMode) {
                     1 -> "排序·名称"
                     2 -> "排序·收藏"
                     else -> "排序·默认"
                 },
-                selected = state.channelSortMode != 0,
-                modifier = Modifier.weight(1.45f)
+                selected = state.channelSortMode != 0
             ) {
                 val next = (state.channelSortMode + 1) % 3
                 state.updateChannelSortMode(next)
@@ -1502,10 +1507,9 @@ private fun PhoneChannelList(
             ToolChip(
                 if (gridView) Icons.Filled.List else PhoneIcons.GridView,
                 if (gridView) "列表" else "网格",
-                selected = gridView,
-                modifier = Modifier.weight(0.85f)
+                selected = gridView
             ) { gridView = !gridView }
-            ToolChip(Icons.Filled.Refresh, "刷新源", modifier = Modifier.weight(0.95f)) {
+            ToolChip(Icons.Filled.Refresh, "刷新源") {
                 state.refresh()
             }
         }
@@ -1590,24 +1594,27 @@ private fun ToolChip(
     modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
+    // YtChip 本身没有内边距，内容多大 chip 就多大：这里给 14dp 横向内边距、
+    // 高 48dp，图标 17dp、字 13sp，图标字间距 5dp；调用方不再用 weight 压宽度，
+    // 文字不设省略（横滚行里按内容自宽，窄屏也不会被截断）
     YtChip(
         selected = selected,
         onClick = onClick,
         shape = RoundedCornerShape(19.dp),
-        modifier = modifier.height(52.dp).padding(horizontal = 4.dp)
+        modifier = modifier.height(48.dp).padding(horizontal = 14.dp)
     ) {
         Icon(
             icon, contentDescription = label,
             tint = if (selected) Yt.DarkText else Yt.Accent,
-            modifier = Modifier.size(18.dp)
+            modifier = Modifier.size(17.dp)
         )
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(5.dp))
         Text(
             label,
             color = ytChipContentColor(selected),
-            fontSize = 14.sp,
+            fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-            maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false
+            maxLines = 1, softWrap = false
         )
     }
 }
@@ -2823,6 +2830,8 @@ private fun PhoneMenuSheet(
                             itemsIndexed(ch.lines, key = { i, _ -> i }) { i, line ->
                                 MenuOption(
                                     "线路 ${i + 1}" +
+                                        resolutionLabel(line.resolution)
+                                            .takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty() +
                                         (line.sourceName.takeIf { it.isNotBlank() }
                                             ?.let { " · $it" } ?: ""),
                                     i == state.currentLine

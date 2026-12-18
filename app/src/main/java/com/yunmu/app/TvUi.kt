@@ -1193,6 +1193,9 @@ private fun TvChannelDetail(
             DetailRow(
                 "线路",
                 "第 ${state.currentLine + 1} / ${channel.lines.size} 条" +
+                    channel.lines.getOrNull(state.currentLine)
+                        ?.let { resolutionLabel(it.resolution) }
+                        ?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty() +
                     if (channel.lines.size > 1) "（按 ↓ 工具条点「切线路」）" else ""
             )
             DetailRow("声音", if (muted) "已静音（按 ↓ 工具条点「取消静音」可恢复）" else "正常")

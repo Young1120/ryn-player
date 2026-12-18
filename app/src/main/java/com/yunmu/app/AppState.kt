@@ -230,7 +230,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "1.0.1"
+        const val CURRENT_VERSION = "1.0.2"
         /** 启用订阅源上限：超过只加载前 50 个（防误导入海量源拖垮刷新） */
         const val MAX_SOURCES = 50
         /** 节目预约上限 */
@@ -955,11 +955,26 @@ class AppState(
         // 关自动切线时改为超时提示，开回来则继续自动切线
     }
 
-    /** 该频道记住的好线路下标（无记录或线路已不在订阅中返回 0） */
+    /**
+     * 该频道记住的好线路下标（无记录或线路已不在订阅中时，优先最高分辨率线路，
+     * 无分辨率标记时返回首条）。只选下标、不重排 lines：重排会改动 currentLine /
+     * triedLines 的下标语义，自动切线与记住的好线路（按 URL 存）都会错位。
+     */
     fun preferredLineIndex(channel: Channel): Int {
-        val url = store.preferredLineUrl(channel.key) ?: return 0
-        val idx = channel.lines.indexOfFirst { it.url == url }
-        return if (idx >= 0) idx else 0
+        val url = store.preferredLineUrl(channel.key)
+        if (url != null) {
+            val idx = channel.lines.indexOfFirst { it.url == url }
+            if (idx >= 0) return idx
+        }
+        var bestIdx = 0
+        var bestRes = -1
+        channel.lines.forEachIndexed { i, line ->
+            if (line.resolution > bestRes) {
+                bestRes = line.resolution
+                bestIdx = i
+            }
+        }
+        return bestIdx
     }
 
     // ---- 音轨 / 字幕切换 ----
