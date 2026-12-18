@@ -238,7 +238,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "1.0.3"
+        const val CURRENT_VERSION = "1.0.4"
         /** 启用订阅源上限：超过只加载前 50 个（防误导入海量源拖垮刷新） */
         const val MAX_SOURCES = 50
         /** 节目预约上限 */
@@ -617,9 +617,18 @@ class AppState(
             isPlaying = playing
             stableJob?.cancel(); stableJob = null
             if (playing && !isCatchup) {
-                // 稳定播放满 30 秒才记住这条好线路（回看 URL 不记）
+                // 一出声就记为上次线路：切到别的频道再切回、或重启软件后，
+                // playChannelAt 经 preferredLineIndex 直接用这条线，不用等
+                // 30 秒稳定——否则 30 秒内切走/重启就丢了。播失败的线不会
+                // 走到这里（失败不进 playing）；卡顿后自动切走的线，出声
+                // 时会再记新线覆盖。30 秒稳定记录仍保留作“好线路”兜底。
                 val idx = currentIndex
                 val line = currentLine
+                channels.getOrNull(idx)?.lines?.getOrNull(line)?.let {
+                    store.savePreferredLine(channels[idx].key, it.url)
+                }
+                // 稳定播放满 30 秒才记住这条好线路（回看 URL 不记）；
+                // idx/line 复用上面已声明的两个变量
                 stableJob = scope.launch {
                     delay(AutoSwitchPolicy.STABLE_RECORD_MS)
                     val ch = channels.getOrNull(idx) ?: return@launch
@@ -1040,9 +1049,12 @@ class AppState(
     }
 
     /**
-     * 该频道记住的好线路下标（无记录或线路已不在订阅中时，优先最高分辨率线路，
-     * 无分辨率标记时返回首条）。只选下标、不重排 lines：重排会改动 currentLine /
-     * triedLines 的下标语义，自动切线与记住的好线路（按 URL 存）都会错位。
+     * 该频道记住的上次线路下标（无记录或线路已不在订阅中时，优先最高分辨率线路，
+     * 无分辨率标记时返回首条）。记录来源有三处：手动切线路时立即记、出声时
+     * 立即记上次线路、稳定播放 30 秒记好线路——三者都写同一张 preferred_lines
+     * 表（按 URL 存，换源后 URL 不在新源里自动回落默认优选；备份含这张表）。
+     * 只选下标、不重排 lines：重排会改动 currentLine / triedLines 的下标语义，
+     * 自动切线与记住的好线路（按 URL 存）都会错位。
      */
     fun preferredLineIndex(channel: Channel): Int {
         val url = store.preferredLineUrl(channel.key)
@@ -1498,16 +1510,22 @@ class AppState(
      * auto=true 为自动切换触发（保留已试线路记录）；
      * keepTried=true 为同线路重连（不重置重连标记）；
      * 其余（换台/手动切线路/刷新）重置自动切换状态，以本次选择为起点。
+     * rememberLine=true（手动切线路）立即把这条线记为该频道上次线路：
+     * 只靠“稳定 30 秒才记”时，用户手动切线后 30 秒内切走频道、或重启
+     * 软件，上次线路就丢了，切回来又回到默认优选——手动选择是明确意图，
+     * 先记下来；若这条线随后播失败，自动切线/出声后的记录会再覆盖它。
      */
     fun playLine(
         channelIndex: Int,
         lineIndex: Int,
         auto: Boolean = false,
-        keepTried: Boolean = false
+        keepTried: Boolean = false,
+        rememberLine: Boolean = false
     ) {
         val ch = channels.getOrNull(channelIndex) ?: return
         if (ch.lines.isEmpty()) return
         val safeLine = lineIndex.coerceIn(0, ch.lines.lastIndex)
+        if (rememberLine) store.savePreferredLine(ch.key, ch.lines[safeLine].url)
         playUrl(channelIndex, safeLine, ch.lines[safeLine].url, null, auto, keepTried)
     }
 
@@ -1788,7 +1806,7 @@ class AppState(
     fun nextLine() {
         val ch = currentChannel ?: return
         if (ch.lines.size <= 1) return
-        playLine(currentIndex, (currentLine + 1) % ch.lines.size)
+        playLine(currentIndex, (currentLine + 1) % ch.lines.size, rememberLine = true)
     }
 
     fun retryCurrent() {

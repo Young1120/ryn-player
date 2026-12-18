@@ -86,7 +86,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -588,13 +591,17 @@ fun TvApp(state: AppState, activity: MainActivity) {
             enter = fadeIn(), exit = fadeOut(),
             modifier = Modifier.align(Alignment.TopEnd)
         ) {
+            // 右上角日期星期时间（2026-12-18）：底色改透明，只留文字阴影保可读
             Text(
                 rememberClockText(),
                 color = Yt.TextMain, fontSize = 27.sp, fontWeight = FontWeight.SemiBold,
+                style = TextStyle(
+                    shadow = Shadow(
+                        color = Color(0x99000000),
+                        offset = Offset(0f, 2f), blurRadius = 6f
+                    )
+                ),
                 modifier = Modifier.padding(horizontal = 48.dp, vertical = 30.dp)
-                    .clip(RoundedCornerShape(16.dp)).background(Yt.PanelSoft)
-                    .border(1.dp, Yt.Outline, RoundedCornerShape(16.dp))
-                    .padding(horizontal = 22.dp, vertical = 11.dp)
             )
         }
 
@@ -606,11 +613,11 @@ fun TvApp(state: AppState, activity: MainActivity) {
         ) {
             Text(
                 toast ?: "",
-                color = Yt.TextMain, fontSize = 19.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(top = 40.dp)
-                    .clip(RoundedCornerShape(16.dp)).background(Yt.Panel)
-                    .border(1.dp, Yt.Accent.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
-                    .padding(horizontal = 28.dp, vertical = 14.dp)
+                color = Yt.TextMain, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 32.dp)
+                    .clip(RoundedCornerShape(12.dp)).background(Yt.OverlayCard)
+                    .border(1.dp, Yt.Accent.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
             )
         }
 
@@ -620,43 +627,43 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("云幕直播", color = Yt.TextMain, fontSize = 60.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(10.dp))
-                Text("精简 · 安全 · 直播", color = Yt.Accent, fontSize = 21.sp)
-                Spacer(Modifier.height(32.dp))
-                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(54.dp))
-                Spacer(Modifier.height(18.dp))
-                Text(state.status, color = Yt.TextSub, fontSize = 21.sp)
+                Text("云幕直播", color = Yt.TextMain, fontSize = 46.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(8.dp))
+                Text("精简 · 安全 · 直播", color = Yt.Accent, fontSize = 17.sp)
+                Spacer(Modifier.height(24.dp))
+                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(40.dp))
+                Spacer(Modifier.height(14.dp))
+                Text(state.status, color = Yt.TextSub, fontSize = 17.sp)
             }
         }
 
         // 无订阅源引导 / 订阅加载失败（内联卡片：按钮可挂初始焦点请求器）
         if (showEmptyCard) {
             Column(
-                Modifier.align(Alignment.Center).width(620.dp)
-                    .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                    .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
-                    .padding(32.dp),
+                Modifier.align(Alignment.Center).width(480.dp)
+                    .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                    .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+                    .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Icon(
                     if (state.noSources) YtIcons.Layers else Icons.Filled.Warning,
                     contentDescription = null, tint = Yt.Accent,
-                    modifier = Modifier.size(54.dp)
+                    modifier = Modifier.size(40.dp)
                 )
                 Text(
                     if (state.noSources) "还没有订阅源" else "订阅源加载失败",
-                    color = Yt.TextMain, fontSize = 27.sp, fontWeight = FontWeight.Bold
+                    color = Yt.TextMain, fontSize = 21.sp, fontWeight = FontWeight.Bold
                 )
                 Text(
                     if (state.noSources)
                         "本应用不提供内容。请点下方按钮进入设置「订阅源」，添加自己的 M3U/TXT 地址，" +
                             "例如 https://example.com/iptv.m3u，保存后即可观看。"
                     else state.status + "\n方向键移动、确认键重试；也可按菜单键进「设置」修改订阅地址。",
-                    color = Yt.TextSub, fontSize = 20.sp
+                    color = Yt.TextSub, fontSize = 16.sp
                 )
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 YtPrimaryButton(
                     onClick = { if (state.noSources) requestSettings("empty") else state.refresh() },
                     shape = RoundedCornerShape(14.dp),
@@ -671,7 +678,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 ) {
                     Text(
                         if (state.noSources) "去添加订阅源" else "重试",
-                        fontSize = 21.sp, fontWeight = FontWeight.Bold
+                        fontSize = 17.sp, fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -681,16 +688,16 @@ fun TvApp(state: AppState, activity: MainActivity) {
         if (state.buffering && state.channels.isNotEmpty() && state.playError == null) {
             Column(
                 Modifier.align(Alignment.Center)
-                    .clip(RoundedCornerShape(22.dp)).background(Yt.PanelSoft)
-                    .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
-                    .padding(horizontal = 40.dp, vertical = 26.dp),
+                    .clip(RoundedCornerShape(16.dp)).background(Yt.OverlayCard)
+                    .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 28.dp, vertical = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(50.dp))
-                Spacer(Modifier.height(14.dp))
+                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(36.dp))
+                Spacer(Modifier.height(10.dp))
                 Text(
                     "正在加载 ${state.currentChannel?.name ?: ""} · 线路 ${state.currentLine + 1}",
-                    color = Yt.TextMain, fontSize = 21.sp
+                    color = Yt.TextMain, fontSize = 17.sp
                 )
             }
         }
@@ -699,25 +706,25 @@ fun TvApp(state: AppState, activity: MainActivity) {
         state.playError?.let { err ->
             if (!anyOverlay) {
                 Column(
-                    Modifier.align(Alignment.Center).width(600.dp)
-                        .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                        .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
-                        .padding(26.dp),
+                    Modifier.align(Alignment.Center).width(460.dp)
+                        .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                        .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+                        .padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Icon(Icons.Filled.Warning, contentDescription = null,
-                        tint = Yt.Warning, modifier = Modifier.size(54.dp))
-                    Spacer(Modifier.height(16.dp))
+                        tint = Yt.Warning, modifier = Modifier.size(40.dp))
+                    Spacer(Modifier.height(12.dp))
                     Text(
                         "${state.currentChannel?.name ?: "当前频道"} $err",
-                        color = Yt.TextMain, fontSize = 27.sp, fontWeight = FontWeight.Bold
+                        color = Yt.TextMain, fontSize = 21.sp, fontWeight = FontWeight.Bold
                     )
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(8.dp))
                     Text(
                         "方向键换台、确认键点下方按钮重试或切换线路；频道键换台、菜单键进设置。",
-                        color = Yt.TextSub, fontSize = 19.sp
+                        color = Yt.TextSub, fontSize = 15.sp
                     )
-                    Spacer(Modifier.height(24.dp))
+                    Spacer(Modifier.height(18.dp))
                     val hasMultiLines = (state.currentChannel?.lines?.size ?: 0) > 1
                     Row(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                         YtPrimaryButton(
@@ -733,7 +740,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                         ) {
                             Icon(Icons.Filled.Refresh, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("重试本线路", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                            Text("重试本线路", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         }
                         if (hasMultiLines) {
                             YtSecondaryButton(
@@ -745,7 +752,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                                     down = FocusRequester.Cancel
                                 }
                             ) {
-                                Text("切换线路", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                Text("切换线路", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
@@ -1023,22 +1030,22 @@ private fun TvCatchupEndedDialog(
         runCatching { liveFocus.requestFocus() }
     }
     Box(
-        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+        Modifier.fillMaxSize().background(Yt.OverlayScrim),
         contentAlignment = Alignment.Center
     ) {
         Column(
-            Modifier.width(560.dp)
-                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
-                .padding(28.dp),
+            Modifier.width(440.dp)
+                .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+                .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            Text("回看已播完", color = Yt.TextMain, fontSize = 26.sp,
+            Text("回看已播完", color = Yt.TextMain, fontSize = 20.sp,
                 fontWeight = FontWeight.Bold)
             if (programmeTitle.isNotBlank()) {
                 Text(
-                    programmeTitle, color = Yt.TextSub, fontSize = 19.sp,
+                    programmeTitle, color = Yt.TextSub, fontSize = 15.sp,
                     maxLines = 1, modifier = Modifier.basicMarquee()
                 )
             }
@@ -1047,12 +1054,12 @@ private fun TvCatchupEndedDialog(
                     onClick = onBackToLive,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.focusRequester(liveFocus)
-                ) { Text("返回直播", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+                ) { Text("返回直播", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
                 YtSecondaryButton(onClick = onReplay, shape = RoundedCornerShape(14.dp)) {
-                    Text("重新播放", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text("重新播放", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
                 YtSecondaryButton(onClick = onClose, shape = RoundedCornerShape(14.dp)) {
-                    Text("关闭", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text("关闭", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1068,41 +1075,43 @@ private fun TvInfoCard(
     catchupPosMs: Long = 0L,
     catchupDurationMs: Long = 0L
 ) {
+    // 左下换台信息卡（2026-12-18 缩小变浅）：宽 640→480dp，Panel 实色底改
+    // 40% 黑纱 OverlayCard，字号/图标同步缩约 25%，少遮画面主体
     Row(
-        Modifier.padding(start = 32.dp, bottom = 28.dp).width(640.dp)
-            .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-            .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
-            .padding(20.dp),
+        Modifier.padding(start = 24.dp, bottom = 20.dp).width(480.dp)
+            .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+            .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+            .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
                 "${state.currentIndex + 1}",
-                color = Yt.Accent, fontSize = 44.sp, fontWeight = FontWeight.Bold
+                color = Yt.Accent, fontSize = 34.sp, fontWeight = FontWeight.Bold
             )
-            Text(channel.group, color = Yt.TextSub, fontSize = 18.sp,
+            Text(channel.group, color = Yt.TextSub, fontSize = 14.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Spacer(Modifier.width(28.dp))
-        ChannelLogo(channel, 64.dp)
-        Spacer(Modifier.width(28.dp))
+        Spacer(Modifier.width(18.dp))
+        ChannelLogo(channel, 48.dp)
+        Spacer(Modifier.width(18.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    channel.name, color = Yt.TextMain, fontSize = 28.sp,
+                    channel.name, color = Yt.TextMain, fontSize = 22.sp,
                     fontWeight = FontWeight.Bold, maxLines = 1,
                     modifier = Modifier.weight(1f, fill = false).basicMarquee()
                 )
                 if (state.isFavorite(channel)) {
                     Spacer(Modifier.width(12.dp))
                     Icon(Icons.Filled.Star, contentDescription = "已收藏",
-                        tint = Yt.Warning, modifier = Modifier.size(24.dp))
+                        tint = Yt.Warning, modifier = Modifier.size(18.dp))
                 }
             }
             if (state.isCatchup) {
                 Text(
                     "回看：${state.catchupProgramme?.title ?: ""}",
-                    color = Yt.Accent, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                    color = Yt.Accent, fontSize = 17.sp, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
                 // 回看进度（只读展示；拖动在 ↓ 工具条的进度条上）
@@ -1114,14 +1123,14 @@ private fun TvInfoCard(
                 Text(
                     "${fmtDurationMs(catchupPosMs)} / ${fmtDurationMs(catchupDurationMs)}" +
                         " · ←→ 快退/快进 30 秒 · ↓ 工具条可拖动/返回直播",
-                    color = Yt.TextSub, fontSize = 17.sp,
+                    color = Yt.TextSub, fontSize = 14.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             } else {
-                NowNextText(state.epg, channel, nowSize = 18, nextSize = 15)
+                NowNextText(state.epg, channel, nowSize = 15, nextSize = 13)
             }
         }
-        Spacer(Modifier.width(22.dp))
+        Spacer(Modifier.width(14.dp))
         Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Box(
                 Modifier.clip(RoundedCornerShape(10.dp))
@@ -1130,19 +1139,19 @@ private fun TvInfoCard(
             ) {
                 Text(
                     "线路 ${state.currentLine + 1}/${channel.lines.size}",
-                    color = Yt.Accent, fontSize = 20.sp, fontWeight = FontWeight.SemiBold
+                    color = Yt.Accent, fontSize = 16.sp, fontWeight = FontWeight.SemiBold
                 )
             }
             state.videoInfo?.let {
-                Text(it, color = Yt.TextSub, fontSize = 18.sp)
+                Text(it, color = Yt.TextSub, fontSize = 14.sp)
             }
             Text(
                 "比例 $aspectLabel" + if (muted) " · 已静音" else "",
-                color = if (muted) Yt.Warning else Yt.TextSub, fontSize = 17.sp
+                color = if (muted) Yt.Warning else Yt.TextSub, fontSize = 14.sp
             )
             Text(
                 "↓ 工具 · 确认选台 · ←→ 换台",
-                color = Yt.TextSub, fontSize = 15.sp
+                color = Yt.TextSub, fontSize = 13.sp
             )
         }
     }
@@ -1163,28 +1172,28 @@ private fun TvChannelDetail(
         state.epg?.nowNext(channel) ?: (null to null)
     }
     Box(
-        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.50f))
+        Modifier.fillMaxSize().background(Yt.OverlayScrim)
             .clickable { onClose() },
         contentAlignment = Alignment.Center
     ) {
         Column(
-            Modifier.width(620.dp)
-                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
+            Modifier.width(480.dp)
+                .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
                 .clickable { }
-                .padding(26.dp),
+                .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                ChannelLogo(channel, 52.dp)
-                Spacer(Modifier.width(22.dp))
+                ChannelLogo(channel, 40.dp)
+                Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
                         "${state.currentIndex + 1} · ${channel.name}",
-                        color = Yt.TextMain, fontSize = 26.sp, fontWeight = FontWeight.Bold,
+                        color = Yt.TextMain, fontSize = 20.sp, fontWeight = FontWeight.Bold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis
                     )
-                    Text(channel.group, color = Yt.TextSub, fontSize = 19.sp)
+                    Text(channel.group, color = Yt.TextSub, fontSize = 15.sp)
                 }
                 if (state.isFavorite(channel)) {
                     Icon(Icons.Filled.Star, contentDescription = "已收藏",
@@ -1214,7 +1223,7 @@ private fun TvChannelDetail(
                 onClick = onClose,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.focusRequester(closeFocus)
-            ) { Text("关闭（返回键）", fontSize = 20.sp, fontWeight = FontWeight.Bold) }
+            ) { Text("关闭（返回键）", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
         }
     }
 }
@@ -1222,8 +1231,8 @@ private fun TvChannelDetail(
 @Composable
 private fun DetailRow(label: String, value: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = Yt.TextSub, fontSize = 20.sp, modifier = Modifier.width(150.dp))
-        Text(value, color = Yt.TextMain, fontSize = 21.sp,
+        Text(label, color = Yt.TextSub, fontSize = 16.sp, modifier = Modifier.width(120.dp))
+        Text(value, color = Yt.TextMain, fontSize = 17.sp,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -1241,16 +1250,16 @@ private fun TvTrackDialog(state: AppState, onClose: () -> Unit) {
     val hasAudio = state.audioTracks.isNotEmpty()
     val hasSubtitles = state.subtitleTracks.isNotEmpty()
     Box(
-        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+        Modifier.fillMaxSize().background(Yt.OverlayScrim),
         contentAlignment = Alignment.Center
     ) {
         LazyColumn(
-            Modifier.width(560.dp)
+            Modifier.width(440.dp)
                 // 轨道多时限高滚动，弹窗不超出电视画面、末项可达
-                .heightIn(max = 500.dp)
-                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
-                .padding(26.dp),
+                .heightIn(max = 400.dp)
+                .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+                .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item {
@@ -1392,27 +1401,27 @@ private fun TvExitDialog(onExit: () -> Unit, onCancel: () -> Unit) {
     val cancelFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { delay(80); runCatching { cancelFocus.requestFocus() } }
     Box(
-        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+        Modifier.fillMaxSize().background(Yt.OverlayScrim),
         contentAlignment = Alignment.Center
     ) {
         Column(
-            Modifier.width(480.dp)
-                .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
-                .padding(28.dp),
+            Modifier.width(380.dp)
+                .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+                .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
-            Text("退出云幕直播？", color = Yt.TextMain, fontSize = 26.sp,
+            Text("退出云幕直播？", color = Yt.TextMain, fontSize = 20.sp,
                 fontWeight = FontWeight.Bold)
             Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 YtPrimaryButton(
                     onClick = onCancel,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.focusRequester(cancelFocus)
-                ) { Text("继续观看", fontSize = 22.sp, fontWeight = FontWeight.Bold) }
+                ) { Text("继续观看", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
                 YtSecondaryButton(onClick = onExit, shape = RoundedCornerShape(14.dp)) {
-                    Text("退出", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    Text("退出", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -1476,64 +1485,66 @@ private fun TvPlaybackToolbar(
         }
     }
     Box(Modifier.fillMaxSize()) {
+        // 快捷工具条（2026-12-18 缩小改浅）：容器由 94% 深棕 Panel 改 40% 黑纱
+        // ScrimLight，内外边距与字号同步缩小约 25%，少遮画面主体
         Column(
             Modifier.align(Alignment.BottomCenter)
-                .padding(horizontal = 40.dp, vertical = 32.dp)
+                .padding(horizontal = 32.dp, vertical = 16.dp)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
-                .padding(horizontal = 24.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .clip(RoundedCornerShape(16.dp)).background(Yt.ScrimLight)
+                .border(1.dp, Yt.Outline.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (channel != null) {
-                    ChannelLogo(channel, 40.dp)
-                    Spacer(Modifier.width(16.dp))
+                    ChannelLogo(channel, 30.dp)
+                    Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 "${state.currentIndex + 1} · ${channel.name}",
-                                color = Yt.TextMain, fontSize = 23.sp,
+                                color = Yt.TextMain, fontSize = 19.sp,
                                 fontWeight = FontWeight.Bold, maxLines = 1,
                                 modifier = Modifier.weight(1f, fill = false)
                                     .basicMarquee()
                             )
                             if (state.isFavorite(channel)) {
-                                Spacer(Modifier.width(10.dp))
+                                Spacer(Modifier.width(8.dp))
                                 Icon(
                                     Icons.Filled.Star, contentDescription = "已收藏",
-                                    tint = Yt.Warning, modifier = Modifier.size(22.dp)
+                                    tint = Yt.Warning, modifier = Modifier.size(18.dp)
                                 )
                             }
-                            Spacer(Modifier.width(14.dp))
+                            Spacer(Modifier.width(10.dp))
                             Text(
                                 "线路 ${state.currentLine + 1}/${channel.lines.size}",
-                                color = Yt.Accent, fontSize = 18.sp,
+                                color = Yt.Accent, fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
                         if (state.isCatchup) {
                             Text(
                                 "回看：${state.catchupProgramme?.title ?: ""}",
-                                color = Yt.Accent, fontSize = 18.sp,
+                                color = Yt.Accent, fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold, maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         } else {
-                            NowNextText(state.epg, channel, nowSize = 17, nextSize = 15)
+                            NowNextText(state.epg, channel, nowSize = 14, nextSize = 13)
                         }
                     }
                 } else {
                     Text(
                         "还没有正在播放的频道",
-                        color = Yt.TextMain, fontSize = 23.sp, fontWeight = FontWeight.Bold,
+                        color = Yt.TextMain, fontSize = 19.sp, fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f)
                     )
                 }
-                Spacer(Modifier.width(20.dp))
+                Spacer(Modifier.width(16.dp))
                 Text(
                     "←→ 移动 · 确认执行 · 返回关闭",
-                    color = Yt.TextSub, fontSize = 16.sp
+                    color = Yt.TextSub, fontSize = 13.sp
                 )
             }
             // 回看进度行：播放/暂停 + 可聚焦拖动进度条 + 时间 + 返回直播。
@@ -1663,7 +1674,7 @@ private fun TvPlaybackToolbar(
             if (!prevName.isNullOrBlank()) {
                 Text(
                     "回切到上一频道：$prevName",
-                    color = Yt.TextSub, fontSize = 15.sp
+                    color = Yt.TextSub, fontSize = 13.sp
                 )
             }
         }
@@ -1675,16 +1686,16 @@ private fun TvPlaybackToolbar(
                 runCatching { moreFocus.requestFocus() }
             }
             Box(
-                Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+                Modifier.fillMaxSize().background(Yt.OverlayScrim),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
-                    Modifier.width(560.dp).clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
-                        .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
-                        .padding(24.dp),
+                    Modifier.width(440.dp).clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                        .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+                        .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Text("更多功能", color = Yt.TextMain, fontSize = 24.sp,
+                    Text("更多功能", color = Yt.TextMain, fontSize = 19.sp,
                         fontWeight = FontWeight.Bold)
                     val moreItems: List<Triple<ImageVector, String, () -> Unit>> = buildList {
                         add(Triple(YtIcons.Layers, "刷新订阅源") { onRefreshSources() })
@@ -1780,7 +1791,7 @@ private fun TvPlaybackToolbar(
                             down = FocusRequester.Cancel
                         }
                     ) {
-                        Text("关闭", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                        Text("关闭", fontSize = 15.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1960,9 +1971,9 @@ private fun TvChannelPanel(
             // 不靠色块衬底；黑纱无色相，TV 深色与手机浅色主题下都只是压暗画面。
             Column(
                 Modifier.padding(start = 20.dp, top = 20.dp, bottom = 20.dp)
-                    .fillMaxWidth(0.38f).fillMaxHeight()
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(Yt.ScrimMedium)
+                    .fillMaxWidth(0.34f).fillMaxHeight()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Yt.OverlayCard)
                     .padding(horizontal = 20.dp, vertical = 16.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1971,7 +1982,7 @@ private fun TvChannelPanel(
                     Spacer(Modifier.width(12.dp))
                     Text(
                         if (query.isNotBlank()) "搜索：$query" else selectedGroup,
-                        color = Yt.TextMain, fontSize = 22.sp, fontWeight = FontWeight.Bold,
+                        color = Yt.TextMain, fontSize = 18.sp, fontWeight = FontWeight.Bold,
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
@@ -2112,18 +2123,18 @@ private fun TvChannelPanel(
                 focusedChannel?.let { ch ->
                     Column(
                         Modifier.align(Alignment.BottomEnd)
-                            .padding(end = 28.dp, bottom = 28.dp)
-                            .width(300.dp)
+                            .padding(end = 20.dp, bottom = 20.dp)
+                            .width(240.dp)
                             // 预览卡同步去色块（第2项）：与选台面板同一层黑纱，无描边框
-                            .clip(RoundedCornerShape(22.dp)).background(Yt.ScrimMedium)
-                            .padding(16.dp),
+                            .clip(RoundedCornerShape(16.dp)).background(Yt.OverlayCard)
+                            .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            ChannelLogo(ch, 36.dp)
-                            Spacer(Modifier.width(14.dp))
+                            ChannelLogo(ch, 28.dp)
+                            Spacer(Modifier.width(10.dp))
                             Text(
-                                ch.name, color = Yt.TextMain, fontSize = 20.sp,
+                                ch.name, color = Yt.TextMain, fontSize = 16.sp,
                                 fontWeight = FontWeight.Bold, maxLines = 1,
                                 modifier = Modifier.weight(1f).basicMarquee()
                             )
@@ -2149,17 +2160,17 @@ private fun TvChannelPanel(
             val fieldFocus = remember { FocusRequester() }
             LaunchedEffect(Unit) { delay(80); runCatching { fieldFocus.requestFocus() } }
             Box(
-                Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.60f)),
+                Modifier.fillMaxSize().background(Yt.OverlayScrim),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
                     // 搜索弹窗同步去色块（第2项）：与选台面板同一层黑纱，无描边框；
                     // 外层遮罩（Bg 60%）仍保留，弹窗与播放画面分层才看得清
-                    Modifier.width(560.dp).clip(RoundedCornerShape(22.dp)).background(Yt.ScrimMedium)
-                        .padding(24.dp),
+                    Modifier.width(440.dp).clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                        .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
-                    Text("搜索频道与节目", color = Yt.TextMain, fontSize = 24.sp,
+                    Text("搜索频道与节目", color = Yt.TextMain, fontSize = 19.sp,
                         fontWeight = FontWeight.Bold)
                     OutlinedTextField(
                         value = query,
@@ -2249,8 +2260,10 @@ private fun TvToolButton(
     onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.05f else 1f, label = "toolScale")
+    val scale by animateFloatAsState(if (focused) 1.03f else 1f, label = "toolScale")
     val content = if (focused) Yt.OnSelected else Yt.BtnText
+    // 工具条按钮（2026-12-18 缩小改浅）：高 68→52dp、图标 22→18dp、字 15→13sp，
+    // 未选中去实色底（透明，只留 1dp 浅描边），聚焦仍橙底+奶油描边，仍可点
     Column(
         modifier
             .focusProperties {
@@ -2258,30 +2271,30 @@ private fun TvToolButton(
                 if (cancelRight) right = FocusRequester.Cancel
                 if (cancelUp) up = FocusRequester.Cancel
             }
-            .height(68.dp)
+            .height(52.dp)
             .graphicsLayer {
                 scaleX = scale; scaleY = scale
-                shadowElevation = if (focused) 6f else 0f
+                shadowElevation = if (focused) 3f else 0f
             }
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (focused) Yt.Selected else Yt.BtnBg)
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (focused) Yt.Selected else Color.Transparent)
             .border(
-                if (focused) 3.dp else 1.dp,
-                if (focused) Yt.FocusBorder else Yt.BorderSoft,
-                RoundedCornerShape(16.dp)
+                if (focused) 2.dp else 1.dp,
+                if (focused) Yt.FocusBorder else Yt.BorderSoft.copy(alpha = 0.6f),
+                RoundedCornerShape(12.dp)
             )
             .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocus() }
             .focusable()
             .clickable { onClick() }
-            .padding(horizontal = 4.dp, vertical = 8.dp),
+            .padding(horizontal = 4.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        Icon(icon, contentDescription = label, tint = content, modifier = Modifier.size(22.dp))
-        Spacer(Modifier.height(4.dp))
+        Icon(icon, contentDescription = label, tint = content, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.height(2.dp))
         Text(
             if (value.isNullOrBlank()) label else "$label·$value",
-            color = content, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+            color = content, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis
         )
     }

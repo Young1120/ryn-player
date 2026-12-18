@@ -114,6 +114,11 @@ object Yt {
     val Transparent = Color.Transparent
     val ScrimMedium = Color(0x80000000)
     val ScrimLight = Color(0x66000000)
+    // 浮层卡片统一标准（2026-12-18 缩小变浅）：TV 用 40% 黑纱、手机用 88% 奶油底，
+    // 浮层尺寸同步缩小约 25%，不遮画面主体；设置页内容区仍用 Panel 实色底，不动
+    val OverlayCard = if (isTv) Color(0x66000000) else Color(0xE0FFFDF9)
+    val OverlayBorder = Outline.copy(alpha = 0.5f)
+    val OverlayScrim = Bg.copy(alpha = 0.45f)
     val QrBg = Color.White
     val QrFg = Color(0xFF2A1A10)
     val ScrimGradient = Brush.verticalGradient(

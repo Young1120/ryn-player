@@ -503,18 +503,18 @@ private fun YtTextField(
                 )
             ) {
                 Box(
-                    Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.72f))
+                    Modifier.fillMaxSize().background(Yt.OverlayScrim)
                         .imePadding().padding(24.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
-                        Modifier.fillMaxWidth().widthIn(max = 760.dp)
-                            .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                            .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
-                            .padding(32.dp),
+                        Modifier.fillMaxWidth().widthIn(max = 600.dp)
+                            .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                            .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+                            .padding(24.dp),
                         verticalArrangement = Arrangement.spacedBy(18.dp)
                     ) {
-                        Text(label, color = Yt.TextMain, fontSize = 26.sp,
+                        Text(label, color = Yt.TextMain, fontSize = 20.sp,
                             fontWeight = FontWeight.Bold)
                         YtTextField(draft, { draft = it }, label,
                             Modifier.fillMaxWidth().focusRequester(fieldFocus),
@@ -998,13 +998,13 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
         )
     ) {
     Box(
-        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.72f)).padding(16.dp),
+        Modifier.fillMaxSize().background(Yt.OverlayScrim).padding(16.dp),
         contentAlignment = Alignment.Center
     ) {
         Column(
-            Modifier.fillMaxWidth().widthIn(max = if (big) 440.dp else 320.dp)
-                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
+            Modifier.fillMaxWidth().widthIn(max = if (big) 400.dp else 300.dp)
+                .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
                 .clickable(
                     interactionSource = remember {
                         androidx.compose.foundation.interaction.MutableInteractionSource()
@@ -1359,15 +1359,15 @@ private fun BackupSection(state: AppState, form: SettingsForm, big: Boolean) {
     }
     pendingImport?.let { (text, summary) ->
         Box(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                .background(Yt.Bg.copy(alpha = 0.72f)).padding(16.dp),
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+                .background(Yt.OverlayScrim).padding(16.dp),
             contentAlignment = Alignment.Center
         ) {
             Column(
-                Modifier.fillMaxWidth().widthIn(max = if (big) 640.dp else 330.dp)
-                    .clip(RoundedCornerShape(24.dp)).background(Yt.Panel)
-                    .border(1.dp, Yt.Outline, RoundedCornerShape(24.dp))
-                    .padding(if (big) 34.dp else 24.dp),
+                Modifier.fillMaxWidth().widthIn(max = if (big) 520.dp else 300.dp)
+                    .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                    .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
+                    .padding(if (big) 26.dp else 18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text("恢复备份？", color = Yt.TextMain,

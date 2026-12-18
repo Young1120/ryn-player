@@ -929,7 +929,7 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                         menu = null
                         return@PhoneMenuSheet
                     }
-                    state.playLine(state.currentIndex, line)
+                    state.playLine(state.currentIndex, line, rememberLine = true)
                     menu = null
                     controlsTick++
                 }
@@ -939,14 +939,14 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
         // 回看播完：重播或返回直播，不自动切台打扰
         if (catchupEnded && state.isCatchup) {
             Box(
-                Modifier.fillMaxSize().background(Yt.ScrimMedium)
+                Modifier.fillMaxSize().background(Yt.ScrimLight)
                     .clickable { catchupEnded = false },
                 contentAlignment = Alignment.Center
             ) {
                 Column(
-                    Modifier.widthIn(max = 340.dp).padding(20.dp)
-                        .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
-                        .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
+                    Modifier.widthIn(max = 280.dp).padding(16.dp)
+                        .clip(RoundedCornerShape(16.dp)).background(Yt.OverlayCard)
+                        .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(16.dp))
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
@@ -955,7 +955,7 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("回看已播完", color = Yt.TextMain, fontSize = 19.sp,
+                    Text("回看已播完", color = Yt.TextMain, fontSize = 16.sp,
                         fontWeight = FontWeight.Bold)
                     Text(
                         state.catchupProgramme?.title ?: "",
@@ -1005,11 +1005,11 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
         ) {
             Text(
                 toast ?: "",
-                color = Yt.TextMain, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.clip(RoundedCornerShape(14.dp))
-                    .background(Yt.Panel)
-                    .border(1.dp, Yt.Outline, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 20.dp, vertical = 11.dp)
+                color = Yt.TextMain, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clip(RoundedCornerShape(11.dp))
+                    .background(Yt.OverlayCard)
+                    .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(11.dp))
+                    .padding(horizontal = 15.dp, vertical = 8.dp)
             )
         }
     }
@@ -2297,15 +2297,15 @@ private fun PhonePlayerOverlays(state: AppState) {
         if (state.buffering && state.channels.isNotEmpty() && state.playError == null) {
             Column(
                 Modifier.align(Alignment.Center)
-                    .clip(RoundedCornerShape(16.dp)).background(Yt.PanelSoft)
-                    .padding(horizontal = 24.dp, vertical = 16.dp),
+                    .clip(RoundedCornerShape(12.dp)).background(Yt.OverlayCard)
+                    .padding(horizontal = 18.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(36.dp))
-                Spacer(Modifier.height(10.dp))
+                CircularProgressIndicator(color = Yt.Accent, modifier = Modifier.size(28.dp))
+                Spacer(Modifier.height(8.dp))
                 Text(
                     "正在加载 ${state.currentChannel?.name ?: ""}",
-                    color = Yt.TextMain, fontSize = 15.sp
+                    color = Yt.TextMain, fontSize = 13.sp
                 )
             }
         }
@@ -2314,8 +2314,8 @@ private fun PhonePlayerOverlays(state: AppState) {
                 Modifier.align(Alignment.Center)
                     .padding(if (compact) 8.dp else 20.dp)
                     .heightIn(max = (maxHeight - 16.dp).coerceAtLeast(120.dp))
-                    .clip(RoundedCornerShape(18.dp)).background(Yt.Panel)
-                    .border(1.dp, Yt.Outline, RoundedCornerShape(18.dp))
+                    .clip(RoundedCornerShape(14.dp)).background(Yt.OverlayCard)
+                    .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(14.dp))
                     .padding(if (compact) 14.dp else 22.dp)
                     // 极矮播放区兜底滚动，保证重试/切线路/下一台始终可达
                     .verticalScroll(rememberScrollState()),
@@ -2635,8 +2635,8 @@ private fun PhoneFullscreen(
                     Column(
                         Modifier.width(panelWidth).fillMaxHeight()
                             // 全屏选台覆盖层同步去色块（第2项）：不用 Panel 实色底与描边框，
-                            // 只留一层中性半透明黑纱衬在播放画面上
-                            .background(Yt.ScrimMedium)
+                            // 只留一层中性半透明黑纱衬在播放画面上；2026-12-18 再浅一档 50%->40%
+                            .background(Yt.ScrimLight)
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
@@ -2759,7 +2759,7 @@ private fun PhoneMenuSheet(
     }
     // 遮罩是父容器（点遮罩关闭），菜单卡子级消费点击，选项点击不会被遮罩抢走
     Box(
-        Modifier.fillMaxSize().background(Yt.ScrimMedium)
+        Modifier.fillMaxSize().background(Yt.ScrimLight)
             .clickable { onDismiss() }
     ) {
         val sheetFocus = remember { FocusRequester() }
@@ -2770,9 +2770,9 @@ private fun PhoneMenuSheet(
         Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 14.dp)
-                .clip(RoundedCornerShape(22.dp)).background(Yt.Surface)
-                .border(1.dp, Yt.Outline.copy(alpha = 0.6f), RoundedCornerShape(22.dp))
+                .padding(horizontal = 12.dp, vertical = 12.dp)
+                .clip(RoundedCornerShape(18.dp)).background(Yt.OverlayCard)
+                .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(18.dp))
                 .focusRequester(sheetFocus)
                 .focusable()
                 .clickable(
@@ -2793,7 +2793,7 @@ private fun PhoneMenuSheet(
             )
             // 大列表（线路/轨道可能很多）必须 Lazy，不用 Column+verticalScroll 全量组合
             LazyColumn(
-                Modifier.heightIn(max = 520.dp),
+                Modifier.heightIn(max = 420.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 when (menu) {
@@ -3127,16 +3127,16 @@ private fun PhoneGestureLayer(
         indicatorLabel?.let { label ->
             Column(
                 Modifier.align(Alignment.Center)
-                    .clip(RoundedCornerShape(16.dp)).background(Yt.PanelSoft)
-                    .padding(horizontal = 22.dp, vertical = 14.dp),
+                    .clip(RoundedCornerShape(12.dp)).background(Yt.OverlayCard)
+                    .padding(horizontal = 17.dp, vertical = 11.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 indicatorIcon?.let {
                     Icon(it, contentDescription = null, tint = Yt.Accent,
-                        modifier = Modifier.size(30.dp))
+                        modifier = Modifier.size(24.dp))
                 }
-                Text(label, color = Yt.TextMain, fontSize = 16.sp,
+                Text(label, color = Yt.TextMain, fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold)
                 indicatorFraction?.let { fraction ->
                     Box(
@@ -3174,9 +3174,9 @@ private fun PhoneChannelMenuDialog(
         }
         Column(
             Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(22.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(22.dp))
-                .padding(horizontal = 18.dp, vertical = 16.dp),
+                .clip(RoundedCornerShape(16.dp)).background(Yt.OverlayCard)
+                .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {

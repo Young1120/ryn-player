@@ -1,6 +1,6 @@
 {
-  "version": "1.0.3",
-  "name": "云幕直播 v1.0.3",
-  "notes": "修复DNS报错换台、选台页透明、无声提示、订阅预检；公开版/自用版双版本。",
+  "version": "1.0.4",
+  "name": "云幕直播 v1.0.4",
+  "notes": "快捷工具条缩小改浅，右上角日期时间去底色；浮层统一缩小变浅，线路记忆补全。",
   "url": "https://github.com/Young1120/yunmu-live/releases"
 }
