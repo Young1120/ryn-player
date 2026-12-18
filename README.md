@@ -18,7 +18,6 @@ YunMu Live — a clean IPTV player. 简洁清新的 Android IPTV 直播播放器
 - 节目搜索（搜节目名定位频道，正在播直接播放、已播可回看）
 - 回看 catch-up（m3u catchup 属性，节目单已播节目可回看，返回直播一键切换）
 - 频道隐藏/恢复、收藏排序、频道排序（默认/名称/收藏优先）
-- 家长锁（4 位 PIN 本地哈希存储，锁分组/频道/设置页，默认关闭；忘记 PIN 只能清除应用数据重置）
 - 更新检查（设置「关于」手动检查，可选启动自动检查，默认关；先读仓库 version.json 的 jsDelivr 国内镜像、再兜底 GitHub Releases，国内网络可用；只跳转下载页不自动安装。仓库 https://github.com/Young1120/yunmu-live）
 - 本地备份/恢复：订阅、收藏、设置导出为 JSON 文件，换机可恢复
 - 自定义 User-Agent / Referer（全局与频道级）

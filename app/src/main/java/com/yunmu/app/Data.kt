@@ -1417,52 +1417,7 @@ class Store(context: Context) {
         get() = prefs.getInt("channel_sort_mode", 0)
         set(v) = prefs.edit().putInt("channel_sort_mode", v).apply()
 
-    // ---- 家长锁：PIN 只存加盐哈希（pin_salt/pin_hash），不存明文；hash 为空 = 未设置 ----
-    var pinSalt: String
-        get() = prefs.getString("pin_salt", "") ?: ""
-        set(v) { prefs.edit().putString("pin_salt", v).commit() }
-
-    var pinHash: String
-        get() = prefs.getString("pin_hash", "") ?: ""
-        set(v) { prefs.edit().putString("pin_hash", v).commit() }
-
-    /**
-     * salt+hash 同一次 commit 同步落盘：apply 是异步的，进程被杀可能丢，
-     * 导致 PIN 设了却验不过或清了又回来。
-     */
-    fun savePin(salt: String, hash: String) {
-        prefs.edit().putString("pin_salt", salt).putString("pin_hash", hash).commit()
-    }
-
-    /** 清除 PIN 同样 commit 同步落盘 */
-    fun clearPin() {
-        prefs.edit().putString("pin_salt", "").putString("pin_hash", "").commit()
-    }
-
-    /** PIN 连续输错次数与锁定截止时间（错 5 次锁 60 秒，防暴力尝试） */
-    var pinFailCount: Int
-        get() = prefs.getInt("pin_fail_count", 0)
-        // 失败计数/锁定时间 commit 落盘，防杀进程清零绕过锁定
-        set(v) { prefs.edit().putInt("pin_fail_count", v).commit() }
-
-    var pinLockUntilMs: Long
-        get() = prefs.getLong("pin_lock_until_ms", 0L)
-        set(v) { prefs.edit().putLong("pin_lock_until_ms", v).commit() }
-
-    /** 进入设置页是否需要 PIN（默认关；仅在已设置 PIN 时生效） */
-    var lockSettings: Boolean
-        get() = prefs.getBoolean("lock_settings", false)
-        set(v) = prefs.edit().putBoolean("lock_settings", v).apply()
-
-    /** 被锁定的分组名集合 */
-    fun loadLockedGroups(): MutableSet<String> = loadStringSet("locked_groups")
-
-    fun saveLockedGroups(value: Set<String>) = saveStringSet("locked_groups", value)
-
-    /** 被锁定的频道（频道 key 集合） */
-    fun loadLockedChannels(): MutableSet<String> = loadStringSet("locked_channels")
-
-    fun saveLockedChannels(value: Set<String>) = saveStringSet("locked_channels", value)
+    // 家长锁功能已删除（2026-12-18）：PIN 与分组/频道锁定存储字段均已移除。
 
     /** 启动时自动检查更新（默认关） */
     var autoCheckUpdate: Boolean
@@ -1473,7 +1428,7 @@ class Store(context: Context) {
         (prefs.getStringSet(key, emptySet()) ?: emptySet()).toMutableSet()
 
     fun saveStringSet(key: String, value: Set<String>) {
-        // 集合限量：超限保留靠后的条目（收藏/隐藏/锁定集合防无限膨胀）
+        // 集合限量：超限保留靠后的条目（收藏/隐藏集合防无限膨胀）
         val trimmed = if (value.size > MAX_STRING_SET) {
             value.toList().takeLast(MAX_STRING_SET).toSet()
         } else value

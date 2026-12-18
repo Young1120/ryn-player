@@ -52,7 +52,6 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -111,13 +110,12 @@ import kotlinx.coroutines.withContext
  *    切线路/设置/更多），在播放画面上直接操作，执行不离开画面；
  *  - 确认键：选台覆盖层（左侧分组|频道两栏 + 右侧画面预览，纯选台无工具行）；
  *  - ←/→ 换台（↑ 也可以上一台），菜单键直达设置，返回逐层关闭。
- * 低频功能（刷新订阅源/音轨字幕/详情/排序/隐藏/锁定/收藏移动/返回直播）
+ * 低频功能（刷新订阅源/音轨字幕/详情/排序/隐藏/收藏移动/返回直播）
  * 收进工具条「更多」，每个功能只保留一个入口。
  */
 @Composable
 fun TvApp(state: AppState, activity: MainActivity) {
     // 关键覆盖层状态用 rememberSaveable：配置变化/进程恢复后不丢位置
-    // （PIN 弹窗不保存，恢复后不自动弹 PIN）
     var showSettings by remember { mutableStateOf(false) }
     var showPanel by rememberSaveable { mutableStateOf(false) }
     var showToolbar by rememberSaveable { mutableStateOf(false) }
@@ -127,8 +125,6 @@ fun TvApp(state: AppState, activity: MainActivity) {
     var showTracks by remember { mutableStateOf(false) }
     var showExit by remember { mutableStateOf(false) }
     var showGuide by rememberSaveable { mutableStateOf(false) }
-    var showLockPin by remember { mutableStateOf(false) }
-    var showSettingsPin by remember { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
     var toastTick by remember { mutableIntStateOf(0) }
     var muted by rememberSaveable { mutableStateOf(false) }
@@ -137,13 +133,9 @@ fun TvApp(state: AppState, activity: MainActivity) {
     // 回切记频道 key 不记下标，刷新重排后按 key 重新找位置
     var previousChannelKey by rememberSaveable { mutableStateOf<String?>(null) }
     var lastChannelKey by rememberSaveable { mutableStateOf<String?>(null) }
-    // 焦点恢复：工具条初始焦点下标（0 指南/7 设置/8 更多）、设置来源、
-    // 面板/指南/工具条在 PIN 取消后的恢复信号
+    // 焦点恢复：工具条初始焦点下标（0 指南/7 设置/8 更多）、设置来源
     var toolbarInitialFocusIndex by rememberSaveable { mutableIntStateOf(0) }
     var settingsReturn by rememberSaveable { mutableStateOf("none") }
-    var panelRestoreTick by remember { mutableIntStateOf(0) }
-    var guideRestoreTick by remember { mutableIntStateOf(0) }
-    var toolbarRestoreTick by remember { mutableIntStateOf(0) }
     var moreRestoreTick by remember { mutableIntStateOf(0) }
     // 回看进度（轮询播放器）与播完提示
     var catchupPosMs by remember { mutableLongStateOf(0L) }
@@ -191,18 +183,13 @@ fun TvApp(state: AppState, activity: MainActivity) {
             else -> state.playChannelAt(idx)
         }
     }
-    // 设置页家长锁门控：锁定且本次未解锁时先输 PIN，成功才进设置。
-    // source 记录来源（toolbar/empty/none），关闭/取消后焦点恢复到来源处。
+    // source 记录来源（toolbar/empty/none），关闭后焦点恢复到来源处。
     fun requestSettings(source: String = "none") {
         settingsReturn = source
-        if (state.isSettingsLocked) {
-            showSettingsPin = true
-        } else {
-            showPanel = false
-            showToolbar = false
-            showMoreTools = false
-            showSettings = true
-        }
+        showPanel = false
+        showToolbar = false
+        showMoreTools = false
+        showSettings = true
     }
     fun openGuide() {
         if (state.epg == null) {
@@ -219,8 +206,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
         scope.launch {
             delay(100)
             val overlayOpen = showPanel || showToolbar || showSettings || showDetail ||
-                showExit || showTracks || showGuide || showLockPin || showSettingsPin ||
-                showCatchupEnded
+                showExit || showTracks || showGuide || showCatchupEnded
             if (overlayOpen) return@launch
             when {
                 (state.noSources || state.loadFailed) && state.channels.isEmpty() &&
@@ -283,15 +269,13 @@ fun TvApp(state: AppState, activity: MainActivity) {
             showToast("正在刷新当前频道…")
         }
     }
-    // PIN 弹窗也算覆盖层：失败卡不抢焦点、信息条不叠在 PIN 上
     val anyOverlay = showPanel || showToolbar || showSettings || showDetail ||
-        showExit || showTracks || showGuide || showLockPin || showSettingsPin ||
-        showCatchupEnded
+        showExit || showTracks || showGuide || showCatchupEnded
 
-    // 覆盖层状态登记给 MainActivity：媒体键换台前查它（PIN/设置/搜索/
+    // 覆盖层状态登记给 MainActivity：媒体键换台前查它（设置/搜索/
     // 选台面板/工具条/弹窗打开时不换台；panelDialogOpen 含面板内搜索弹窗）
     DisposableEffect(showPanel, showToolbar, showSettings, showDetail, showExit,
-        showTracks, showGuide, showLockPin, showSettingsPin, showCatchupEnded,
+        showTracks, showGuide, showCatchupEnded,
         panelDialogOpen
     ) {
         activity.overlayOpenProvider = { anyOverlay || panelDialogOpen }
@@ -349,10 +333,6 @@ fun TvApp(state: AppState, activity: MainActivity) {
             delay(4500)
             showInfo = false
         }
-    }
-    // 家长锁拦截：数据层触发 lockRequestEvent 时弹 PIN，验证成功续播待播频道
-    LaunchedEffect(state.lockRequestEvent) {
-        if (state.lockRequestEvent > 0) showLockPin = true
     }
     // 回看进度轮询：更新进度条位置；播完（STATE_ENDED 且仍在回看）弹提示，
     // 同一节目只弹一次，seek 回去或换节目后才可再弹
@@ -430,31 +410,6 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_MEDIA_RECORD ->
                     return@handler false
             }
-            // PIN 弹窗打开时只处理返回，其余交给焦点系统（数字键盘/PIN 输入）。
-            // 返回取消要清待播记录并把焦点恢复到打开处（面板/指南/工具条）。
-            if (showLockPin || showSettingsPin) {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                    if (showLockPin) {
-                        showLockPin = false
-                        state.cancelPendingLock()
-                        if (showGuide) guideRestoreTick++
-                        else if (showPanel) panelRestoreTick++
-                        else restoreCardFocus()
-                    }
-                    if (showSettingsPin) {
-                        showSettingsPin = false
-                        when (settingsReturn) {
-                            "toolbar" -> {
-                                toolbarInitialFocusIndex = 7
-                                toolbarRestoreTick++
-                            }
-                            else -> restoreCardFocus()
-                        }
-                    }
-                    return@handler true
-                }
-                return@handler false
-            }
             if (showCatchupEnded) {
                 if (event.keyCode == KeyEvent.KEYCODE_BACK) {
                     showCatchupEnded = false
@@ -525,8 +480,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 state.channels.isEmpty() && !state.loading && !showSettings
             val failureCardVisible = state.playError != null && !showPanel &&
                 !showToolbar && !showSettings && !showDetail && !showExit &&
-                !showTracks && !showGuide && !showLockPin && !showSettingsPin &&
-                !showCatchupEnded
+                !showTracks && !showGuide && !showCatchupEnded
             if (emptyCardVisible || failureCardVisible) {
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
@@ -797,16 +751,12 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 state = state,
                 onInteraction = { touch() },
                 onPlay = { idx ->
-                    // 锁定频道先不关面板：PIN 取消后焦点恢复回面板继续选台，
-                    // PIN 成功时在下方统一关面板全屏播放
-                    val target = state.channels.getOrNull(idx)
-                    if (target == null || !state.isLocked(target)) showPanel = false
+                    showPanel = false
                     state.playChannelAt(idx)
                 },
                 onClose = { closePanel() },
                 onToast = { showToast(it) },
                 dialogCloseTick = panelDialogCloseTick,
-                restoreTick = panelRestoreTick,
                 onDialogOpenChange = { panelDialogOpen = it }
             )
         }
@@ -821,7 +771,6 @@ fun TvApp(state: AppState, activity: MainActivity) {
             TvPlaybackToolbar(
                 state = state,
                 initialFocusIndex = toolbarInitialFocusIndex,
-                restoreTick = toolbarRestoreTick,
                 moreRestoreTick = moreRestoreTick,
                 catchupPosMs = catchupPosMs,
                 catchupDurationMs = catchupDurationMs,
@@ -841,8 +790,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 onGuide = { openGuide() },
                 onRecall = {
                     recallPrevious()
-                    // 回切目标被锁时 PIN 弹窗接管，工具条不关，取消后可继续操作
-                    if (state.pendingLockChannel == null) showToolbar = false
+                    showToolbar = false
                 },
                 onRefreshChannel = { refreshChannel() },
                 onRefreshSources = {
@@ -900,7 +848,6 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 state = state,
                 onClose = { closeGuide() },
                 onToast = { showToast(it) },
-                restoreTick = guideRestoreTick,
                 onPlayed = { showGuide = false; showPanel = false; showToolbar = false }
             )
         }
@@ -924,67 +871,6 @@ fun TvApp(state: AppState, activity: MainActivity) {
             )
         }
 
-        // 家长锁 PIN：锁定频道拦截
-        if (showLockPin) {
-            PinEntryDialog(
-                title = "家长锁",
-                subtitle = state.pendingLockChannel?.let {
-                    "「${it.name}」已锁定，请输入 PIN 解锁播放。"
-                } ?: "请输入 PIN 解锁播放。",
-                big = true,
-                onCancel = {
-                    showLockPin = false
-                    state.cancelPendingLock()
-                    if (showGuide) guideRestoreTick++
-                    else if (showPanel) panelRestoreTick++
-                    else restoreCardFocus()
-                },
-                onPin = { pin ->
-                    if (state.verifyPin(pin)) {
-                        showLockPin = false
-                        showGuide = false
-                        showPanel = false
-                        showToolbar = false
-                        showMoreTools = false
-                        state.unlockAndPlayPending()
-                        null
-                    } else {
-                        state.pinLockRemainingSec().takeIf { it > 0 }?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
-                    }
-                }
-            )
-        }
-
-        // 家长锁 PIN：设置页门控
-        if (showSettingsPin) {
-            PinEntryDialog(
-                title = "家长锁",
-                subtitle = "设置页已锁定，请输入 PIN 进入设置。",
-                big = true,
-                onCancel = {
-                    showSettingsPin = false
-                    when (settingsReturn) {
-                        "toolbar" -> {
-                            toolbarInitialFocusIndex = 7
-                            toolbarRestoreTick++
-                        }
-                        else -> restoreCardFocus()
-                    }
-                },
-                onPin = { pin ->
-                    if (state.verifyPin(pin)) {
-                        showSettingsPin = false
-                        showPanel = false
-                        showToolbar = false
-                        showMoreTools = false
-                        showSettings = true
-                        null
-                    } else {
-                        state.pinLockRemainingSec().takeIf { it > 0 }?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
-                    }
-                }
-            )
-        }
     }
 }
 
@@ -1518,7 +1404,6 @@ private fun TvExitDialog(onExit: () -> Unit, onCancel: () -> Unit) {
 private fun TvPlaybackToolbar(
     state: AppState,
     initialFocusIndex: Int = 0,
-    restoreTick: Int = 0,
     moreRestoreTick: Int = 0,
     catchupPosMs: Long = 0L,
     catchupDurationMs: Long = 0L,
@@ -1545,12 +1430,9 @@ private fun TvPlaybackToolbar(
     val channel = state.currentChannel
     val scope = rememberCoroutineScope()
     // 9 个工具按钮各有焦点请求器：打开时聚焦入口按钮（指南/设置/更多），
-    // PIN 取消、「更多」关闭后也能把焦点准确还回去
+    // 「更多」关闭后也能把焦点准确还回去
     val toolFocusRequesters = remember { List(9) { FocusRequester() } }
     val moreFocus = remember { FocusRequester() }
-    // 更多菜单解锁频道验 PIN：待解锁频道与弹窗状态
-    var pendingUnlockChannel by remember { mutableStateOf<Channel?>(null) }
-    var showUnlockPin by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         // 「更多」同时打开时焦点归更多菜单，工具条不抢
         if (showMore) return@LaunchedEffect
@@ -1558,15 +1440,6 @@ private fun TvPlaybackToolbar(
         delay(120)
         runCatching {
             toolFocusRequesters[initialFocusIndex.coerceIn(0, 8)].requestFocus()
-        }
-    }
-    // 设置 PIN 取消后工具条仍在：按信号把焦点还给「设置」按钮
-    LaunchedEffect(restoreTick) {
-        if (restoreTick > 0) {
-            delay(80)
-            runCatching {
-                toolFocusRequesters[initialFocusIndex.coerceIn(0, 8)].requestFocus()
-            }
         }
     }
     // 返回键关「更多」后焦点回「更多」按钮
@@ -1822,39 +1695,6 @@ private fun TvPlaybackToolbar(
                                 )
                             }
                         })
-                        add(Triple(
-                            Icons.Filled.Lock,
-                            if (channel != null &&
-                                state.lockedChannels.contains(channel.key)
-                            ) {
-                                "解锁当前频道"
-                            } else {
-                                "锁定当前频道"
-                            }
-                        ) {
-                            when {
-                                channel == null -> Unit
-                                !state.pinEnabled ->
-                                    onToast("请先在设置「家长锁」里设置 PIN")
-                                // 解锁类操作必须验 PIN：已锁定且本次未解锁时
-                                // 先弹 PIN，验证成功才真正解锁（锁定本身不验）
-                                state.lockedChannels.contains(channel.key) &&
-                                    !state.sessionUnlocked -> {
-                                    pendingUnlockChannel = channel
-                                    showUnlockPin = true
-                                }
-                                else -> {
-                                    state.toggleLockedChannel(channel)
-                                    onToast(
-                                        if (state.lockedChannels.contains(channel.key)) {
-                                            "已锁定 ${channel.name}"
-                                        } else {
-                                            "已解锁 ${channel.name}"
-                                        }
-                                    )
-                                }
-                            }
-                        })
                         if (channel != null && state.isFavorite(channel)) {
                             add(Triple(Icons.Filled.KeyboardArrowUp, "收藏上移") {
                                 state.moveFavorite(channel, -1)
@@ -1920,46 +1760,6 @@ private fun TvPlaybackToolbar(
             }
         }
 
-        // 解锁当前频道 PIN：成功才解锁；取消/成功后焦点恢复回「更多」首项
-        if (showUnlockPin) {
-            PinEntryDialog(
-                title = "家长锁",
-                subtitle = pendingUnlockChannel?.let {
-                    "解锁「${it.name}」需要输入 PIN。"
-                } ?: "请输入 PIN 解锁。",
-                big = true,
-                onCancel = {
-                    showUnlockPin = false
-                    pendingUnlockChannel = null
-                    scope.launch {
-                        delay(80)
-                        runCatching { moreFocus.requestFocus() }
-                    }
-                },
-                onPin = { pin ->
-                    if (state.verifyPin(pin)) {
-                        val target = pendingUnlockChannel
-                        showUnlockPin = false
-                        pendingUnlockChannel = null
-                        if (target != null &&
-                            state.lockedChannels.contains(target.key)
-                        ) {
-                            state.toggleLockedChannel(target)
-                            onToast("已解锁 ${target.name}")
-                        }
-                        scope.launch {
-                            delay(80)
-                            runCatching { moreFocus.requestFocus() }
-                        }
-                        null
-                    } else {
-                        state.pinLockRemainingSec().takeIf { it > 0 }
-                            ?.let { "尝试次数过多，请 $it 秒后再试" }
-                            ?: "PIN 不正确，请重试"
-                    }
-                }
-            )
-        }
     }
 }
 
@@ -1976,7 +1776,6 @@ private fun TvChannelPanel(
     onClose: () -> Unit,
     onToast: (String) -> Unit,
     dialogCloseTick: Int = 0,
-    restoreTick: Int = 0,
     onDialogOpenChange: (Boolean) -> Unit = {}
 ) {
     val groups = remember(state.channels, state.hiddenChannels.toList()) { state.groups() }
@@ -1985,19 +1784,14 @@ private fun TvChannelPanel(
     var query by rememberSaveable { mutableStateOf("") }
     var showSearch by rememberSaveable { mutableStateOf(false) }
     var focusedIndex by rememberSaveable { mutableIntStateOf(state.currentIndex) }
-    // 锁定分组访问验 PIN：待进入的锁定分组（非空时弹 PIN）
-    var pendingGroupPin by remember { mutableStateOf<String?>(null) }
-    // 搜索/PIN 弹窗打开或有搜索词时上报：返回键先关弹窗/清搜索，
+    // 搜索弹窗打开或有搜索词时上报：返回键先关弹窗/清搜索，
     // 面板自动关闭计时也暂停
-    LaunchedEffect(showSearch, query, pendingGroupPin) {
-        onDialogOpenChange(showSearch || query.isNotBlank() || pendingGroupPin != null)
+    LaunchedEffect(showSearch, query) {
+        onDialogOpenChange(showSearch || query.isNotBlank())
     }
-    // 恢复的分组已不存在、或为锁定分组且本次未解锁时回「全部」，
-    // 防止 saveable 恢复绕过家长锁直接看到锁定分组内容
-    LaunchedEffect(groups, state.sessionUnlocked) {
-        val lockedRestore = state.pinEnabled && !state.sessionUnlocked &&
-            state.lockedGroups.contains(selectedGroup)
-        if (selectedGroup !in groups || lockedRestore) {
+    // 恢复的分组已不存在时回「全部」
+    LaunchedEffect(groups) {
+        if (selectedGroup !in groups) {
             selectedGroup = "全部"
         }
     }
@@ -2084,16 +1878,6 @@ private fun TvChannelPanel(
             ?: state.currentIndex
         scope.launch { runCatching { channelListState.scrollToItem(0) } }
     }
-    // 进入锁定分组必须验 PIN（已解锁会话除外）；PIN 成功后才真正切换分组
-    fun requestSelectGroup(group: String) {
-        if (state.pinEnabled && !state.sessionUnlocked &&
-            state.lockedGroups.contains(group)
-        ) {
-            pendingGroupPin = group
-        } else {
-            selectGroup(group)
-        }
-    }
     fun groupKeyHandler(index: Int, group: String?): (KeyEvent) -> Boolean = { event ->
         when (event.keyCode) {
             KeyEvent.KEYCODE_DPAD_DOWN -> {
@@ -2108,17 +1892,10 @@ private fun TvChannelPanel(
             KeyEvent.KEYCODE_DPAD_LEFT -> true
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
             KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                if (group == null) showSearch = true else requestSelectGroup(group)
+                if (group == null) showSearch = true else selectGroup(group)
                 true // 确认只选定分组/打开搜索，不跳栏
             }
             else -> false
-        }
-    }
-    // PIN 取消后焦点恢复回面板（频道栏或搜索项），不丢焦点
-    LaunchedEffect(restoreTick) {
-        if (restoreTick > 0) {
-            delay(80)
-            if (visible.isNotEmpty()) focusChannelList() else focusGroup(-1)
         }
     }
     // 打开面板：定位并聚焦当前频道（不在列表则第一条；列表为空聚焦搜索）。
@@ -2202,24 +1979,16 @@ private fun TvChannelPanel(
                                 TvGroupItem(
                                     label = group,
                                     count = state.visibleChannels(group).size,
-                                    locked = state.lockedGroups.contains(group),
                                     selected = group == selectedGroup && query.isBlank(),
                                     focusRequester = groupFocusRequester(group),
                                     onPreviewKey = groupKeyHandler(index, group),
                                     onFocus = {
                                         onInteraction()
-                                        // 焦点路过锁定分组不切换内容（防未验 PIN
-                                        // 就看到锁定分组频道），确认键才弹 PIN 进入
-                                        val lockedGroup = state.pinEnabled &&
-                                            !state.sessionUnlocked &&
-                                            state.lockedGroups.contains(group)
-                                        if (!lockedGroup &&
-                                            (group != selectedGroup || query.isNotBlank())
-                                        ) {
+                                        if (group != selectedGroup || query.isNotBlank()) {
                                             selectGroup(group)
                                         }
                                     },
-                                    onClick = { requestSelectGroup(group) }
+                                    onClick = { selectGroup(group) }
                                 )
                             }
                         }
@@ -2331,19 +2100,11 @@ private fun TvChannelPanel(
                                 modifier = Modifier.weight(1f).basicMarquee()
                             )
                             QualityBadge(ch.name, fontSize = 14)
-                            if (state.isLocked(ch)) {
-                                Spacer(Modifier.width(8.dp))
-                                Icon(
-                                    Icons.Filled.Lock, contentDescription = "已锁定",
-                                    tint = Yt.Accent, modifier = Modifier.size(20.dp)
-                                )
-                            }
                         }
                         NowNextText(state.epg, ch, nowSize = 15, nextSize = 13)
                         Text(
                             when {
                                 ch == state.currentChannel -> "正在播放"
-                                state.isLocked(ch) -> "已锁定，确认后输入 PIN 播放"
                                 else -> "确认键切换到此频道"
                             },
                             color = if (ch == state.currentChannel) Yt.Live else Yt.TextSub,
@@ -2436,36 +2197,6 @@ private fun TvChannelPanel(
             }
         }
 
-        // 锁定分组 PIN：验证成功才进入分组；取消焦点恢复回该分组项
-        pendingGroupPin?.let { group ->
-            PinEntryDialog(
-                title = "家长锁",
-                subtitle = "分组「$group」已锁定，请输入 PIN 进入。",
-                big = true,
-                onCancel = {
-                    pendingGroupPin = null
-                    scope.launch {
-                        delay(80)
-                        focusGroup(groups.indexOf(group).takeIf { it >= 0 } ?: 0)
-                    }
-                },
-                onPin = { pin ->
-                    if (state.verifyPin(pin)) {
-                        pendingGroupPin = null
-                        selectGroup(group)
-                        scope.launch {
-                            delay(80)
-                            focusGroup(groups.indexOf(group).takeIf { it >= 0 } ?: 0)
-                        }
-                        null
-                    } else {
-                        state.pinLockRemainingSec().takeIf { it > 0 }
-                            ?.let { "尝试次数过多，请 $it 秒后再试" }
-                            ?: "PIN 不正确，请重试"
-                    }
-                }
-            )
-        }
     }
 }
 
@@ -2530,7 +2261,6 @@ private fun TvGroupItem(
     label: String,
     count: Int? = null,
     selected: Boolean,
-    locked: Boolean = false,
     icon: (@Composable () -> Unit)? = null,
     focusRequester: FocusRequester? = null,
     onPreviewKey: ((KeyEvent) -> Boolean)? = null,
@@ -2578,11 +2308,6 @@ private fun TvGroupItem(
             modifier = Modifier.weight(1f)
                 .then(if (focused) Modifier.basicMarquee() else Modifier)
         )
-        if (locked) {
-            Icon(Icons.Filled.Lock, contentDescription = "分组已锁定",
-                tint = if (focused || selected) Yt.OnSelected else Yt.Accent, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
-        }
         if (count != null) {
             Text("$count", color = if (focused || selected) Yt.OnSelected else Yt.TextSub, fontSize = 15.sp)
         }
@@ -2655,11 +2380,6 @@ private fun TvChannelItem(
                     Spacer(Modifier.width(8.dp))
                     Icon(Icons.Filled.Star, contentDescription = "已收藏",
                         tint = Yt.Warning, modifier = Modifier.size(21.dp))
-                }
-                if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
-                    Spacer(Modifier.width(8.dp))
-                    Icon(Icons.Filled.Lock, contentDescription = "已锁定",
-                        tint = Yt.Accent, modifier = Modifier.size(20.dp))
                 }
                 if (isCurrent) {
                     Spacer(Modifier.width(10.dp))
@@ -2757,11 +2477,9 @@ private fun TvProgrammeResults(
                             .onFocusChanged { focused = it.isFocused }
                             .focusable()
                             .clickable {
-                                // 锁定频道 PIN 接管时不关面板，取消后可继续选
-                                val wasLocked = state.isLocked(hit.channel)
                                 if (handleProgrammeAction(
                                         state, hit.channel, hit.programme, onToast
-                                    ) && !wasLocked
+                                    )
                                 ) onPlayed()
                             }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -2840,7 +2558,6 @@ private fun TvEpgGuide(
     state: AppState,
     onClose: () -> Unit,
     onToast: (String) -> Unit,
-    restoreTick: Int = 0,
     onPlayed: () -> Unit
 ) {
     // 日期校验：availableDayOffsets 恒含今天（0），即使今天无数据，
@@ -2948,16 +2665,6 @@ private fun TvEpgGuide(
         runCatching {
             if (guideEmpty) closeFocus.requestFocus()
             else initialFocus.requestFocus()
-        }
-    }
-    // PIN 取消后焦点恢复回指南初始位置/关闭按钮
-    LaunchedEffect(restoreTick) {
-        if (restoreTick > 0) {
-            delay(80)
-            runCatching {
-                if (guideEmpty) closeFocus.requestFocus()
-                else initialFocus.requestFocus()
-            }
         }
     }
 
@@ -3093,12 +2800,8 @@ private fun TvEpgGuide(
                                                 )
                                                 .focusable()
                                                 .clickable {
-                                                    // 锁定频道 PIN 接管时不关指南，
-                                                    // 取消后焦点恢复回指南
-                                                    val wasLocked =
-                                                        state.isLocked(channel)
                                                     state.playChannelAt(index)
-                                                    if (!wasLocked) onPlayed()
+                                                    onPlayed()
                                                 }
                                                 .padding(horizontal = 14.dp, vertical = 10.dp),
                                             verticalAlignment = Alignment.CenterVertically
@@ -3128,15 +2831,6 @@ private fun TvEpgGuide(
                                                                 }
                                                             )
                                                     )
-                                                    if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
-                                                        Spacer(Modifier.width(6.dp))
-                                                        Icon(
-                                                            Icons.Filled.Lock,
-                                                            contentDescription = "已锁定",
-                                                            tint = Yt.Accent,
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
                                                 }
                                                 Text(
                                                     channel.group, color = if (labelFocused) Yt.OnSelected else Yt.TextSub,
@@ -3248,12 +2942,10 @@ private fun TvEpgGuide(
                                                             )
                                                             .focusable()
                                                             .clickable {
-                                                                val wasLocked =
-                                                                    state.isLocked(channel)
                                                                 if (handleProgrammeAction(
                                                                         state, channel,
                                                                         programme, onToast
-                                                                    ) && !wasLocked
+                                                                    )
                                                                 ) onPlayed()
                                                             }
                                                             .padding(

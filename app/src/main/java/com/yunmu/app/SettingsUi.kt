@@ -28,8 +28,6 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
@@ -53,11 +51,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.key
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -515,9 +508,7 @@ private fun suppressPip(context: android.content.Context) {
         if (ctx is MainActivity) break
         ctx = ctx.baseContext
     }
-    // 顺带标记外跳：本次退后台不计家长锁重锁计时（挑文件/分享/看下载页
-    // 不是离开 App，回来不应被重锁）；MainActivity.onStop 也会再调一次
-    (ctx as? MainActivity)?.let { it.suppressPip = true; it.markExternalUiOpened() }
+    (ctx as? MainActivity)?.let { it.suppressPip = true }
 }
 
 @Composable
@@ -1399,7 +1390,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
         }
     }
     var section by rememberSaveable { mutableIntStateOf(0) }
-    val sections = listOf("订阅源", "节目单", "请求头", "播放", "家长锁", "备份恢复", "关于", "版权与免责")
+    val sections = listOf("订阅源", "节目单", "请求头", "播放", "备份恢复", "关于", "版权与免责")
     // 打开设置初始焦点落当前分类（旋转/重建后恢复到原分类），遥控器立刻可操作
     val sectionFocusers = remember { sections.map { FocusRequester() } }
     LaunchedEffect(Unit) {
@@ -1417,7 +1408,7 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
             Text("云幕直播", color = Yt.TextMain, fontSize = 34.sp, fontWeight = FontWeight.Bold)
             Text("设置", color = Yt.Accent, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(20.dp))
-            // 分类导航可滚动：9 个分类在电视密度下超过一屏，
+            // 分类导航可滚动：7 个分类在电视密度下超过一屏，
             // 不滚动时「关于/版权与免责」会被挤出可视区（v0.5.3 修复）。
             Column(
                 Modifier.weight(1f).verticalScroll(rememberScrollState()),
@@ -1504,14 +1495,10 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                     TvPlaybackSettings(state)
                 }
                 4 -> {
-                    SectionTitle(Icons.Filled.Lock, "家长锁", big = true)
-                    ParentalLockSection(state, big = true)
-                }
-                5 -> {
                     SectionTitle(Icons.Filled.Info, "备份与恢复", big = true)
                     BackupSection(state, form, big = true)
                 }
-                6 -> {
+                5 -> {
                     SectionTitle(Icons.Filled.Info, "关于", big = true)
                     AboutBlock(state, big = true, version = AppState.CURRENT_VERSION)
                     Text(
@@ -1798,9 +1785,6 @@ fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit
             }
 
             Spacer(Modifier.height(6.dp))
-            SectionTitle(Icons.Filled.Lock, "家长锁", big = false)
-            ParentalLockSection(state, big = false)
-
             Spacer(Modifier.height(6.dp))
             SectionTitle(Icons.Filled.Info, "备份与恢复", big = false)
             BackupSection(state, form, big = false)
@@ -1874,10 +1858,7 @@ internal fun handleProgrammeAction(
                 if (state.playCatchup(channel, programme)) {
                     true
                 } else {
-                    // 被家长锁拦截时 PIN 弹窗会接管，不再叠加失败提示
-                    if (!state.isLocked(channel)) {
-                        onToast("回看启动失败，请稍后再试")
-                    }
+                    onToast("回看启动失败，请稍后再试")
                     false
                 }
             } else {
@@ -1903,213 +1884,6 @@ internal fun programmeBadge(state: AppState, channel: Channel, programme: Progra
         programme.stopMs <= now ->
             if (state.canCatchup(channel)) "可回看" else "已播"
         else -> "未播"
-    }
-}
-
-/**
- * 4 位 PIN 输入弹窗（TV / 手机共享）。
- * TV：屏幕数字键盘方向键选择 + 遥控器数字键直输；手机：系统数字键盘。
- * 输满 4 位自动调用 onPin 校验：返回 null 表示成功（调用方负责关闭弹窗），
- * 返回错误文案则显示提示并清空重输。
- */
-@Composable
-internal fun PinEntryDialog(
-    title: String,
-    subtitle: String,
-    big: Boolean,
-    onCancel: () -> Unit,
-    onPin: (String) -> String?
-) {
-    var entered by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-    fun submit(pin: String) {
-        val err = onPin(pin)
-        if (err != null) {
-            error = err
-            entered = ""
-        }
-    }
-    fun appendDigit(digit: String) {
-        if (entered.length >= 4) return
-        error = null
-        val next = entered + digit
-        entered = next
-        if (next.length == 4) submit(next)
-    }
-    BackHandler { onCancel() }
-    // 用 Dialog 窗口承载：设置页滚动列、TV 面板、全屏等任意层级都能全屏覆盖
-    androidx.compose.ui.window.Dialog(
-        onDismissRequest = onCancel,
-        properties = androidx.compose.ui.window.DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-    Box(
-        Modifier.fillMaxSize().background(Yt.Bg.copy(alpha = 0.72f))
-            .clickable(
-                interactionSource = remember {
-                    androidx.compose.foundation.interaction.MutableInteractionSource()
-                },
-                indication = null
-            ) { }
-            .then(
-                if (big) Modifier.onPreviewKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown) {
-                        false
-                    } else {
-                        val digit = when (event.key) {
-                            Key.Zero -> "0"; Key.One -> "1"; Key.Two -> "2"
-                            Key.Three -> "3"; Key.Four -> "4"; Key.Five -> "5"
-                            Key.Six -> "6"; Key.Seven -> "7"; Key.Eight -> "8"
-                            Key.Nine -> "9"
-                            else -> null
-                        }
-                        when {
-                            digit != null -> { appendDigit(digit); true }
-                            event.key == Key.Backspace -> {
-                                entered = entered.dropLast(1); true
-                            }
-                            else -> false
-                        }
-                    }
-                } else Modifier
-            )
-            .imePadding()
-            .padding(16.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(
-            Modifier.fillMaxWidth().widthIn(max = if (big) 560.dp else 340.dp)
-                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
-                .padding(if (big) 36.dp else 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(if (big) 16.dp else 12.dp)
-        ) {
-            Icon(Icons.Filled.Lock, contentDescription = null, tint = Yt.Accent,
-                modifier = Modifier.size(if (big) 44.dp else 34.dp))
-            Text(title, color = Yt.TextMain,
-                fontSize = if (big) 30.sp else 21.sp, fontWeight = FontWeight.Bold)
-            Text(subtitle, color = Yt.TextSub,
-                fontSize = if (big) 19.sp else 14.sp,
-                lineHeight = if (big) 27.sp else 20.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                repeat(4) { i ->
-                    Box(
-                        Modifier.size(if (big) 26.dp else 20.dp)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(
-                                if (i < entered.length) Yt.Accent
-                                else Yt.Outline.copy(alpha = 0.45f)
-                            )
-                            .border(
-                                1.dp,
-                                if (i < entered.length) Yt.Accent else Yt.Outline,
-                                RoundedCornerShape(13.dp)
-                            )
-                    )
-                }
-            }
-            error?.let {
-                Text(it, color = Yt.Error, fontSize = if (big) 19.sp else 14.sp,
-                    fontWeight = FontWeight.SemiBold)
-            }
-            if (big) {
-                val firstKeyFocus = remember { FocusRequester() }
-                // PIN 弹窗初始焦点落数字键盘中心键（5），方向键立刻可用
-                LaunchedEffect(Unit) {
-                    delay(80)
-                    runCatching { firstKeyFocus.requestFocus() }
-                }
-                listOf(
-                    listOf("1", "2", "3"),
-                    listOf("4", "5", "6"),
-                    listOf("7", "8", "9")
-                ).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        row.forEach { digit ->
-                            PinKey(
-                                label = digit,
-                                focusRequester = if (digit == "5") firstKeyFocus else null
-                            ) { appendDigit(digit) }
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    PinKey(label = "清空") { entered = ""; error = null }
-                    PinKey(label = "0") { appendDigit("0") }
-                    PinKey(label = "删除") { entered = entered.dropLast(1) }
-                }
-                Text("方向键选数字、确认输入，也可直接按遥控器数字键；返回键取消。",
-                    color = Yt.TextSub, fontSize = 16.sp)
-            } else {
-                val pinFieldFocus = remember { FocusRequester() }
-                // PIN 弹窗打开即聚焦输入框并弹数字键盘，不用再点一下
-                LaunchedEffect(Unit) {
-                    delay(80)
-                    runCatching { pinFieldFocus.requestFocus() }
-                }
-                OutlinedTextField(
-                    value = entered,
-                    onValueChange = { value ->
-                        val digits = value.filter { it.isDigit() }.take(4)
-                        error = null
-                        entered = digits
-                        if (digits.length == 4) submit(digits)
-                    },
-                    label = { Text("4 位数字 PIN") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Yt.Accent,
-                        unfocusedBorderColor = Yt.Outline,
-                        focusedLabelColor = Yt.Accent,
-                        unfocusedLabelColor = Yt.TextSub,
-                        focusedTextColor = Yt.TextMain,
-                        unfocusedTextColor = Yt.TextMain,
-                        cursorColor = Yt.Accent,
-                        focusedContainerColor = Yt.Card,
-                        unfocusedContainerColor = Yt.Card
-                    ),
-                    modifier = Modifier.fillMaxWidth().focusRequester(pinFieldFocus)
-                )
-            }
-            YtSecondaryButton(onClick = onCancel, shape = RoundedCornerShape(14.dp)) {
-                Icon(Icons.Filled.Close, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("取消", fontSize = if (big) 20.sp else 16.sp)
-            }
-        }
-    }
-    }
-}
-
-@Composable
-private fun PinKey(
-    label: String,
-    focusRequester: FocusRequester? = null,
-    onClick: () -> Unit
-) {
-    var focused by remember { mutableStateOf(false) }
-    Box(
-        Modifier.width(118.dp).height(72.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (focused) Yt.Selected else Yt.BtnBg)
-            .border(
-                if (focused) 3.dp else 1.dp,
-                if (focused) Yt.Cream else Yt.BtnBorder,
-                RoundedCornerShape(16.dp)
-            )
-            .onFocusChanged { focused = it.isFocused }
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .focusable()
-            .clickable { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(label, color = if (focused) Yt.OnSelected else Yt.BtnText, fontSize = 27.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -2140,258 +1914,5 @@ private fun SourceAddForm(form: SettingsForm, big: Boolean) {
         Icon(Icons.Filled.Add, contentDescription = null)
         Spacer(Modifier.width(6.dp))
         Text("添加订阅源", fontSize = fs.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
-/** 家长锁设置节：设置/修改/关闭 PIN、锁定设置页、锁定分组（双端共用） */
-@Composable
-private fun ParentalLockSection(state: AppState, big: Boolean) {
-    var flow by remember { mutableStateOf<String?>(null) }
-    var stage by remember { mutableIntStateOf(0) }
-    var firstPin by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf("") }
-    var lockSettings by remember(state.lockSettingsEnabled) {
-        mutableStateOf(state.lockSettingsEnabled)
-    }
-    // 待解锁分组（验 PIN 通过后才真正解锁）
-    var pendingUnlockGroup by remember { mutableStateOf<String?>(null) }
-    val primaryFocus = remember { FocusRequester() }
-    var flowWasOpen by remember { mutableStateOf(false) }
-    LaunchedEffect(flow) {
-        // PIN 弹窗关闭后焦点回到家长锁主按钮，不丢到分类栏
-        if (flow == null && flowWasOpen && big) {
-            delay(60)
-            runCatching { primaryFocus.requestFocus() }
-        }
-        flowWasOpen = flow != null
-    }
-    val fs = if (big) 19 else 15
-
-    fun startFlow(name: String) {
-        flow = name
-        stage = 0
-        firstPin = ""
-        message = ""
-    }
-
-    Text(
-        if (state.pinEnabled) "家长锁已开启：被锁频道/分组播放前需输入 PIN。"
-        else "用 4 位 PIN 锁定频道、分组或设置页，防止孩子误看误改。",
-        color = Yt.TextSub, fontSize = fs.sp, lineHeight = (fs + 7).sp
-    )
-    if (!state.pinEnabled) {
-        YtPrimaryButton(
-            onClick = { startFlow("set") },
-            shape = RoundedCornerShape(14.dp),
-            modifier = (if (big) Modifier else Modifier.fillMaxWidth())
-                .focusRequester(primaryFocus)
-        ) {
-            Icon(Icons.Filled.Lock, contentDescription = null)
-            Spacer(Modifier.width(6.dp))
-            Text("设置家长锁 PIN", fontSize = fs.sp, fontWeight = FontWeight.Bold)
-        }
-    } else {
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            YtPrimaryButton(
-                onClick = { startFlow("change") },
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.focusRequester(primaryFocus)
-            ) {
-                Icon(Icons.Filled.Lock, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("修改 PIN", fontSize = fs.sp, fontWeight = FontWeight.Bold)
-            }
-            YtSecondaryButton(
-                onClick = { startFlow("disable") },
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Icon(Icons.Filled.Close, contentDescription = null)
-                Spacer(Modifier.width(6.dp))
-                Text("关闭家长锁", fontSize = fs.sp,
-                    fontWeight = FontWeight.Bold)
-            }
-        }
-        Row(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Yt.Card)
-                .padding(horizontal = 18.dp, vertical = if (big) 16.dp else 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text("锁定设置页", color = Yt.TextMain,
-                    fontSize = (fs + 1).sp, fontWeight = FontWeight.SemiBold)
-                Text("进入设置前需输入 PIN（本次运行解锁后不再重复询问）。",
-                    color = Yt.TextSub, fontSize = (fs - 2).sp, lineHeight = (fs + 4).sp)
-            }
-            YtSwitch(
-                checked = lockSettings,
-                onCheckedChange = { enabled ->
-                    if (enabled) {
-                        lockSettings = true
-                        state.updateLockSettingsEnabled(true)
-                    } else {
-                        // 关闭锁定设置页属于解锁操作：先验 PIN，通过才关
-                        startFlow("unlockSettings")
-                    }
-                }
-            )
-        }
-        Text("锁定分组（整组频道播放前需输入 PIN）", color = Yt.TextMain,
-            fontSize = (fs + 1).sp, fontWeight = FontWeight.SemiBold)
-        val lockableGroups = remember(state.channels) {
-            state.groups().filter { it !in listOf("全部", "收藏", "最近", "已隐藏") }
-        }
-        if (lockableGroups.isEmpty()) {
-            Text("还没有订阅分组，添加订阅源后可在这里锁定分组。",
-                color = Yt.TextSub, fontSize = fs.sp)
-        }
-        lockableGroups.forEach { group ->
-          key(group) {
-            val locked = state.lockedGroups.contains(group)
-            var focused by remember { mutableStateOf(false) }
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
-                    .background(if (big && focused) Yt.Selected else Yt.BtnBg)
-                    .border(
-                        if (big && focused) 3.dp else 1.dp,
-                        if (big && focused) Yt.Cream else Yt.BtnBorder,
-                        RoundedCornerShape(16.dp)
-                    )
-                    .onFocusChanged { focused = it.isFocused }
-                    .focusable()
-                    .clickable {
-                        if (locked) {
-                            // 解锁分组先验 PIN，通过才解锁
-                            pendingUnlockGroup = group
-                            startFlow("unlockGroup")
-                        } else {
-                            state.toggleLockedGroup(group)
-                        }
-                    }
-                    .padding(horizontal = 18.dp, vertical = if (big) 15.dp else 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Filled.Lock, contentDescription = null,
-                    tint = if (big && focused) Yt.OnSelected else if (locked) Yt.Accent else Yt.TextSub.copy(alpha = 0.5f),
-                    modifier = Modifier.size(if (big) 24.dp else 20.dp)
-                )
-                Spacer(Modifier.width(12.dp))
-                Text(group, color = if (big && focused) Yt.OnSelected else Yt.BtnText, fontSize = (fs + 1).sp,
-                    fontWeight = if (locked) FontWeight.Bold else FontWeight.Normal,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f))
-                if (locked) {
-                    Icon(Icons.Filled.Check, contentDescription = "已锁定",
-                        tint = Yt.Accent, modifier = Modifier.size(if (big) 24.dp else 20.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("已锁定", color = Yt.Accent, fontSize = fs.sp,
-                        fontWeight = FontWeight.Bold)
-                } else {
-                    Text("未锁定", color = Yt.TextSub, fontSize = fs.sp)
-                }
-            }
-          }
-        }
-    }
-    if (message.isNotEmpty()) {
-        Text(message, color = Yt.Accent, fontSize = fs.sp, fontWeight = FontWeight.SemiBold)
-    }
-    Text(
-        "锁定单个频道：手机长按频道选「锁定频道」，TV 在频道面板顶部点「锁定频道」。" +
-            "解锁只在本次运行内有效，重启应用后恢复锁定。" +
-            "忘记 PIN 无法找回，只能清除应用数据后重新设置（订阅与收藏也会被清除）。",
-        color = Yt.TextSub, fontSize = (fs - 1).sp, lineHeight = (fs + 6).sp
-    )
-
-    flow?.let { currentFlow ->
-        val title = when (currentFlow) {
-            "set" -> "设置家长锁 PIN"
-            "change" -> "修改 PIN"
-            "unlockGroup" -> "解锁分组"
-            "unlockSettings" -> "关闭锁定设置页"
-            else -> "关闭家长锁"
-        }
-        val subtitle = when {
-            currentFlow == "set" && stage == 0 -> "请输入新的 4 位数字 PIN。"
-            currentFlow == "set" -> "请再次输入相同的 PIN 确认。"
-            currentFlow == "change" && stage == 0 -> "请输入原来的 PIN。"
-            currentFlow == "change" && stage == 1 -> "请输入新的 4 位数字 PIN。"
-            currentFlow == "change" -> "请再次输入新 PIN 确认。"
-            currentFlow == "unlockGroup" ->
-                "输入 PIN 后解锁分组「${pendingUnlockGroup ?: ""}」。"
-            currentFlow == "unlockSettings" ->
-                "输入 PIN 后关闭「锁定设置页」，进入设置将不再询问。"
-            else -> "输入 PIN 后关闭家长锁，锁定的频道与分组将全部解锁。"
-        }
-        key(currentFlow, stage) {
-            PinEntryDialog(
-                title = title,
-                subtitle = subtitle,
-                big = big,
-                onCancel = { flow = null; pendingUnlockGroup = null },
-                onPin = { pin ->
-                    when (currentFlow) {
-                        "set" -> when {
-                            stage == 0 -> { firstPin = pin; stage = 1; null }
-                            pin != firstPin -> {
-                                stage = 0; firstPin = ""
-                                "两次输入不一致，请重新设置"
-                            }
-                            state.setPin(pin) -> {
-                                flow = null; message = "家长锁已开启。"; null
-                            }
-                            else -> "设置失败，请重试"
-                        }
-                        "change" -> when {
-                            stage == 0 ->
-                                if (state.verifyPin(pin)) { stage = 1; null }
-                                else "原 PIN 不正确"
-                            stage == 1 -> { firstPin = pin; stage = 2; null }
-                            pin != firstPin -> {
-                                stage = 1; firstPin = ""
-                                "两次输入不一致，请重新输入新 PIN"
-                            }
-                            state.setPin(pin) -> {
-                                flow = null; message = "PIN 已修改。"; null
-                            }
-                            else -> "修改失败，请重试"
-                        }
-                        "unlockGroup" ->
-                            if (state.verifyPin(pin)) {
-                                pendingUnlockGroup?.let { group ->
-                                    if (state.lockedGroups.contains(group)) {
-                                        state.toggleLockedGroup(group)
-                                    }
-                                    message = "已解锁分组「$group」。"
-                                }
-                                pendingUnlockGroup = null
-                                flow = null
-                                null
-                            } else {
-                                "PIN 不正确"
-                            }
-                        "unlockSettings" ->
-                            if (state.verifyPin(pin)) {
-                                lockSettings = false
-                                state.updateLockSettingsEnabled(false)
-                                flow = null
-                                message = "已关闭锁定设置页。"
-                                null
-                            } else {
-                                "PIN 不正确"
-                            }
-                        else ->
-                            if (state.verifyPin(pin)) {
-                                state.clearPin()
-                                flow = null
-                                message = "家长锁已关闭。"
-                                null
-                            } else {
-                                "PIN 不正确"
-                            }
-                    }
-                }
-            )
-        }
     }
 }

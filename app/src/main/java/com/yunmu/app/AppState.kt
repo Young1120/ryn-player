@@ -136,45 +136,9 @@ class AppState(
     var channelSortMode by mutableIntStateOf(store.channelSortMode)
         private set
 
-    // ---- 家长锁 ----
-    /** 是否已设置 PIN */
-    var pinEnabled by mutableStateOf(store.pinHash.isNotBlank())
-        private set
-    /** 进入设置页是否需要 PIN */
-    var lockSettingsEnabled by mutableStateOf(store.lockSettings)
-        private set
-    /** 被锁定的分组名 */
-    val lockedGroups = mutableStateListOf<String>().apply { addAll(store.loadLockedGroups()) }
-    /** 被锁定的频道 key */
-    val lockedChannels = mutableStateListOf<String>().apply { addAll(store.loadLockedChannels()) }
-    /** 本次运行是否已通过 PIN 解锁（重启失效） */
-    var sessionUnlocked by mutableStateOf(false)
-        private set
-    /** 被家长锁拦截、等待解锁后播放的频道（及回看节目） */
-    var pendingLockChannel by mutableStateOf<Channel?>(null)
-        private set
-    var pendingLockProgramme by mutableStateOf<Programme?>(null)
-        private set
-    /** 每次拦截自增，UI 监听它弹出 PIN 输入 */
-    var lockRequestEvent by mutableIntStateOf(0)
-        private set
-    /** 设置页当前是否被锁（UI 据此决定是否先弹 PIN） */
-    val isSettingsLocked: Boolean
-        get() = pinEnabled && lockSettingsEnabled && !sessionUnlocked
-    /** 通用解锁动作的说明文案（如「进入设置」），UI 弹 PIN 时展示；无待解锁动作时为 null */
-    var pendingUnlockLabel by mutableStateOf<String?>(null)
-        private set
-    /** 通用解锁动作（requestUnlock 登记，验 PIN 成功后执行一次）；频道拦截也走同一通道 */
-    private var pendingUnlockAction: (() -> Unit)? = null
-    /** 退后台时刻（elapsedRealtime）；0 = 未在后台。超时回前台重新上锁 */
-    private var backgroundedAtElapsed = 0L
-    /** 系统选择器/分享/浏览器等外跳前置位：本次退后台不计家长锁重锁计时（见 markExternalUiOpened） */
-    @Volatile private var suppressRelockOnce = false
+    // 家长锁功能已删除（2026-12-18）：PIN、分组/频道锁定、解锁会话均不再保留。
     /** 当前是否在前台：后台不自动切线/切解码/重连，避免后台唤醒播放 */
     @Volatile private var inForeground = true
-    /** PIN 冷却截止（elapsedRealtime 口径，改系统时间绕不过；落盘见 Store.pinLockUntilMs，
-     *  进程重启后 init 按剩余墙钟恢复，见 restorePinCooldown） */
-    @Volatile private var pinLockUntilElapsed = 0L
 
     // ---- 回看 ----
     /** 正在回看的节目；null = 直播 */
@@ -269,12 +233,6 @@ class AppState(
         const val MAX_SOURCES = 50
         /** 节目预约上限 */
         const val MAX_REMINDERS = 100
-        /** PIN 连续输错几次进入冷却 */
-        const val PIN_MAX_FAILS = 5
-        /** PIN 冷却时长 */
-        const val PIN_COOLDOWN_MS = 60_000L
-        /** 退后台超过此时长回前台，家长锁重新上锁 */
-        const val RELOCK_AFTER_BACKGROUND_MS = 5 * 60_000L
         /** 画面冻结判定：位置连续这么久不推进视为卡顿 */
         const val FREEZE_TIMEOUT_MS = 6_000L
         /** 多源并发拉取上限 */
@@ -844,14 +802,12 @@ class AppState(
     }
 
     init {
-        restorePinCooldown()
         player.addListener(listener)
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
     }
 
     fun release() {
         cancelAutoJobs()
-        pendingUnlockAction = null
         loadJob?.cancel(); loadJob = null
         updateJob?.cancel(); updateJob = null
         reminderJob?.cancel(); reminderJob = null
@@ -1124,7 +1080,7 @@ class AppState(
 
     /**
      * 备份恢复后：同步全部设置并立即生效，再刷新订阅。
-     * 覆盖：收藏/最近/隐藏/锁定/排序/自动切线/解码方式/预约/PIN 状态/更新检查开关；
+     * 覆盖：收藏/最近/隐藏/排序/自动切线/解码方式/预约/更新检查开关；
      * 解码方式变了且正在播则重播当前节目；自动检查更新开则立即查一次；
      * EPG 自动地址作废重解析。TV 比例/面板时长等 UI 直读 Store 的设置
      * 由 UI 重读 Store 生效（不在 AppState 持有）。
@@ -1152,22 +1108,10 @@ class AppState(
         recent.addAll(store.loadRecent().distinct().take(30))
         hiddenChannels.clear()
         hiddenChannels.addAll(store.loadHiddenChannels().distinct())
-        lockedGroups.clear()
-        lockedGroups.addAll(store.loadLockedGroups().distinct())
-        lockedChannels.clear()
-        lockedChannels.addAll(store.loadLockedChannels().distinct())
         channelSortMode = store.channelSortMode.coerceIn(0, 2)
-        pinEnabled = store.pinHash.isNotBlank()
-        lockSettingsEnabled = store.lockSettings
         autoCheckUpdateEnabled = store.autoCheckUpdate
         autoSwitchEnabled = store.autoSwitchLine
         loadReminders()
-        // 恢复后本次解锁与待解锁动作作废，家长锁按恢复后的锁定记录重新生效
-        sessionUnlocked = false
-        pendingUnlockAction = null
-        pendingUnlockLabel = null
-        pendingLockChannel = null
-        pendingLockProgramme = null
         // EPG 重新解析：清掉旧源自动采用记录的展示状态，刷新时按恢复后的设置重选
         lastEpgUrl = ""
         epg = null
@@ -1186,10 +1130,6 @@ class AppState(
                     playLine(currentIndex, currentLine, auto = true, keepTried = true)
                 }
             }
-        }
-        if (!pinEnabled && (lockedGroups.isNotEmpty() || lockedChannels.isNotEmpty())) {
-            // 备份不含 PIN：有锁定记录但本机没设 PIN 时锁不生效，提醒重设
-            notifySwitch("已恢复锁定记录，请在设置里重新设置家长锁 PIN")
         }
         if (autoCheckUpdateEnabled) checkForUpdate(silent = true)
         refresh()
@@ -1268,195 +1208,24 @@ class AppState(
         store.channelSortMode = channelSortMode
     }
 
-    // ---- 家长锁 ----
-
-    /** 设置/修改 PIN（只存加盐哈希）；格式不合法返回 false。设置成功后本次运行视为已解锁 */
-    fun setPin(pin: String): Boolean {
-        if (!PinLock.isValidPin(pin)) return false
-        val salt = PinLock.newSalt()
-        store.savePin(salt, PinLock.hash(pin, salt)) // salt+hash 原子同写
-        pinEnabled = true
-        sessionUnlocked = true
-        store.pinFailCount = 0
-        store.pinLockUntilMs = 0
-        pinLockUntilElapsed = 0L
-        return true
-    }
-
-    /** 清除 PIN 与锁定状态（锁定的分组/频道记录保留，重新设置 PIN 后继续生效） */
-    fun clearPin() {
-        store.clearPin() // 原子清除
-        pinEnabled = false
-        sessionUnlocked = false
-        pendingLockChannel = null
-        pendingLockProgramme = null
-        pendingUnlockAction = null
-        pendingUnlockLabel = null
-        pinLockUntilElapsed = 0L
-        store.pinFailCount = 0
-        store.pinLockUntilMs = 0
-    }
-
-    // PIN 尝试冷却：连续错 PIN_MAX_FAILS 次锁定 PIN_COOLDOWN_MS。
-    // 冷却截止双份记：内存用 elapsedRealtime（改系统时间绕不过），同时落盘到
-    // Store.pinLockUntilMs（墙钟，进程被杀/重启后 init 按剩余墙钟恢复冷却）；
-    // 墙钟本身可被改系统时间绕过，这是落盘恢复的已知代价，进程活着时以 elapsed 为准。
-    // 失败次数存 Store，触发冷却时不清零：冷却结束后下次再错立即重新冷却。
-    /** 启动/重建时从 Store 恢复未过期的冷却（已过期则清掉落盘的截止时间） */
-    private fun restorePinCooldown() {
-        val untilWall = store.pinLockUntilMs
-        if (untilWall <= 0L) return
-        val remainWall = untilWall - System.currentTimeMillis()
-        if (remainWall > 0) {
-            pinLockUntilElapsed = SystemClock.elapsedRealtime() + remainWall
-        } else {
-            store.pinLockUntilMs = 0
-            pinLockUntilElapsed = 0L
-        }
-    }
-
-    /** 剩余锁定秒数，0 表示未锁定 */
-    fun pinLockRemainingSec(): Int {
-        val remain = pinLockUntilElapsed - SystemClock.elapsedRealtime()
-        return if (remain > 0) ((remain + 999) / 1000).toInt() else 0
-    }
-
-    /** 校验 PIN；正确则本次运行解锁（不自动执行待解锁动作，见 verifyPinAndRun）。
-     *  锁定期间直接返回 false。 */
-    fun verifyPin(pin: String): Boolean {
-        if (!pinEnabled) return false
-        if (pinLockRemainingSec() > 0) return false
-        val ok = PinLock.verify(pin, store.pinSalt, store.pinHash)
-        if (ok) {
-            sessionUnlocked = true
-            store.pinFailCount = 0
-            store.pinLockUntilMs = 0
-            pinLockUntilElapsed = 0L
-            // 旧版单轮哈希：验证通过后就地升级为 v2 慢哈希（同盐重算，升级失败不影响本次解锁）
-            if (!store.pinHash.startsWith("v2:")) {
-                runCatching { store.savePin(store.pinSalt, PinLock.hash(pin, store.pinSalt)) }
-            }
-        } else {
-            val fails = store.pinFailCount + 1
-            if (fails >= PIN_MAX_FAILS) {
-                // 触发冷却不清零失败次数：冷却结束后下次再错立即重新冷却，不给 5 次新额度
-                store.pinFailCount = fails
-                pinLockUntilElapsed = SystemClock.elapsedRealtime() + PIN_COOLDOWN_MS
-                store.pinLockUntilMs = System.currentTimeMillis() + PIN_COOLDOWN_MS
-            } else {
-                store.pinFailCount = fails
-            }
-        }
-        return ok
-    }
-
-    /**
-     * 统一解锁入口：未设 PIN 或已解锁时立即执行 action 返回 true；
-     * 否则登记待解锁动作并通知 UI 弹 PIN（监听 lockRequestEvent，
-     * 文案读 pendingUnlockLabel），返回 false。
-     * 例：state.requestUnlock("进入设置") { showSettings = true }
-     */
-    fun requestUnlock(label: String, action: () -> Unit): Boolean {
-        if (!pinEnabled || sessionUnlocked) {
-            action()
-            return true
-        }
-        // 单槽位待解锁请求：已有请求在等 PIN 时不覆盖，先到的优先（后到的丢弃，不弹新 PIN 框）
-        if (pendingUnlockAction != null) return false
-        pendingUnlockLabel = label
-        pendingUnlockAction = action
-        lockRequestEvent++
-        return false
-    }
-
-    /** 验 PIN 并执行待解锁动作（频道拦截/通用动作统一走这里）；PIN 错返回 false 不执行 */
-    fun verifyPinAndRun(pin: String): Boolean {
-        if (!verifyPin(pin)) return false
-        runPendingUnlock()
-        return true
-    }
-
-    /** 执行并清除待解锁动作（已解锁状态下调用；无待动作时无操作） */
-    fun runPendingUnlock() {
-        val action = pendingUnlockAction
-        pendingUnlockAction = null
-        pendingUnlockLabel = null
-        pendingLockChannel = null
-        pendingLockProgramme = null
-        action?.invoke()
-    }
-
-    /** 取消待解锁动作（UI 取消 PIN 输入时调用） */
-    fun cancelPendingUnlock() {
-        pendingUnlockAction = null
-        pendingUnlockLabel = null
-        pendingLockChannel = null
-        pendingLockProgramme = null
-    }
-
-    /** 立即重新上锁（清本次解锁与待解锁动作）；正在播被锁频道则暂停并提示 */
-    fun relock() {
-        sessionUnlocked = false
-        cancelPendingUnlock()
-        interruptIfPlayingLocked("家长锁已重新锁定")
-    }
-
-    /**
-     * 打开系统选择器/分享面板/浏览器等外部界面前调用（MainActivity onStop 的 suppressPip
-     * 处、或设置页 suppressPip() 处顺带调用）：标记本次离开是外跳，下一次 onAppBackground
-     * 不计家长锁重锁超时；回前台时标记自动清除，只生效一次。
-     * 注意：只改 AppState.kt 的本次任务未动调用点，接线见上——不接线时本标记永不置位，
-     * 退后台仍按原有 5 分钟规则重锁。
-     */
-    fun markExternalUiOpened() {
-        suppressRelockOnce = true
-    }
-
     /**
      * 退后台记录（MainActivity onStop 调用）：停看门狗，后台不自动动作。
-     * recordRelockTimer=false 用于画中画（仍在看，不计家长锁超时）。
-     * markExternalUiOpened 置位时同样不计超时：用户只是在挑文件/分享/看下载页，
-     * 不是离开 App，不应回来就被重锁。
      */
-    fun onAppBackground(recordRelockTimer: Boolean = true) {
+    fun onAppBackground() {
         inForeground = false
-        if (suppressRelockOnce) {
-            suppressRelockOnce = false
-        } else if (recordRelockTimer) {
-            backgroundedAtElapsed = SystemClock.elapsedRealtime()
-        }
         freezeJob?.cancel(); freezeJob = null
         audioCheckJob?.cancel(); audioCheckJob = null
     }
 
     /**
-     * 回前台检查（MainActivity onStart 调用）：退后台超 5 分钟则重新上锁，
-     * 正在播被锁频道时暂停并弹 PIN（解锁后恢复播放）。
-     * 返回 true 表示播放因重新上锁被中断（MainActivity 不要自动恢复播放）；
-     * 仅重新上锁但播的不是被锁内容时返回 false，可正常恢复。
+     * 回前台检查（MainActivity onStart 调用）：恢复前台状态，
+     * 正在播时重启画面冻结看门狗。
      */
-    fun onAppForeground(): Boolean {
+    fun onAppForeground() {
         inForeground = true
-        suppressRelockOnce = false
-        val awayMs = if (backgroundedAtElapsed > 0)
-            SystemClock.elapsedRealtime() - backgroundedAtElapsed else 0L
-        backgroundedAtElapsed = 0L
-        var interruptedForLock = false
-        if (awayMs >= RELOCK_AFTER_BACKGROUND_MS && pinEnabled && sessionUnlocked) {
-            sessionUnlocked = false
-            val playing = nowPlayingSnapshot ?: currentChannel
-            if (playing != null && isLocked(playing) && player.playWhenReady) {
-                player.pause()
-                interruptedForLock = true
-                requestUnlock("继续播放「${playing.name}」") { player.play() }
-            } else {
-                notifySwitch("家长锁已重新锁定")
-            }
-        }
         if (player.playbackState == Player.STATE_READY && player.playWhenReady) {
             startFreezeWatchdog()
         }
-        return interruptedForLock
     }
 
     /** 耳机拔出/音频变嘈杂（MainActivity 广播调用）：暂停并提示，不自动恢复 */
@@ -1467,99 +1236,6 @@ class AppState(
         }
     }
 
-    /** 正在播的频道被锁定时中断播放并提示（加锁/重新上锁共用） */
-    private fun interruptIfPlayingLocked(reason: String) {
-        val playing = nowPlayingSnapshot ?: currentChannel ?: return
-        if (!pinEnabled) return
-        val lockedNow = lockedChannels.contains(playing.key) ||
-            lockedGroups.contains(playing.group)
-        if (lockedNow && player.playWhenReady) {
-            player.pause()
-            notifySwitch("$reason：「${playing.name}」播放已暂停，解锁后可继续")
-        }
-    }
-
-    fun updateLockSettingsEnabled(enabled: Boolean) {
-        lockSettingsEnabled = enabled
-        store.lockSettings = enabled
-    }
-
-    fun toggleLockedGroup(group: String) {
-        if (lockedGroups.contains(group)) {
-            lockedGroups.remove(group)
-        } else {
-            lockedGroups.add(group)
-            // 正在播的频道属于刚加锁的分组：立即中断并提示，不等下次选台
-            if ((nowPlayingSnapshot ?: currentChannel)?.group == group) {
-                interruptIfPlayingLocked("当前频道所在分组已加锁")
-            }
-        }
-        store.saveLockedGroups(lockedGroups.toSet())
-    }
-
-    fun toggleLockedChannel(channel: Channel) {
-        if (lockedChannels.contains(channel.key)) {
-            lockedChannels.remove(channel.key)
-        } else {
-            lockedChannels.add(channel.key)
-            // 正在播的频道被加锁：立即中断并提示
-            if ((nowPlayingSnapshot ?: currentChannel)?.key == channel.key) {
-                interruptIfPlayingLocked("当前频道已加锁")
-            }
-        }
-        store.saveLockedChannels(lockedChannels.toSet())
-    }
-
-    fun isLockedGroup(group: String): Boolean = lockedGroups.contains(group)
-
-    fun isLockedChannel(channel: Channel): Boolean = lockedChannels.contains(channel.key)
-
-    /** 该频道当前是否被家长锁拦住（已设置 PIN、未解锁、且频道或其分组被锁定） */
-    fun isLocked(channel: Channel): Boolean =
-        pinEnabled && !sessionUnlocked &&
-            (lockedChannels.contains(channel.key) || lockedGroups.contains(channel.group))
-
-    /**
-     * 家长锁拦截：目标被锁时登记待播动作并通知 UI 弹 PIN，返回 true 表示已拦截。
-     * 自动切线（auto）不走这里，避免已在播的频道中途被拦。
-     * UI 验 PIN 统一调 verifyPinAndRun(pin)，成功自动续播；旧的
-     * verifyPin + unlockAndPlayPending 两步调用仍兼容。
-     */
-    private fun interceptIfLocked(channel: Channel, programme: Programme? = null): Boolean {
-        if (!isLocked(channel)) return false
-        // 单槽位待解锁请求：已有请求在等 PIN 时不覆盖，先到的优先；本次拦截仍返回 true
-        if (pendingUnlockAction != null) return true
-        pendingLockChannel = channel
-        pendingLockProgramme = programme
-        pendingUnlockLabel = if (programme != null)
-            "回看「${channel.name}」" else "播放「${channel.name}」"
-        pendingUnlockAction = {
-            if (programme != null) playCatchup(channel, programme)
-            else playChannel(channel)
-        }
-        lockRequestEvent++
-        return true
-    }
-
-    /** 兼容旧 UI：PIN 校验通过后调用，解锁并播放被拦截的频道（或回看节目）。
-     *  只认已验过 PIN 的状态：verifyPin 通过后 sessionUnlocked 为 true 才执行；
-     *  未验 PIN 直接调这里不再自动解锁（旧实现无条件置 sessionUnlocked=true 是绕过）。
-     *  新 UI 请直接用 verifyPinAndRun(pin) 或 unlockAndPlayPending(pin) 一步完成。
-     *  返回是否执行了待解锁动作。 */
-    fun unlockAndPlayPending(): Boolean {
-        if (!sessionUnlocked) return false
-        runPendingUnlock()
-        return true
-    }
-
-    /** 一步完成：验 PIN，成功则执行待解锁动作；PIN 错或冷却中返回 false 不执行 */
-    fun unlockAndPlayPending(pin: String): Boolean = verifyPinAndRun(pin)
-
-    /** 兼容旧 UI：取消 PIN 输入时调用，清掉待播记录 */
-    fun cancelPendingLock() {
-        cancelPendingUnlock()
-    }
-
     // ---- 回看 ----
 
     fun canCatchup(channel: Channel): Boolean =
@@ -1567,13 +1243,12 @@ class AppState(
 
     /**
      * 回看指定节目：找第一条能拼出回看 URL 的线路播放。
-     * 被家长锁拦截或无可用回看线路时返回 false。
+     * 无可用回看线路时返回 false。
      * 回看期间禁用自动切线，失败只显示错误，不会切回直播。
      */
     fun playCatchup(channel: Channel, programme: Programme): Boolean {
         val channelIndex = channels.indexOfFirst { it.key == channel.key }
         if (channelIndex < 0) return false
-        if (interceptIfLocked(channel, programme)) return false
         val nowMs = now()
         channel.lines.forEachIndexed { lineIndex, line ->
             val url = Catchup.buildUrl(line, programme.startMs, programme.stopMs, nowMs)
@@ -1682,8 +1357,6 @@ class AppState(
     ) {
         val ch = channels.getOrNull(channelIndex) ?: return
         if (ch.lines.isEmpty()) return
-        // 家长锁：手动播放被锁频道先拦截弹 PIN（自动切线不拦截）
-        if (!auto && interceptIfLocked(ch)) return
         val safeLine = lineIndex.coerceIn(0, ch.lines.lastIndex)
         playUrl(channelIndex, safeLine, ch.lines[safeLine].url, null, auto, keepTried)
     }
@@ -1889,10 +1562,7 @@ class AppState(
         if (idx >= 0) playChannelAt(idx)
     }
 
-    /**
-     * 左右/上下键顺序换台：跳过隐藏与被家长锁锁定的频道
-     * （锁定频道只能在选台列表里明确选择后输 PIN，避免连按换台被 PIN 打断）。
-     */
+    /** 左右/上下键顺序换台：跳过隐藏频道 */
     fun stepChannel(delta: Int) {
         if (channels.isEmpty()) return
         val step = if (delta < 0) -1 else 1
@@ -1900,7 +1570,7 @@ class AppState(
         repeat(channels.size) {
             next = (next + step + channels.size) % channels.size
             val candidate = channels[next]
-            if (!isHidden(candidate) && !isLocked(candidate) && candidate.lines.isNotEmpty()) {
+            if (!isHidden(candidate) && candidate.lines.isNotEmpty()) {
                 playChannelAt(next)
                 return
             }
@@ -2097,20 +1767,13 @@ class AppState(
 
     /**
      * 订阅增删改后的统一入口（UI 删除/停用/新增后调这个，替代直接 refresh）：
-     * 清理与被删源相关的顺序敏感状态——待解锁频道只来自被删源则取消待解锁、
-     * 自动 EPG 来自被删源则作废重选、已试线路记录清空（线路顺序已变）——再刷新。
+     * 清理与被删源相关的顺序敏感状态——自动 EPG 来自被删源则作废重选、
+     * 已试线路记录清空（线路顺序已变）——再刷新。
      * deletedSourceNames 传被删/停用的源名（与 StreamLine.sourceName 对应）。
      */
     fun onSourcesChanged(deletedSourceNames: Collection<String> = emptyList()) {
         if (deletedSourceNames.isNotEmpty()) {
             val deleted = deletedSourceNames.toSet()
-            pendingLockChannel?.let { pending ->
-                if (pending.lines.isNotEmpty() &&
-                    pending.lines.all { it.sourceName in deleted }
-                ) {
-                    cancelPendingUnlock()
-                }
-            }
             if (store.epgAutoSource in deleted) {
                 store.epgAutoUrl = ""
                 store.epgAutoSource = ""
@@ -2279,7 +1942,6 @@ class AppState(
             currentIndex = -1
             triedLines.clear()
             reconnectTried = false
-            cancelPendingUnlock()
             skippedScriptTotal = 0
             epgUrlInUse = ""
             epgUrlOrigin = "未设置"
@@ -2443,10 +2105,9 @@ class AppState(
                 playChannelAt(decision.index)
             }
             if (decision.playingRemoved) {
-                // 正在播频道被移除：清顺序相关状态（已试线路/待解锁），播放不中断
+                // 正在播频道被移除：清顺序相关状态（已试线路），播放不中断
                 triedLines.clear()
                 reconnectTried = false
-                if (pendingLockChannel?.key == playingKey) cancelPendingUnlock()
                 switchNotice =
                     "当前播放的「${playingName ?: "频道"}」已不在新订阅中，继续播放，换台后按新列表"
                 noticeEvent++

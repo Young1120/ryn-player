@@ -108,9 +108,6 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -316,97 +313,6 @@ private fun MarqueeChannelName(
     )
 }
 
-/**
- * 手机 PIN 输入弹窗：打开即自动聚焦并弹数字键盘，输满 4 位自动校验。
- * onPin 返回 null 表示成功（调用方关弹窗），返回文案则显示并清空重输。
- */
-@Composable
-private fun PhonePinDialog(
-    title: String,
-    subtitle: String,
-    onCancel: () -> Unit,
-    onPin: (String) -> String?
-) {
-    var entered by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-    val pinFocus = remember { FocusRequester() }
-    val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(Unit) {
-        // 等弹窗完成首帧再请求焦点，否则请求会落空
-        delay(80)
-        runCatching { pinFocus.requestFocus() }
-        keyboard?.show()
-    }
-    BackHandler { onCancel() }
-    androidx.compose.ui.window.Dialog(onDismissRequest = onCancel) {
-        Column(
-            Modifier.fillMaxWidth().widthIn(max = 340.dp)
-                .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
-                .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Icon(Icons.Filled.Lock, contentDescription = null, tint = Yt.Accent,
-                modifier = Modifier.size(34.dp))
-            Text(title, color = Yt.TextMain, fontSize = 21.sp, fontWeight = FontWeight.Bold)
-            Text(subtitle, color = Yt.TextSub, fontSize = 14.sp, lineHeight = 20.sp)
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                repeat(4) { i ->
-                    Box(
-                        Modifier.size(20.dp).clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (i < entered.length) Yt.Accent
-                                else Yt.Outline.copy(alpha = 0.45f)
-                            )
-                    )
-                }
-            }
-            error?.let {
-                Text(it, color = Yt.Error, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            }
-            OutlinedTextField(
-                value = entered,
-                onValueChange = { value ->
-                    val digits = value.filter { it.isDigit() }.take(4)
-                    error = null
-                    entered = digits
-                    if (digits.length == 4) {
-                        val err = onPin(digits)
-                        if (err != null) { error = err; entered = "" }
-                    }
-                },
-                label = { Text("4 位数字 PIN") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-                shape = RoundedCornerShape(14.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Yt.Accent,
-                    unfocusedBorderColor = Yt.Outline,
-                    focusedTextColor = Yt.TextMain,
-                    unfocusedTextColor = Yt.TextMain,
-                    cursorColor = Yt.Accent,
-                    focusedContainerColor = Yt.Card,
-                    unfocusedContainerColor = Yt.Card
-                ),
-                modifier = Modifier.fillMaxWidth().focusRequester(pinFocus)
-            )
-            Row(
-                Modifier.clip(RoundedCornerShape(12.dp)).background(Yt.BtnBg)
-                    .border(1.dp, Yt.BtnBorder, RoundedCornerShape(12.dp))
-                    .clickable { onCancel() }
-                    .padding(horizontal = 22.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(Icons.Filled.Close, contentDescription = null, tint = Yt.BtnText)
-                Text("取消", color = Yt.BtnText, fontSize = 16.sp)
-            }
-        }
-    }
-}
-
 /** 毫秒格式化为 分:秒 / 时:分:秒（回看进度用） */
 private fun fmtDurationMs(ms: Long): String {
     val totalSec = (ms.coerceAtLeast(0L) / 1000L).toInt()
@@ -519,25 +425,12 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     var menu by remember { mutableStateOf<PhoneMenu?>(null) }
     var resizeMode by rememberSaveable { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
 
-    var showLockPin by remember { mutableStateOf(false) }
-    var showSettingsPin by remember { mutableStateOf(false) }
-    // 设置标签家长锁门控：锁定且本次未解锁时先输 PIN
     fun requestTab(item: PhoneTab) {
-        if (item == PhoneTab.Settings && state.pinEnabled &&
-            state.lockSettingsEnabled && !state.sessionUnlocked
-        ) {
-            showSettingsPin = true
-        } else {
-            tab = item
-        }
+        tab = item
     }
     var toast by remember { mutableStateOf<String?>(null) }
     var toastTick by remember { mutableIntStateOf(0) }
     fun showToast(text: String) { toast = text; toastTick++ }
-    // 家长锁拦截：数据层触发 lockRequestEvent 时弹 PIN
-    LaunchedEffect(state.lockRequestEvent) {
-        if (state.lockRequestEvent > 0) showLockPin = true
-    }
     LaunchedEffect(toastTick) {
         if (toast != null) { delay(1900); toast = null }
     }
@@ -578,19 +471,11 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
         }
         if (menu != null) lastMenu = menu
     }
-    var wasSettingsPin by remember { mutableStateOf(false) }
-    LaunchedEffect(showSettingsPin) {
-        if (wasSettingsPin && !showSettingsPin && !fullscreen) {
-            delay(60)
-            runCatching { settingsTabFocus.requestFocus() }
-        }
-        wasSettingsPin = showSettingsPin
-    }
-    // 覆盖层状态登记给 MainActivity：媒体键换台前查它（PIN/设置/搜索/
+    // 覆盖层状态登记给 MainActivity：媒体键换台前查它（设置/搜索/
     // 全屏列表/菜单/锁屏提示打开时不换台）
-    DisposableEffect(showLockPin, showSettingsPin, menu, searchOpen, fsListOpen, showUnlock) {
+    DisposableEffect(menu, searchOpen, fsListOpen, showUnlock) {
         activity.overlayOpenProvider = {
-            showLockPin || showSettingsPin || menu != null || searchOpen ||
+            menu != null || searchOpen ||
                 fsListOpen || showUnlock
         }
         onDispose { activity.overlayOpenProvider = null }
@@ -850,8 +735,6 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     var lastBackAt by remember { mutableLongStateOf(0L) }
     BackHandler {
         when {
-            showLockPin -> showLockPin = false
-            showSettingsPin -> showSettingsPin = false
             locked -> { showUnlock = true; showToast("已锁屏，点解锁按钮解除") }
             fsListOpen -> fsListOpen = false
             menu != null -> menu = null
@@ -1049,43 +932,6 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                     state.playLine(state.currentIndex, line)
                     menu = null
                     controlsTick++
-                }
-            )
-        }
-
-        // 家长锁 PIN：锁定频道拦截
-        if (showLockPin) {
-            PhonePinDialog(
-                title = "家长锁",
-                subtitle = state.pendingLockChannel?.let {
-                    "「${it.name}」已锁定，请输入 PIN 解锁播放。"
-                } ?: "请输入 PIN 解锁播放。",
-                onCancel = { showLockPin = false; state.cancelPendingLock() },
-                onPin = { pin ->
-                    if (state.verifyPin(pin)) {
-                        showLockPin = false
-                        state.unlockAndPlayPending()
-                        null
-                    } else {
-                        state.pinLockRemainingSec().takeIf { it > 0 }?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
-                    }
-                }
-            )
-        }
-        // 家长锁 PIN：设置标签门控
-        if (showSettingsPin) {
-            PhonePinDialog(
-                title = "家长锁",
-                subtitle = "设置页已锁定，请输入 PIN 进入设置。",
-                onCancel = { showSettingsPin = false },
-                onPin = { pin ->
-                    if (state.verifyPin(pin)) {
-                        showSettingsPin = false
-                        tab = PhoneTab.Settings
-                        null
-                    } else {
-                        state.pinLockRemainingSec().takeIf { it > 0 }?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
-                    }
                 }
             )
         }
@@ -1579,37 +1425,9 @@ private fun PhoneChannelList(
             }
         }
     }
-    // 家长锁：锁定分组访问先验 PIN（未解锁时不切过去、不露频道列表）
-    var pendingLockedGroup by remember { mutableStateOf<String?>(null) }
     fun requestGroup(g: String) {
-        if (state.pinEnabled && !state.sessionUnlocked &&
-            state.lockedGroups.contains(g)
-        ) {
-            pendingLockedGroup = g
-        } else {
-            onGroupChange(g)
-        }
+        onGroupChange(g)
     }
-    pendingLockedGroup?.let { lockedGroup ->
-        PhonePinDialog(
-            title = "家长锁",
-            subtitle = "「$lockedGroup」分组已锁定，请输入 PIN 后查看。",
-            onCancel = { pendingLockedGroup = null },
-            onPin = { pin ->
-                if (state.verifyPin(pin)) {
-                    pendingLockedGroup = null
-                    onGroupChange(lockedGroup)
-                    null
-                } else {
-                    state.pinLockRemainingSec().takeIf { it > 0 }
-                        ?.let { "尝试次数过多，请 $it 秒后再试" } ?: "PIN 不正确，请重试"
-                }
-            }
-        )
-    }
-    // 当前分组已被锁定且未解锁（如恢复状态/在设置里刚锁上）：只给解锁入口，不露列表
-    val groupLockedNow = query.isBlank() && state.pinEnabled &&
-        !state.sessionUnlocked && state.lockedGroups.contains(group)
 
     Column(modifier) {
         // 分组 chips 横滚（分组多时可滑），右侧频道数固定不被挤出屏幕
@@ -1630,11 +1448,6 @@ private fun PhoneChannelList(
                     onClick = { requestGroup(g) },
                     modifier = Modifier.height(48.dp).padding(horizontal = 15.dp)
                 ) {
-                    if (state.lockedGroups.contains(g)) {
-                        Icon(Icons.Filled.Lock, contentDescription = "分组已锁定",
-                            tint = if (selected) Yt.DarkText else Yt.Accent,
-                            modifier = Modifier.size(15.dp))
-                    }
                     Text(
                         g,
                         color = ytChipContentColor(selected),
@@ -1697,14 +1510,6 @@ private fun PhoneChannelList(
         }
 
         when {
-            groupLockedNow -> EmptyState(
-                icon = Icons.Filled.Lock,
-                title = "「$group」分组已锁定",
-                message = "家长锁已开启，输入 PIN 后才能查看这个分组的频道。",
-                actionLabel = "输入 PIN 解锁",
-                onAction = { pendingLockedGroup = group },
-                modifier = Modifier.fillMaxSize()
-            )
             state.loading && state.channels.isEmpty() -> Column(
                 Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -1864,9 +1669,6 @@ private fun PhoneChannelCard(
         )
         if (isCurrent) {
             Text("播放中", color = Yt.Live, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-        } else if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
-            Icon(Icons.Filled.Lock, contentDescription = "已锁定",
-                tint = Yt.Accent, modifier = Modifier.size(14.dp))
         } else if (state.isFavorite(channel)) {
             Icon(Icons.Filled.Star, contentDescription = "已收藏",
                 tint = Yt.Warning, modifier = Modifier.size(14.dp))
@@ -1939,11 +1741,6 @@ private fun PhoneChannelRow(
                 )
                 Spacer(Modifier.width(6.dp))
                 QualityBadge(channel.name, fontSize = 10)
-                if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
-                    Spacer(Modifier.width(6.dp))
-                    Icon(Icons.Filled.Lock, contentDescription = "已锁定",
-                        tint = Yt.Accent, modifier = Modifier.size(15.dp))
-                }
                 if (isCurrent) {
                     Spacer(Modifier.width(8.dp))
                     Row(
@@ -2298,10 +2095,6 @@ private fun PhoneEpgGrid(
                                 maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false)
                             )
-                            if ((state.lockedChannels.contains(channel.key) || state.lockedGroups.contains(channel.group))) {
-                                Icon(Icons.Filled.Lock, contentDescription = "已锁定",
-                                    tint = Yt.Accent, modifier = Modifier.size(11.dp))
-                            }
                         }
                     }
                     Box(
@@ -3343,7 +3136,7 @@ private fun PhoneGestureLayer(
     }
 }
 
-/** 频道长按菜单：收藏 / 隐藏（恢复）/ 锁定（解锁，家长锁开启时） */
+/** 频道长按菜单：收藏 / 隐藏（恢复） */
 @Composable
 private fun PhoneChannelMenuDialog(
     state: AppState,
@@ -3408,50 +3201,6 @@ private fun PhoneChannelMenuDialog(
                     }
                 )
                 onDismiss()
-            }
-            if (state.pinEnabled) {
-                val isLockedChannel = state.lockedChannels.contains(channel.key)
-                var showUnlockPin by remember(channel.key) { mutableStateOf(false) }
-                fun doToggleLocked() {
-                    state.toggleLockedChannel(channel)
-                    onToast(
-                        if (state.lockedChannels.contains(channel.key)) {
-                            "已锁定 ${channel.name}"
-                        } else {
-                            "已解锁 ${channel.name}"
-                        }
-                    )
-                    onDismiss()
-                }
-                MenuOption(
-                    if (isLockedChannel) "解锁频道" else "锁定频道",
-                    selected = isLockedChannel
-                ) {
-                    // 解锁类操作必须验 PIN：未解锁会话里长按不能直接解开家长锁
-                    if (isLockedChannel && !state.sessionUnlocked) {
-                        showUnlockPin = true
-                    } else {
-                        doToggleLocked()
-                    }
-                }
-                if (showUnlockPin) {
-                    PhonePinDialog(
-                        title = "家长锁",
-                        subtitle = "解锁「${channel.name}」前请输入 PIN。",
-                        onCancel = { showUnlockPin = false },
-                        onPin = { pin ->
-                            if (state.verifyPin(pin)) {
-                                showUnlockPin = false
-                                doToggleLocked()
-                                null
-                            } else {
-                                state.pinLockRemainingSec().takeIf { it > 0 }
-                                    ?.let { "尝试次数过多，请 $it 秒后再试" }
-                                    ?: "PIN 不正确，请重试"
-                            }
-                        }
-                    )
-                }
             }
         }
     }

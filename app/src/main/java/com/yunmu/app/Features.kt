@@ -1,15 +1,14 @@
 package com.yunmu.app
 
 import org.json.JSONObject
-import java.security.MessageDigest
-import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
 /**
- * 纯逻辑为主：回看（Catchup）、PIN 锁、节目搜索、版本更新检查。
+ * 纯逻辑为主：回看（Catchup）、节目搜索、版本更新检查。
+ * 家长锁 PIN 功能已删除（2026-12-18）。
  * 除 UpdateCheck.checkParallel（并行拉端点，须 IO 线程调用）外不做网络请求、不写日志。
  */
 
@@ -120,74 +119,6 @@ object Catchup {
         }
         return joined + fragment
     }
-}
-
-/**
- * 4 位 PIN 锁：只存加盐慢哈希，不存明文 PIN。
- * 慢哈希为多轮迭代 SHA-256（minSdk 23 无 PBKDF2WithHmacSHA256，故手写迭代；
- * 4 位 PIN 空间只有 1 万，慢哈希主要抬高离线穷举成本，配合失败锁定）。
- * 新哈希带 v2: 前缀与轮数；旧版单轮哈希仍可验证（verify 自动兼容），
- * 用户下次改 PIN 时自动升级为新格式。
- */
-object PinLock {
-
-    /** 迭代轮数：电视 CPU 上单次验证约几十毫秒量级，离线穷举成本放大同倍数 */
-    const val HASH_ROUNDS = 60_000
-    private const val HASH_PREFIX = "v2:"
-
-    fun isValidPin(pin: String): Boolean =
-        pin.length == 4 && pin.all { it in '0'..'9' }
-
-    /** 16 字节随机盐，hex 编码（32 个字符） */
-    fun newSalt(): String {
-        val bytes = ByteArray(16)
-        SecureRandom().nextBytes(bytes)
-        return bytes.toHex()
-    }
-
-    fun hash(pin: String, salt: String): String =
-        HASH_PREFIX + HASH_ROUNDS + ":" + iteratedHash(pin, salt, HASH_ROUNDS)
-
-    private fun iteratedHash(pin: String, salt: String, rounds: Int): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        var current = digest.digest("$salt:$pin".toByteArray(Charsets.UTF_8))
-        val saltBytes = salt.toByteArray(Charsets.UTF_8)
-        repeat((rounds - 1).coerceAtLeast(0)) {
-            digest.reset()
-            digest.update(current)
-            digest.update(saltBytes)
-            current = digest.digest()
-        }
-        return current.toHex()
-    }
-
-    /** 旧版单轮哈希（仅 verify 兼容旧存量，不再新写） */
-    private fun legacyHash(pin: String, salt: String): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest("$salt:$pin".toByteArray(Charsets.UTF_8))
-            .toHex()
-
-    /** 恒定时间比较，避免逐字符比较泄露匹配长度；兼容 v2 多轮与旧版单轮 */
-    fun verify(pin: String, salt: String, expectedHash: String): Boolean {
-        if (expectedHash.isBlank()) return false
-        val expected = expectedHash.trim()
-        val actual = if (expected.startsWith(HASH_PREFIX)) {
-            // 格式 v2:<轮数>:<hex>，轮数以存储值为准（将来调轮数不影响旧哈希验证）
-            val rounds = expected.removePrefix(HASH_PREFIX)
-                .substringBefore(':').toIntOrNull()
-                ?.takeIf { it in 1..1_000_000 } ?: return false
-            HASH_PREFIX + rounds + ":" + iteratedHash(pin, salt, rounds)
-        } else {
-            legacyHash(pin, salt)
-        }
-        return MessageDigest.isEqual(
-            actual.toByteArray(Charsets.UTF_8),
-            expected.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8)
-        )
-    }
-
-    private fun ByteArray.toHex(): String =
-        joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xFF) }
 }
 
 /** 节目搜索命中：频道 + 节目（已播的可走回看，未播的是预告） */

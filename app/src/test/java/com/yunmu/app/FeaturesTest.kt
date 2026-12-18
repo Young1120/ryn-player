@@ -2,7 +2,6 @@ package com.yunmu.app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -110,32 +109,6 @@ class FeaturesTest {
                 StreamLine(url = "http://example.com/x", catchupSource = "http://example.com/c?utc={utc}")
             )
         )
-    }
-
-    // ---------- PIN 锁 ----------
-
-    @Test
-    fun pinValidation() {
-        assertTrue(PinLock.isValidPin("1234"))
-        assertTrue(PinLock.isValidPin("0000"))
-        assertFalse(PinLock.isValidPin("123"))
-        assertFalse(PinLock.isValidPin("12345"))
-        assertFalse(PinLock.isValidPin("12a4"))
-        assertFalse(PinLock.isValidPin(""))
-    }
-
-    @Test
-    fun pinHashAndVerify() {
-        val salt = PinLock.newSalt()
-        assertEquals(32, salt.length) // 16 字节 hex
-        assertTrue(salt.all { it in '0'..'9' || it in 'a'..'f' })
-        val hash = PinLock.hash("2580", salt)
-        assertTrue(hash.startsWith("v2:")) // 慢哈希 v2 格式
-        assertTrue(PinLock.verify("2580", salt, hash))
-        assertFalse(PinLock.verify("2581", salt, hash))
-        assertFalse(PinLock.verify("2580", PinLock.newSalt(), hash))
-        // 同 PIN 不同盐哈希不同
-        assertNotEquals(hash, PinLock.hash("2580", PinLock.newSalt()))
     }
 
     // ---------- 节目搜索 ----------

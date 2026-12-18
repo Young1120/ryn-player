@@ -8,7 +8,6 @@ import org.json.JSONObject
  * 经系统文件选择器（SAF）保存/读取。
  * 本地文件导入的订阅会把文件内容一并写入备份，换机恢复后仍可用。
  * 备份含订阅地址，请妥善保管，不要分享给他人。
- * 家长锁 PIN 的 hash/salt 不导出（避免离线破解），恢复后需重新设置 PIN。
  */
 object Backup {
 
@@ -73,8 +72,6 @@ object Backup {
             )
             .put("hiddenChannels", JSONArray(store.loadHiddenChannels().toList()))
             .put("channelSortMode", store.channelSortMode)
-            .put("lockedGroups", JSONArray(store.loadLockedGroups().toList()))
-            .put("lockedChannels", JSONArray(store.loadLockedChannels().toList()))
             .put("recent", JSONArray(recent))
             .put(
                 "reminders", JSONArray().also { arr ->
@@ -98,9 +95,7 @@ object Backup {
                     .put("tvPanelTimeoutSec", store.tvPanelTimeoutSec)
                     .put("tvAspectMode", store.tvAspectMode)
                     .put("autoCheckUpdate", store.autoCheckUpdate)
-                    .put("lockSettings", store.lockSettings)
                     .put("preferSoftwareDecoder", store.preferSoftwareDecoder)
-                    // PIN 的 hash/salt 不导出，恢复后需重新设置 PIN
             )
         return root.toString(2)
     }
@@ -199,8 +194,6 @@ object Backup {
         val favorites = jsonStringList(root.optJSONArray("favorites")).toSet()
         val favoriteOrder = jsonStringList(root.optJSONArray("favoriteOrder"))
         val hidden = jsonStringList(root.optJSONArray("hiddenChannels")).toSet()
-        val lockedGroups = jsonStringList(root.optJSONArray("lockedGroups")).toSet()
-        val lockedChannels = jsonStringList(root.optJSONArray("lockedChannels")).toSet()
         val recent = jsonStringList(root.optJSONArray("recent"))
         val preferredLines = jsonStringMap(root.optJSONObject("preferredLines"))
         val trackPrefs = jsonStringMap(root.optJSONObject("trackPrefs"))
@@ -226,15 +219,13 @@ object Backup {
         val oldFavoriteOrder = store.loadFavoriteOrder()
         val oldHidden = store.loadHiddenChannels()
         val oldSortMode = store.channelSortMode
-        val oldLockedGroups = store.loadLockedGroups()
-        val oldLockedChannels = store.loadLockedChannels()
         val oldRecent = store.loadRecent()
         val oldPreferred = store.loadPreferredLines()
         val oldTrackPrefs = store.loadTrackPrefs()
         val oldReminders = store.loadReminders()
         val oldSettings = listOf(
             store.autoSwitchLine, store.startLastChannel, store.autoCheckUpdate,
-            store.lockSettings, store.preferSoftwareDecoder
+            store.preferSoftwareDecoder
         )
         val oldPanelTimeout = store.tvPanelTimeoutSec
         val oldAspectMode = store.tvAspectMode
@@ -270,8 +261,6 @@ object Backup {
             store.saveFavoriteOrder(favoriteOrder)
             store.saveHiddenChannels(hidden)
             store.channelSortMode = root.optInt("channelSortMode", 0)
-            store.saveLockedGroups(lockedGroups)
-            store.saveLockedChannels(lockedChannels)
             store.saveRecent(recent)
             store.savePreferredLines(preferredLines)
             store.saveTrackPrefs(trackPrefs)
@@ -281,12 +270,10 @@ object Backup {
                 store.tvPanelTimeoutSec = s.optInt("tvPanelTimeoutSec", 15)
                 store.tvAspectMode = s.optInt("tvAspectMode", 0)
                 store.autoCheckUpdate = s.optBoolean("autoCheckUpdate", false)
-                store.lockSettings = s.optBoolean("lockSettings", false)
                 // 旧备份无此字段时保留本机现值，不误改解码方式
                 if (s.has("preferSoftwareDecoder")) {
                     store.preferSoftwareDecoder = s.optBoolean("preferSoftwareDecoder", false)
                 }
-                // PIN 不在备份内，不触碰现有 pin_salt/pin_hash
             }
             // 预约提醒：备份带了才覆盖恢复（旧备份无此字段保留本机预约）
             if (reminders != null) store.saveReminders(reminders)
@@ -302,8 +289,6 @@ object Backup {
                 store.saveFavoriteOrder(oldFavoriteOrder)
                 store.saveHiddenChannels(oldHidden)
                 store.channelSortMode = oldSortMode
-                store.saveLockedGroups(oldLockedGroups)
-                store.saveLockedChannels(oldLockedChannels)
                 store.saveRecent(oldRecent)
                 store.savePreferredLines(oldPreferred)
                 store.saveTrackPrefs(oldTrackPrefs)
@@ -311,8 +296,7 @@ object Backup {
                 store.autoSwitchLine = oldSettings[0]
                 store.startLastChannel = oldSettings[1]
                 store.autoCheckUpdate = oldSettings[2]
-                store.lockSettings = oldSettings[3]
-                store.preferSoftwareDecoder = oldSettings[4]
+                store.preferSoftwareDecoder = oldSettings[3]
                 store.tvPanelTimeoutSec = oldPanelTimeout
                 store.tvAspectMode = oldAspectMode
             }

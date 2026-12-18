@@ -51,10 +51,7 @@ class MainActivity : ComponentActivity() {
     /** 打开文件选择器/分享面板时置 true，本次离开不进画中画 */
     var suppressPip: Boolean = false
 
-    /** 外跳标记入口：设置页 suppressPip() 调用，见 AppState.markExternalUiOpened */
-    fun markExternalUiOpened() { appState?.markExternalUiOpened() }
-
-    /** 覆盖层（PIN/设置/搜索/弹窗）是否打开：TV/Phone UI 登记；
+    /** 覆盖层（设置/搜索/弹窗）是否打开：TV/Phone UI 登记；
      * 媒体键换台前先查它，覆盖层打开时不换台（焦点交给弹窗内的控件） */
     var overlayOpenProvider: (() -> Boolean)? = null
 
@@ -110,10 +107,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // 外跳（文件选择器/分享/浏览器）退后台：标记本次离开不计家长锁重锁计时
-        if (suppressPip) appState?.markExternalUiOpened()
-        // 退后台记录时刻（家长锁超时重新上锁用）；画中画小窗仍在看，不计超时
-        appState?.onAppBackground(recordRelockTimer = !isInPictureInPictureMode)
+        // 退后台记录；画中画小窗仍在看
+        appState?.onAppBackground()
         // 退后台暂停（画中画小窗中除外）；TV 同样暂停，不在后台继续出声/耗流量
         if (!isInPictureInPictureMode && isPlayingProvider?.invoke() == true) {
             pausedByBackground = true
@@ -124,12 +119,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         suppressPip = false // 回到前台清标记，下次离开恢复画中画判断
-        // 回前台检查：退后台超 5 分钟家长锁重新上锁（正在播被锁频道会暂停弹 PIN）；
-        // 发生了重新上锁时不自动恢复播放，等用户解锁
-        val relocked = appState?.onAppForeground() ?: false
+        // 回前台检查（恢复前台状态、重启冻结看门狗）
+        appState?.onAppForeground()
         if (pausedByBackground && !isInPictureInPictureMode) {
             pausedByBackground = false
-            if (!relocked) resumeProvider?.invoke()
+            resumeProvider?.invoke()
         }
     }
 
@@ -223,7 +217,7 @@ class MainActivity : ComponentActivity() {
 
     /** 媒体键处理：播放/暂停/停止/上下台/快进快退；返回 true 表示已消费 */
     private fun handleMediaKey(event: KeyEvent): Boolean {
-        // 覆盖层打开时，换台/快进快退键不抢：PIN/设置/搜索/弹窗内的方向键
+        // 覆盖层打开时，换台/快进快退键不抢：设置/搜索/弹窗内的方向键
         // 与确认键应由焦点系统处理，媒体键换台会误切频道
         if (overlayOpenProvider?.invoke() == true && event.keyCode in setOf(
                 KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS,
