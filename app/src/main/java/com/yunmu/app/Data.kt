@@ -1694,7 +1694,14 @@ object Fetcher {
      * allowPrivate=true 时跳过全部校验（手动地址）。注意：解析结果只在校验
      * 瞬间有效，连接层仍可能再次解析，属 TOCTOU 残留风险，已在注释中明示，
      * 彻底防住需连接层按校验过的 IP 直连，本文件不改连接层实现。
+     * 换台时同域名反复 InetAddress.getAllByName 会拖慢起播、弱网下还可能
+     * 超时误判：只缓存“通过”的结论 60 秒，失败（DNS 失败/解析到私有地址）
+     * 一律不缓存，下次换台重新解析。
      */
+    private val targetCheckCache =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private const val TARGET_CHECK_CACHE_TTL_MS = 60_000L
+
     private fun checkTargetPublic(url: String, allowPrivate: Boolean) {
         if (allowPrivate) return
         val trimmed = url.trim()
@@ -1707,11 +1714,17 @@ object Fetcher {
             throw IllegalStateException("地址指向私有网络，已拒绝：$host")
         }
         if (UrlSafety.isLiteralIp(host)) return // 字面 IP 上一步已校验
+        // 同域名 60 秒内已校验通过：跳过重复 DNS 解析，换台不重复做昂贵预检
+        val cachedAt = targetCheckCache[host]
+        if (cachedAt != null &&
+            System.currentTimeMillis() - cachedAt < TARGET_CHECK_CACHE_TTL_MS
+        ) return
         val addresses = runCatching { InetAddress.getAllByName(host) }.getOrNull()
             ?: throw UnknownHostException("DNS 解析失败：$host")
         if (addresses.any { UrlSafety.isPrivateAddress(it) }) {
             throw IllegalStateException("域名解析到私有地址，已拒绝（DNS 重绑定防护）：$host")
         }
+        targetCheckCache[host] = System.currentTimeMillis()
     }
 
     /**

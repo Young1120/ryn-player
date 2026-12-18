@@ -84,8 +84,9 @@ import kotlinx.coroutines.withContext
  */
 class SettingsForm(
     private val store: Store,
-    /** 订阅增删改后回调：立即刷新频道，不用等「保存并刷新」或重启 */
-    private val onSourcesChanged: () -> Unit = {}
+    /** 订阅增删改后回调：立即刷新频道，不用等「保存并刷新」或重启；
+     * 参数为被删/停用的源名，AppState 据此清自动 EPG 与已试线路记录 */
+    private val onSourcesChanged: (Collection<String>) -> Unit = {}
 ) {
     val sources = mutableStateListOf<SourceConfig>().apply { addAll(store.loadSources()) }
     var newName by mutableStateOf("")
@@ -176,7 +177,7 @@ class SettingsForm(
         store.epgAutoEnabled = enabled
         baseEpgAuto = enabled
         message = "正在刷新频道…"
-        onSourcesChanged()
+        onSourcesChanged(emptyList())
     }
 
     /** 按对象定位切换：列表移位/外部变更后不误切到别的源 */
@@ -190,7 +191,7 @@ class SettingsForm(
         sources[index] = sources[index].copy(enabled = enabled)
         persistSources()
         message = "正在刷新频道…"
-        onSourcesChanged()
+        onSourcesChanged(if (enabled) emptyList() else listOf(sources[index].name))
     }
 
     fun toggleSource(index: Int, enabled: Boolean) {
@@ -205,11 +206,15 @@ class SettingsForm(
         }
         val index = sources.indexOf(source)
         if (index < 0) return
-        store.deleteLocalSourceFile(sources[index].url)
+        val removed = sources[index]
+        store.deleteLocalSourceFile(removed.url)
+        // 显式删订阅缓存：只靠 saveSources 的新旧地址差分，清不掉地址仅大小写/
+        // 末尾斜杠不同的同源缓存；这里按被删地址直接删，删完新源不再读到旧内容
+        store.deleteSourceCache(removed.url)
         sources.removeAt(index)
         persistSources()
         message = "已删除，正在刷新频道…"
-        onSourcesChanged()
+        onSourcesChanged(listOf(removed.name))
     }
 
     fun deleteSource(index: Int) {
@@ -237,7 +242,7 @@ class SettingsForm(
         sources += SourceConfig(name.ifBlank { "订阅源 ${sources.size + 1}" }, url.trim())
         persistSources()
         message = "已添加推送的订阅，正在刷新频道…"
-        onSourcesChanged()
+        onSourcesChanged(emptyList())
         return true
     }
 
@@ -259,7 +264,7 @@ class SettingsForm(
         sources += store.importLocalSource(name, content)
         persistSources()
         message = "已从文件导入，正在刷新频道…"
-        onSourcesChanged()
+        onSourcesChanged(emptyList())
         return true
     }
 
@@ -275,7 +280,7 @@ class SettingsForm(
         persistSources()
         newName = ""; newUrl = ""
         message = "已添加，正在刷新频道…"
-        onSourcesChanged()
+        onSourcesChanged(emptyList())
     }
 
     // 文本字段改动标记：退出设置自动保存后据此刷新生效
@@ -340,7 +345,7 @@ class SettingsForm(
             store.globalReferer = globalReferer.trim()
             persistSources()
         }
-        if (notify && textDirty) onSourcesChanged()
+        if (notify && textDirty) onSourcesChanged(emptyList())
         textDirty = false
         // 日常清理孤儿缓存：删源/改地址等路径漏掉的旧缓存（及写缓存残留的 .tmp）
         // 在退出设置/保存并刷新时顺手清掉，只保留现存订阅与 EPG 地址对应的缓存
@@ -917,7 +922,7 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
         contentAlignment = Alignment.Center
     ) {
         Column(
-            Modifier.fillMaxWidth().widthIn(max = if (big) 520.dp else 340.dp)
+            Modifier.fillMaxWidth().widthIn(max = if (big) 440.dp else 320.dp)
                 .clip(RoundedCornerShape(26.dp)).background(Yt.Panel)
                 .border(1.dp, Yt.Outline, RoundedCornerShape(26.dp))
                 .clickable(
@@ -995,7 +1000,7 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
                     pushUrl?.let { url ->
                         QrCodeView(
                             url,
-                            Modifier.size(if (big) 260.dp else 240.dp)
+                            Modifier.size(if (big) 210.dp else 200.dp)
                                 .clip(RoundedCornerShape(16.dp))
                         )
                         Text(url, color = Yt.Accent, fontSize = if (big) 19.sp else 14.sp,
@@ -1378,7 +1383,7 @@ private fun EpgAutoRow(state: AppState, form: SettingsForm, big: Boolean) {
 /** TV 设置：左侧分类导航 + 右侧大字内容，焦点清晰 */
 @Composable
 fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
-    val form = remember { SettingsForm(state.store) { state.onSourcesChanged() } }
+    val form = remember { SettingsForm(state.store) { deleted -> state.onSourcesChanged(deleted) } }
     // 退出设置自动保存文本字段（EPG/UA/Referer），不用记得点「保存并刷新」；
     // saveAll 内先同步外部变更，备份恢复后旧表单不写回覆盖
     DisposableEffect(form) { onDispose { form.saveAll() } }
@@ -1658,7 +1663,7 @@ private fun TvSettingCycleRow(label: String, value: String, onClick: () -> Unit)
 /** 手机设置：表单卡片式 */
 @Composable
 fun PhoneSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
-    val form = remember { SettingsForm(state.store) { state.onSourcesChanged() } }
+    val form = remember { SettingsForm(state.store) { deleted -> state.onSourcesChanged(deleted) } }
     // 退出设置自动保存文本字段（EPG/UA/Referer），切标签/返回都不丢；
     // saveAll 内先同步外部变更，备份恢复后旧表单不写回覆盖
     DisposableEffect(form) { onDispose { form.saveAll() } }

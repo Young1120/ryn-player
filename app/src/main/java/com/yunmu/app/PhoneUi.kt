@@ -1432,26 +1432,27 @@ private fun PhoneChannelList(
     Column(modifier) {
         // 分组 chips 横滚（分组多时可滑），右侧频道数固定不被挤出屏幕
         Row(
-            Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp),
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
           // 分组再多也走 LazyRow，不一次性组合全部 chips
           LazyRow(
             Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(vertical = 2.dp)
           ) {
             items(groups, key = { it }) { g ->
                 val selected = g == group && query.isBlank()
                 YtChip(
                     selected = selected,
                     onClick = { requestGroup(g) },
-                    modifier = Modifier.height(48.dp).padding(horizontal = 15.dp)
+                    modifier = Modifier.height(52.dp).padding(horizontal = 18.dp)
                 ) {
                     Text(
                         g,
                         color = ytChipContentColor(selected),
-                        fontSize = 14.sp,
+                        fontSize = 15.sp,
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
                     )
                 }
@@ -1463,8 +1464,8 @@ private fun PhoneChannelList(
 
         // 工具行：定位 / 排序 / 视图 / 刷新源，四等分一屏放下不横滚不截断
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             ToolChip(PhoneIcons.Locate, "定位", modifier = Modifier.weight(0.85f)) {
@@ -1593,18 +1594,18 @@ private fun ToolChip(
         selected = selected,
         onClick = onClick,
         shape = RoundedCornerShape(19.dp),
-        modifier = modifier.height(48.dp).padding(horizontal = 2.dp)
+        modifier = modifier.height(52.dp).padding(horizontal = 4.dp)
     ) {
         Icon(
             icon, contentDescription = label,
             tint = if (selected) Yt.DarkText else Yt.Accent,
-            modifier = Modifier.size(16.dp)
+            modifier = Modifier.size(18.dp)
         )
-        Spacer(Modifier.width(4.dp))
+        Spacer(Modifier.width(6.dp))
         Text(
             label,
             color = ytChipContentColor(selected),
-            fontSize = 13.sp,
+            fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis, softWrap = false
         )

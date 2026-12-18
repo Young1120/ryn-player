@@ -472,16 +472,29 @@ fun TvApp(state: AppState, activity: MainActivity) {
                     else -> false
                 }
             }
-            // 失败卡/无订阅卡显示时方向键与确认键全部放行焦点系统：
-            // 遥控器可移动到「重试/切换线路/去添加订阅源」并按确认执行，
-            // 不被全局换台/选台逻辑抢走。返回/菜单/频道键仍走全局。
+            // 失败卡显示时方向键不再交给焦点系统：卡上两个按钮的上下是 Cancel，
+            // 遥控器按 ↑/↓/←/→ 换不了台，只能干看着失败卡（真机反馈的根因）。
+            // 改为方向键直接换台（↑/← 上一台，↓/→ 下一台），确认键仍走焦点系统
+            // 点卡上「重试/切换线路」；无订阅卡仍全部放行焦点系统。
             // 注意：这里按当前状态现算，不用组合期的 val 快照（闭包会捕获旧值）。
             val emptyCardVisible = (state.noSources || state.loadFailed) &&
                 state.channels.isEmpty() && !state.loading && !showSettings
             val failureCardVisible = state.playError != null && !showPanel &&
                 !showToolbar && !showSettings && !showDetail && !showExit &&
                 !showTracks && !showGuide && !showCatchupEnded
-            if (emptyCardVisible || failureCardVisible) {
+            if (failureCardVisible) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        state.stepChannel(-1); return@handler true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        state.stepChannel(1); return@handler true
+                    }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_NUMPAD_ENTER -> return@handler false
+                }
+            }
+            if (emptyCardVisible) {
                 when (event.keyCode) {
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
                     KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
@@ -691,7 +704,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                     )
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "方向键移动、确认键点下方按钮重试或切换线路；频道键换台、菜单键进设置。",
+                        "方向键换台、确认键点下方按钮重试或切换线路；频道键换台、菜单键进设置。",
                         color = Yt.TextSub, fontSize = 19.sp
                     )
                     Spacer(Modifier.height(24.dp))

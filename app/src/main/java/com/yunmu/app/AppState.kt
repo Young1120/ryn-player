@@ -196,7 +196,9 @@ class AppState(
         )
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
+                // 起播缓冲 2.5 秒→1.5 秒：首帧更快；最小/最大缓冲不变，
+                // 弱网仍有 15 秒垫底，不为快首帧牺牲抗抖动
+                .setBufferDurationsMs(15_000, 50_000, 1_500, 5_000)
                 .build()
         )
         .setAudioAttributes(
@@ -228,7 +230,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "1.0.0"
+        const val CURRENT_VERSION = "1.0.1"
         /** 启用订阅源上限：超过只加载前 50 个（防误导入海量源拖垮刷新） */
         const val MAX_SOURCES = 50
         /** 节目预约上限 */
@@ -464,6 +466,15 @@ class AppState(
                 else -> ""
             }
         }
+        // 原因链优先于错误码归因：ExoPlayer 把 DNS 失败包成
+        // ERROR_CODE_IO_NETWORK_CONNECTION_FAILED，不拆原因链就只能报
+        // 含糊的“网络连接失败”；DNS 失败 / 超时 / 404 各自明示，互不串味。
+        if (cause.any { it is java.net.UnknownHostException }) {
+            return "DNS 解析失败（域名无法解析，检查网络/DNS）"
+        }
+        if (cause.any { it is java.net.SocketTimeoutException }) {
+            return "连接超时（网络太慢或服务器不可达）"
+        }
         return when (error.errorCode) {
             PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ->
                 "连接超时（网络太慢或服务器不可达）"
@@ -524,9 +535,10 @@ class AppState(
                             isCatchup -> {
                                 // 回看持续缓冲：重连一次，再不行提示（不切直播）
                                 stallJob?.cancel()
+                                val stallEvent = playEvent
                                 stallJob = scope.launch {
                                     delay(AutoSwitchPolicy.STALL_BUFFER_MS)
-                                    if (buffering && canAutoAct() &&
+                                    if (stallEvent == playEvent && buffering && canAutoAct() &&
                                         !reconnectCatchup("回看卡顿")
                                     ) {
                                         catchupStatus = "回看卡顿，可重试或返回直播"
@@ -545,18 +557,20 @@ class AppState(
                                     onStall()
                                 } else {
                                     stallJob?.cancel()
+                                    val stallEvent = playEvent
                                     stallJob = scope.launch {
                                         delay(AutoSwitchPolicy.STALL_BUFFER_MS)
-                                        if (buffering && canAutoAct()) onStall()
+                                        if (stallEvent == playEvent && buffering && canAutoAct()) onStall()
                                     }
                                 }
                             }
                             else -> {
                                 // 关了自动切线也要有超时提示，不让用户对着转圈干等
                                 stallJob?.cancel()
+                                val stallEvent = playEvent
                                 stallJob = scope.launch {
                                     delay(AutoSwitchPolicy.STALL_BUFFER_MS)
-                                    if (buffering && canAutoAct() && !stallNoticeShown) {
+                                    if (stallEvent == playEvent && buffering && canAutoAct() && !stallNoticeShown) {
                                         stallNoticeShown = true
                                         notifySwitch(
                                             "线路卡顿（已关闭自动切换线路，可手动切线路）"
@@ -629,6 +643,15 @@ class AppState(
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            // 迟到错误防护：用户已换台后，旧源的错误回调可能晚到；
+            // 此时播放器当前 mediaItem 已是新频道地址，与旧报错无关，
+            // 不处理——否则会把新频道也打上旧频道的失败卡（换台“不起作用”）
+            val currentUri = runCatching {
+                player.currentMediaItem?.localConfiguration?.uri?.toString()
+            }.getOrNull()
+            if (currentUri != null && currentUri != PlaybackUrls.encodedUrl(currentPlayUrl) &&
+                currentUri != currentPlayUrl
+            ) return
             val host = PlaybackUrls.hostOf(currentPlayUrl)
             val reason = playbackErrorReason(error)
             cancelAutoJobs()
@@ -1401,11 +1424,33 @@ class AppState(
             return
         }
         // 起播前校验播放目标：订阅带来的线路地址只许公网（防 DNS 重绑定/SSRF），
-        // 私有/解析到内网的地址拒绝播放并明示；校验失败不建播放器
+        // 私有/解析到内网的地址拒绝播放并明示。预检失败不直接判死：DNS 解析
+        // 失败最常见，同频道还有未试线路时自动切下一条（走自动切线同一条路，
+        // 不把个别线路的失败当成整频道失败）；单线路才报错。预检是同步调用，
+        // 没有异步任务晚到污染新频道；先取消旧自动任务，防旧起播超时/卡顿
+        // 任务误伤这次换台。
         runCatching { Fetcher.validateTargetUrl(url) }.onFailure { e ->
+            cancelAutoJobs()
             buffering = false
-            playError = "播放失败：${e.message ?: "地址校验未通过"}"
-            notifySwitch("该线路地址被拒绝：${e.message ?: "校验未通过"}")
+            if (!auto) {
+                triedLines.clear()
+                lastStallSwitchAt = 0L
+                behindLiveResyncCount = 0
+            }
+            triedLines += safeLine
+            val reason = if (e is java.net.UnknownHostException) "DNS 解析失败"
+            else e.message ?: "地址校验未通过"
+            if (catchup == null && autoSwitchEnabled && canAutoAct()) {
+                val next = AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
+                if (next != null) {
+                    notifySwitch("线路 ${safeLine + 1} $reason，已自动切换到线路 ${next + 1}")
+                    playUrl(channelIndex, next, ch.lines[next].url, null,
+                        auto = true, keepTried = true)
+                    return
+                }
+            }
+            playError = "播放失败：$reason（服务器 ${PlaybackUrls.hostOf(url)}），可重试或手动切线路"
+            notifySwitch("线路 ${safeLine + 1} $reason")
             return
         }
         catchupProgramme = catchup
@@ -1455,7 +1500,9 @@ class AppState(
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(ua)
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
+            // 死线路连接超时 10 秒→8 秒：起播 fast-fail 已 0 重试，
+            // 连接超时是死线路换台慢的主因，8 秒仍够正常线路建连
+            .setConnectTimeoutMs(8_000)
             .setReadTimeoutMs(15_000)
             .setDefaultRequestProperties(headers)
         // 明确指定格式：无 .m3u8 后缀的 HLS 地址靠后缀推断会误判（真机播放失败主因之一）；
@@ -2010,6 +2057,12 @@ class AppState(
                     val lineIdx = merged[remapped].lines
                         .indexOfFirst { it.url == playingLineUrl }
                     if (lineIdx >= 0) currentLine = lineIdx
+                    else {
+                        // 同名频道还在，但正在播的那条线路 URL 已不在新源里
+                        // （删旧源换新源的典型情况）：别让旧源地址继续播，
+                        // 立即用新源的优选线路重播，否则用户以为还在用已删的源
+                        playChannelAt(remapped)
+                    }
                 }
             }
             if (!refreshNetwork) loading = false
@@ -2101,7 +2154,13 @@ class AppState(
                     currentLine = 0
                 }
             }
-            if (decision.autoplay && decision.index >= 0) {
+            // 同名频道还在但旧线路 URL 已不在新源线路里：立即重播新源优选线路，
+            // 不让已删源的地址继续播（只靠频道名 key 匹配会漏掉这层）
+            val lineGone = decision.index >= 0 && player.currentMediaItem != null &&
+                fresh[decision.index].lines.none { it.url == playingLineUrl }
+            if (lineGone) {
+                playChannelAt(decision.index)
+            } else if (decision.autoplay && decision.index >= 0) {
                 playChannelAt(decision.index)
             }
             if (decision.playingRemoved) {
