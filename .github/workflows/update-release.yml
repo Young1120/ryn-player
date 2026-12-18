@@ -1,0 +1,21 @@
+name: update-release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APKs
+        run: |
+          curl -L -o yunmu-tv-v1.0.4.apk "https://muse.ai/files/1454263031105076/1547008500631238/0fi40mkh9ibc9vtsgre3kbz1/yunmu-tv-v1.0.4-public.apk"
+          curl -L -o yunmu-phone-v1.0.4.apk "https://muse.ai/files/1454263031105076/1202078765502014/9nx0dhbweyb1l7yym65avloe/yunmu-phone-v1.0.4-public.apk"
+          echo "26457ff93e7b2a2c00e673b7e5ed5700ba19b8de9ee28158488ef4d3b3445626  yunmu-tv-v1.0.4.apk" | sha256sum -c -
+          echo "2137fda988b4cbd956b1f8c3ec57f75bdc31abc6aae360d6d089bf86f2ea2fba  yunmu-phone-v1.0.4.apk" | sha256sum -c -
+      - name: Replace release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v1.0.4 yunmu-tv-v1.0.4.apk yunmu-phone-v1.0.4.apk --repo Young1120/yunmu-live --clobber
+          gh release edit v1.0.4 --repo Young1120/yunmu-live --notes "1.0.4 正式版：快捷工具条缩小改浅，右上角日期时间去底色；浮层统一缩小变浅，线路记忆补全；选台频道名取消跑马灯，单行完整显示。TV 版 com.yunmu.tv，手机版 com.yunmu.app，同签名覆盖升级。GPL-3.0，公开版不内置默认源，请自行添加订阅。"
