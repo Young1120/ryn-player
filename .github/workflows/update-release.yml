@@ -1,0 +1,21 @@
+name: update-release
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download APKs
+        run: |
+          curl -L -o yunmu-tv-v1.0.4.apk "https://muse.ai/files/1454263031105076/1181814537568946/wsmx6u7n9555i7naqnbb7jnb/yunmu-tv-v1.0.4-public.apk"
+          curl -L -o yunmu-phone-v1.0.4.apk "https://muse.ai/files/1454263031105076/1195573869648507/kqfk86l4b0lmx503nl725t7i/yunmu-phone-v1.0.4-public.apk"
+          echo "23349c5e22171f76aed368d8d60a383083b0711135142c2de0d3c31e45761c93  yunmu-tv-v1.0.4.apk" | sha256sum -c -
+          echo "9d71e78c0308e5d8309b4ba6cf9b4db808fb648eae840b223527fce32cf327d7  yunmu-phone-v1.0.4.apk" | sha256sum -c -
+      - name: Replace release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload v1.0.4 yunmu-tv-v1.0.4.apk yunmu-phone-v1.0.4.apk --repo Young1120/yunmu-live --clobber
+          gh release edit v1.0.4 --repo Young1120/yunmu-live --notes "1.0.4 正式版：快捷工具条缩小改浅，右上角日期时间去底色；浮层统一缩小变浅，线路记忆补全；选台频道名取消跑马灯，单行完整显示；解码优化（解码失败自动换解码器试播、DNS 误报归因分清、失败卡加选台入口、换台立即清旧画面、DNS 预热提速）；手机全屏选台改约 85% 黑半透明底；MP2 接 FFmpeg 软解（只开 mp3 解码器，设备解码优先、软解兜底），MP2 线直接出声。TV 版 com.yunmu.tv，手机版 com.yunmu.app，同签名覆盖升级。GPL-3.0，公开版不内置默认源，请自行添加订阅。"
