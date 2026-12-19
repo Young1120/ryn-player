@@ -47,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -1438,8 +1439,26 @@ private fun TvExitDialog(onExit: () -> Unit, onCancel: () -> Unit) {
                     onClick = onCancel,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.focusRequester(cancelFocus)
+                        .focusProperties {
+                            // 弹窗不是 Dialog、只是 Box 覆盖层：背后无订阅卡的
+                            // 按钮仍在组合里可聚焦，左/上/下不拦会逃到背后
+                            // （无订阅时按 ← 确认会打开设置，退出弹窗还开着）；
+                            // 右留给「退出」按钮
+                            left = FocusRequester.Cancel
+                            up = FocusRequester.Cancel
+                            down = FocusRequester.Cancel
+                        }
                 ) { Text("继续观看", fontSize = 17.sp, fontWeight = FontWeight.Bold) }
-                YtSecondaryButton(onClick = onExit, shape = RoundedCornerShape(14.dp)) {
+                YtSecondaryButton(
+                    onClick = onExit,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.focusProperties {
+                        // 右/上/下不逃逸到背后，左回「继续观看」
+                        right = FocusRequester.Cancel
+                        up = FocusRequester.Cancel
+                        down = FocusRequester.Cancel
+                    }
+                ) {
                     Text("退出", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                 }
             }
@@ -1751,6 +1770,18 @@ private fun TvPlaybackToolbar(
                                 )
                             }
                         })
+                        // 删除当前频道：点即删，不弹二次确认；删后自动切下一台，
+                        // 弹窗随之关闭（正在播的已经不是这个频道了）。
+                        // 误删在选台「已删除」分组点一下恢复。
+                        if (channel != null) {
+                            add(Triple(Icons.Filled.Delete, "删除当前频道") {
+                                channel.let { ch ->
+                                    state.deleteChannel(ch)
+                                    onMoreChange(false)
+                                    onToast("已删除 ${ch.name}，可在选台「已删除」分组恢复")
+                                }
+                            })
+                        }
                         if (channel != null && state.isFavorite(channel)) {
                             add(Triple(Icons.Filled.KeyboardArrowUp, "收藏上移") {
                                 state.moveFavorite(channel, -1)
@@ -1834,7 +1865,10 @@ private fun TvChannelPanel(
     dialogCloseTick: Int = 0,
     onDialogOpenChange: (Boolean) -> Unit = {}
 ) {
-    val groups = remember(state.channels, state.hiddenChannels.toList()) { state.groups() }
+    val groups = remember(
+        state.channels, state.hiddenChannels.toList(),
+        state.deletedChannels.toList()
+    ) { state.groups() }
     // 分组/搜索词/焦点频道 rememberSaveable：配置变化后恢复选台位置
     var selectedGroup by rememberSaveable { mutableStateOf("全部") }
     var query by rememberSaveable { mutableStateOf("") }
@@ -1855,7 +1889,8 @@ private fun TvChannelPanel(
     val visible = remember(
         state.channels, selectedGroup, query,
         state.favorites.toList(), state.recent.toList(),
-        state.hiddenChannels.toList(), state.channelSortMode
+        state.hiddenChannels.toList(), state.deletedChannels.toList(),
+        state.channelSortMode
     ) {
         state.visibleChannels(selectedGroup, query)
     }
@@ -2124,7 +2159,15 @@ private fun TvChannelPanel(
                                             }
                                         },
                                         onFocused = { focusedIndex = idx; onInteraction() },
-                                        onPlay = { onPlay(idx) }
+                                        onPlay = {
+                                            // 「已删除」分组点频道是显式恢复：先恢复再播；
+                                            // 其他入口点已删除频道会被 playChannelAt 直接拒绝
+                                            if (selectedGroup == "已删除") {
+                                                state.restoreDeleted(ch)
+                                                onToast("已恢复频道 ${ch.name}")
+                                            }
+                                            onPlay(idx)
+                                        }
                                     )
                                 }
                             }
@@ -2657,7 +2700,10 @@ private fun TvEpgGuide(
             }
         }
     }
-    val channels = remember(state.channels, state.hiddenChannels.toList(), state.channelSortMode) {
+    val channels = remember(
+        state.channels, state.hiddenChannels.toList(),
+        state.deletedChannels.toList(), state.channelSortMode
+    ) {
         state.visibleChannels("全部")
     }
     val density = LocalDensity.current

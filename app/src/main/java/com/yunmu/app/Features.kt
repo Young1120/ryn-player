@@ -360,6 +360,68 @@ object UpdateCheck {
             }
 }
 
+/**
+ * 自用版上游源补加计划（纯逻辑，可单测）：
+ * 订阅地址归一化口径的唯一实现（AppState.normalizeSourceUrl 直接委托
+ * 这里，两处共用一份 java.net.URI 实现，不能再各写一份漂移——
+ * 旧的手写版会把 query 尾斜杠也剥掉，与 AppState 版对不上）。
+ * 规则：已在订阅里的不补；用户亲手删掉的（在 removed 里）不补；
+ * 其余缺失的上游源逐个走订阅预检，通过的才入库。
+ */
+object UpstreamSourcePlan {
+    fun normalize(url: String): String {
+        // 用 java.net.URI 而不用 android.net.Uri：后者在单元测试里是桩，
+        // parse 后取不到 scheme/host，归一化会退回小写原串、尾斜杠剥不掉。
+        // 口径与 AppState.normalizeSourceUrl 同款：只剥 path 尾斜杠，query 原样保留。
+        val trimmed = url.trim()
+        val uri = runCatching { java.net.URI(trimmed) }.getOrNull()
+            ?: return trimmed.lowercase()
+        val scheme = uri.scheme?.lowercase() ?: return trimmed.lowercase()
+        val host = uri.host?.lowercase() ?: return trimmed.lowercase()
+        val port = if (uri.port > 0) ":${uri.port}" else ""
+        val path = uri.path.orEmpty().trimEnd('/')
+        val query = uri.query?.let { "?$it" } ?: ""
+        return "$scheme://$host$port$path$query"
+    }
+
+    /** 缺失且未被用户删掉的上游源（名称 to 地址），按清单顺序返回 */
+    fun toAdd(
+        upstream: List<Pair<String, String>>,
+        existingNormalized: Set<String>,
+        removedNormalized: Set<String>
+    ): List<Pair<String, String>> = upstream.filter { (_, url) ->
+        val n = normalize(url)
+        n !in existingNormalized && n !in removedNormalized
+    }
+
+    /** 曾入库、现在订阅里找不到了：视为用户在设置里亲手删掉，不再补加 */
+    fun removedByUser(
+        addedNormalized: Set<String>,
+        existingNormalized: Set<String>
+    ): Set<String> = addedNormalized - existingNormalized
+
+    /**
+     * 已在订阅表里的上游源（归一化地址）：调用方应把它们记入 added——
+     * 升级用户可能早已手动加过这些源，从没经过入库、added 里没有；
+     * 不补记的话，用户以后删掉其中一个会被当成“缺失”重新补加，删源复活。
+     */
+    fun alreadyPresent(
+        upstream: List<Pair<String, String>>,
+        existingNormalized: Set<String>
+    ): Set<String> = upstream.map { normalize(it.second) }
+        .filter { it in existingNormalized }.toSet()
+}
+
+/**
+ * 删台后下一台选择（纯逻辑，可单测）：在“全部”可见顺序（全局下标升序）
+ * 里取被删台之后的第一台，没有之后了就回到第一台；一台都不剩返回 null。
+ */
+object ChannelDeletePolicy {
+    fun nextIndex(orderedVisibleIndices: List<Int>, deletedIndex: Int): Int? =
+        orderedVisibleIndices.firstOrNull { it > deletedIndex }
+            ?: orderedVisibleIndices.firstOrNull()
+}
+
 /** 订阅刷新后当前播放频道的处置决策（纯逻辑，可单测） */
 object RefreshPolicy {
     data class Decision(

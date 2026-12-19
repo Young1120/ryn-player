@@ -100,7 +100,8 @@ object LoadErrorPolicy {
     /** 播放中分片刷新最大重试次数 */
     const val IN_PLAY_MAX_RETRIES = 3
 
-    /** 播放中重试基础延迟 1 秒，指数退避 */
+    /** 播放中重试基础延迟 1 秒，指数退避（Loader 侧 errorCount 从 1 计，
+     * 首错实际延迟 2 秒，见 retryDelayMsFor） */
     const val IN_PLAY_BASE_DELAY_MS = 1_000L
 
     /** 播放中重试延迟封顶 5 秒 */
@@ -111,8 +112,11 @@ object LoadErrorPolicy {
         if (hasBeenReady) IN_PLAY_MAX_RETRIES else STARTUP_MAX_RETRIES
 
     /**
-     * 第 errorCount 次失败后的重试延迟：起播 0（不重试）；
-     * 播放中 1s/2s/4s 指数退避、封顶 5s。errorCount 从 0 计。
+     * 第 errorCount 次失败后的重试延迟：起播 0（不重试，配合
+     * getMinimumLoadableRetryCount=0 首错即致命）；
+     * 播放中 2s/4s/5s 指数退避、封顶 5s——注意 Loader 侧 errorCount
+     * 从 1 计（首错即 1），所以首次延迟是 2 秒不是 1 秒；
+     * 次数上限由 maxRetries 单独管（3 次），这里只算延迟。
      */
     fun retryDelayMsFor(errorCount: Int, hasBeenReady: Boolean): Long {
         if (!hasBeenReady) return 0L

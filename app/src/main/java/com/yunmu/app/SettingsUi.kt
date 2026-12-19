@@ -109,6 +109,13 @@ class SettingsForm(
     companion object {
         /** 订阅源数量上限：所有添加入口（手动/扫码/文件）统一校验 */
         const val MAX_SOURCES = 50
+        // 持久化字段限长（SharedPreferences 里无上限，超长粘贴会把整库 JSON
+        // 撑大、列表行撑爆；三路添加入口与三个文本字段统一在这里收口）：
+        // 订阅名 50 字（与扫码表单 maxlength=50 同口径）、订阅/EPG/Referer
+        // 地址 2048 字符（与 PushServer 服务端上限同口径）、UA 512 字符
+        const val MAX_NAME_LENGTH = 50
+        const val MAX_URL_LENGTH = 2048
+        const val MAX_UA_LENGTH = 512
     }
 
     fun persistSources() {
@@ -260,7 +267,14 @@ class SettingsForm(
         if (checkingSource) return false
         syncExternalChanges()
         checkAddable(url)?.let { message = it; return false }
-        val displayName = name.ifBlank { "订阅源 ${sources.size + 1}" }
+        // 服务端已拦 2048，这里再拦一道：改了服务端上限也不至于把超长地址写进库
+        if (url.trim().length > MAX_URL_LENGTH) {
+            message = "订阅地址过长（超过 $MAX_URL_LENGTH 字符），未添加。"
+            return false
+        }
+        // 扫码表单 maxlength=50 只是浏览器侧限制，POST 可绕过：服务端未拦
+        // 时超长名会原样进订阅库，这里按同一口径截断
+        val displayName = name.ifBlank { "订阅源 ${sources.size + 1}" }.take(MAX_NAME_LENGTH)
         checkingSource = true
         message = "正在检查订阅源：拉取并抽测线路，请稍候…"
         // 协程取消也复位 checkingSource，不让按钮永久禁用
@@ -296,12 +310,15 @@ class SettingsForm(
             message = "订阅源已达上限 $MAX_SOURCES 个，请先删除不用的再添加。"
             return false
         }
+        // 文件名可任意长：先截断再判重，否则两个仅 50 字后不同的同名文件
+        // 会绕过判重、入库后撞成同一个显示名
+        val cappedName = name.take(MAX_NAME_LENGTH)
         // 本地源地址是内部路径无法按 URL 去重，按名称判重并提示
         val dup = sources.firstOrNull {
-            it.url.startsWith(Store.LOCAL_PREFIX) && it.name == name
+            it.url.startsWith(Store.LOCAL_PREFIX) && it.name == cappedName
         }
         if (dup != null) {
-            message = "已有同名本地订阅「$name」，未重复导入；如需更新请先删除旧的。"
+            message = "已有同名本地订阅「$cappedName」，未重复导入；如需更新请先删除旧的。"
             return false
         }
         checkingSource = true
@@ -318,9 +335,9 @@ class SettingsForm(
                 false
             }
             is SourceCheckResult.Ok -> {
-                sources += store.importLocalSource(name, content)
+                sources += store.importLocalSource(cappedName, content)
                 persistSources()
-                message = "已从文件导入「$name」，${result.describe()}，正在刷新频道…"
+                message = "已从文件导入「$cappedName」，${result.describe()}，正在刷新频道…"
                 onSourcesChanged(emptyList())
                 true
             }
@@ -341,8 +358,14 @@ class SettingsForm(
             message = "地址需以 http:// 或 https:// 开头。"
             return false
         }
+        // 手动粘贴无长度限制：超长地址先拦，不发预检也不入库
+        if (url.length > MAX_URL_LENGTH) {
+            message = "地址过长（超过 $MAX_URL_LENGTH 字符），未添加。"
+            return false
+        }
         checkAddable(url)?.let { message = it; return false }
         val displayName = newName.trim().ifBlank { "订阅源 ${sources.size + 1}" }
+            .take(MAX_NAME_LENGTH)
         checkingSource = true
         message = "正在检查订阅源：拉取并抽测线路，请稍候…"
         // 协程取消也复位 checkingSource，不让按钮永久禁用
@@ -378,15 +401,17 @@ class SettingsForm(
             message = "节目单地址已被外部更新，已重新同步。"
             return
         }
-        if (value != epgUrl) textDirty = true
+        // 文本框无 maxLength：超长粘贴直接进 SharedPreferences，这里截断
+        val input = value.take(MAX_URL_LENGTH)
+        if (input != epgUrl) textDirty = true
         // 改节目单地址时清旧地址的缓存：旧缓存以旧地址为 key，
         // 不清会一直占着 files/cache，变成孤儿缓存
         val oldUrl = store.epgUrl.trim()
-        val newUrl = value.trim()
+        val newUrl = input.trim()
         if (oldUrl.isNotBlank() && oldUrl != newUrl) {
             runCatching { store.deleteCache("epg:$oldUrl") }
         }
-        epgUrl = value
+        epgUrl = input
         store.epgUrl = newUrl
         baseEpgUrl = store.epgUrl
     }
@@ -398,8 +423,10 @@ class SettingsForm(
             return
         }
         if (value != globalUa) textDirty = true
-        globalUa = value
-        store.globalUserAgent = value.trim().ifBlank { Store.DEFAULT_UA }
+        // 文本框无 maxLength：超长 UA 直接进 SharedPreferences，这里截断
+        val input = value.take(MAX_UA_LENGTH)
+        globalUa = input
+        store.globalUserAgent = input.trim().ifBlank { Store.DEFAULT_UA }
         baseUa = store.globalUserAgent
     }
 
@@ -410,8 +437,10 @@ class SettingsForm(
             return
         }
         if (value != globalReferer) textDirty = true
-        globalReferer = value
-        store.globalReferer = value.trim()
+        // 文本框无 maxLength：超长 Referer 直接进 SharedPreferences，这里截断
+        val input = value.take(MAX_URL_LENGTH)
+        globalReferer = input
+        store.globalReferer = input.trim()
         baseReferer = store.globalReferer
     }
 

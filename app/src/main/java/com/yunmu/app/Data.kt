@@ -1235,6 +1235,32 @@ class Store(context: Context) {
         get() = prefs.getBoolean("default_source_seeded", false)
         set(v) = prefs.edit().putBoolean("default_source_seeded", v).apply()
 
+    /**
+     * 离线兜底本地源是否已播种过（新标志，与 defaultSourceSeeded 分开）：
+     * 旧标志在老版本里“已有任意订阅时”就记 true，升级用户基本都已是 true，
+     * 拿它当兜底标志会让“删光订阅且上游全挂”的升级用户永远播种不到离线源。
+     * 新标志只在真正播种成功时才记 true；有订阅时不播种也不记标志，
+     * 以后删光订阅了还能兜底；播种过的本地源被用户删掉后不再重种。
+     */
+    var defaultFallbackSeeded: Boolean
+        get() = prefs.getBoolean("default_fallback_seeded", false)
+        set(v) = prefs.edit().putBoolean("default_fallback_seeded", v).apply()
+
+    /**
+     * 自用版上游源入库记录（归一化地址集合）：
+     * upstreamAddedUrls=已通过预检入库的上游源；upstreamRemovedUrls=用户在
+     * 设置里亲手删掉的上游源。启动补加时只补“既没入库、也没被用户删掉”的，
+     * 删掉的源不再复活；曾入库、现在订阅里找不到了，视为用户删除，记入
+     * removed（AppState.ensureUpstreamSources 里判定）。
+     */
+    var upstreamAddedUrls: Set<String>
+        get() = loadStringSet("upstream_added_urls")
+        set(v) = saveStringSet("upstream_added_urls", v)
+
+    var upstreamRemovedUrls: Set<String>
+        get() = loadStringSet("upstream_removed_urls")
+        set(v) = saveStringSet("upstream_removed_urls", v)
+
     /** 是否自动采用订阅 m3u 头 x-tvg-url/url-tvg 的 EPG 地址（默认开） */
     var epgAutoEnabled: Boolean
         get() = prefs.getBoolean("epg_auto_enabled", true)
@@ -1481,6 +1507,16 @@ class Store(context: Context) {
     fun loadHiddenChannels(): MutableSet<String> = loadStringSet("hidden_channels")
 
     fun saveHiddenChannels(value: Set<String>) = saveStringSet("hidden_channels", value)
+
+    /**
+     * 删除频道（频道 key 集合）：与隐藏分开记。删除是彻底移除——
+     * 各列表/搜索默认不显示，只在「已删除」分组可见、可恢复；
+     * 刷新上游源后也不复活（频道 key 不变，刷新只是重新合并同名频道，
+     * key 仍在集合里就继续过滤）。备份/恢复与隐藏同款处理。
+     */
+    fun loadDeletedChannels(): MutableSet<String> = loadStringSet("deleted_channels")
+
+    fun saveDeletedChannels(value: Set<String>) = saveStringSet("deleted_channels", value)
 
     /** 收藏顺序（频道 key 数组，靠前者排在收藏列表前面） */
     fun loadFavoriteOrder(): MutableList<String> {
@@ -1840,7 +1876,12 @@ object SourcePrecheck {
                     requestMethod = method
                     connectTimeout = PROBE_TIMEOUT_MS
                     readTimeout = PROBE_TIMEOUT_MS
-                    instanceFollowRedirects = true
+                    // 不跟随重定向：重定向目标不经过 validateTargetUrl，
+                    // 恶意订阅可借 302 把抽测请求打到内网地址（SSRF）；
+                    // 3xx 本身已算通（isOkHttpStatus 含 200..399），
+                    // 不跟随也不影响“线路可达”的判定，真正播放入口
+                    // Fetcher.fetchOnce 是手动逐跳校验后才跟随的。
+                    instanceFollowRedirects = false
                     setRequestProperty("User-Agent", "YunMuLive/1.0")
                     if (method == "GET") setRequestProperty("Range", "bytes=0-0")
                 }
@@ -1870,7 +1911,14 @@ object SourcePrecheck {
             return SourceCheckResult.Failed("拉取订阅失败：${FetchErrors.describe(e)}")
         }
         val cached = runCatching { withContext(Dispatchers.IO) { store.readCache(url) } }.getOrNull()
-        return checkText(text, store, cachedText = cached)
+        val result = checkText(text, store, cachedText = cached)
+        // 预检通过就把刚拉到的全文写进订阅缓存：入库后 refresh() 先从缓存出频道，
+        // 不用等网络再拉一次才有画面（refresh 仍会联网拉一次拿更新，只是不卡首屏）。
+        // 写缓存自带内容校验（writeCache 防毒化），格式有问题的文本不会覆盖好缓存
+        if (result is SourceCheckResult.Ok) {
+            runCatching { withContext(Dispatchers.IO) { store.writeCache(url, text) } }
+        }
+        return result
     }
 
     /** 本地文件订阅预检：内容已在手里，只做格式/条数 → 抽测（无缓存可比对） */

@@ -193,7 +193,7 @@ class PushServer(
                     respond(200, formPage(token, error = null))
                     false
                 }
-                method == "POST" && path.startsWith("/add") -> {
+                method == "POST" && (path == "/add" || path.startsWith("/add?")) -> {
                     if (contentLength !in 1..8192) {
                         respond(400, formPage(token, "内容太长，请检查订阅地址。"))
                         return false
@@ -232,7 +232,12 @@ class PushServer(
                     }
                     val name = fields["name"]?.trim().orEmpty()
                     val subUrl = fields["url"]?.trim().orEmpty()
-                    if (!(subUrl.startsWith("http://") || subUrl.startsWith("https://")) ||
+                    // 表单 maxlength=50 只是浏览器侧限制，POST 可绕过：
+                    // 超长名直接 400，不让它进订阅库（入库侧另有同口径截断）
+                    if (name.length > 50) {
+                        respond(400, formPage(token, "订阅名称过长，请控制在 50 字以内。"))
+                        false
+                    } else if (!(subUrl.startsWith("http://") || subUrl.startsWith("https://")) ||
                         subUrl.length > 2048
                     ) {
                         respond(400, formPage(token, "订阅地址需以 http:// 或 https:// 开头。"))

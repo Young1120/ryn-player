@@ -266,4 +266,79 @@ class FeaturesTest {
         assertFalse(d.autoplay)
         assertTrue(d.playingRemoved)
     }
+
+    // ---------- 自用版上游源补加 UpstreamSourcePlan ----------
+
+    private fun upstreamSample() = listOf(
+        "vbskycn iptv4" to "https://live.zbds.top/tv/iptv4.m3u",
+        "best-fan 全量" to "https://cdn.jsdelivr.net/gh/best-fan/iptv-sources@main/cn_all_status.m3u8",
+        "CNTV-V4" to "https://peterhchina.github.io/iptv/CNTV-V4.m3u"
+    )
+
+    @Test
+    fun upstreamToAddSkipsExistingAndRemoved() {
+        val toAdd = UpstreamSourcePlan.toAdd(
+            upstreamSample(),
+            existingNormalized = setOf("https://live.zbds.top/tv/iptv4.m3u"),
+            removedNormalized = setOf("https://peterhchina.github.io/iptv/CNTV-V4.m3u")
+        )
+        // 已在订阅里的不补；用户删掉的不补；只补剩下的那一个
+        assertEquals(1, toAdd.size)
+        assertEquals("best-fan 全量", toAdd[0].first)
+    }
+
+    @Test
+    fun upstreamNormalizeIgnoresCaseAndTrailingSlash() {
+        assertEquals(
+            "https://live.zbds.top/tv/iptv4.m3u",
+            UpstreamSourcePlan.normalize("HTTPS://LIVE.ZBDS.TOP/tv/iptv4.m3u/")
+        )
+    }
+
+    @Test
+    fun upstreamNormalizeKeepsQueryTrailingSlash() {
+        // 与 AppState.normalizeSourceUrl 同款：只剥 path 尾斜杠，query 原样保留；
+        // 旧的手写版会把 query 尾的斜杠也剥掉，两处对不上
+        assertEquals(
+            "https://example.com/x.m3u?a=b/",
+            UpstreamSourcePlan.normalize("https://example.com/x.m3u?a=b/")
+        )
+    }
+
+    @Test
+    fun upstreamRemovedByUserIsAddedMinusExisting() {
+        val removed = UpstreamSourcePlan.removedByUser(
+            addedNormalized = setOf("https://a.example/x.m3u", "https://b.example/y.m3u"),
+            existingNormalized = setOf("https://a.example/x.m3u")
+        )
+        assertEquals(setOf("https://b.example/y.m3u"), removed)
+    }
+
+    @Test
+    fun upstreamAlreadyPresentOnlyCountsInTable() {
+        // 升级用户手动加过的上游源（已在订阅表里）要补记入 added，
+        // 否则以后删掉会被当成缺失重新补加；不在表里的不算
+        val present = UpstreamSourcePlan.alreadyPresent(
+            upstreamSample(),
+            existingNormalized = setOf("https://live.zbds.top/tv/iptv4.m3u")
+        )
+        assertEquals(setOf("https://live.zbds.top/tv/iptv4.m3u"), present)
+    }
+
+    // ---------- 删除频道 ChannelDeletePolicy ----------
+
+    @Test
+    fun deletePlayingChannelGoesToNext() {
+        assertEquals(3, ChannelDeletePolicy.nextIndex(listOf(0, 1, 3, 5), 1))
+    }
+
+    @Test
+    fun deleteLastChannelWrapsToFirst() {
+        assertEquals(0, ChannelDeletePolicy.nextIndex(listOf(0, 2, 4), 4))
+    }
+
+    @Test
+    fun deleteOnlyChannelReturnsNull() {
+        assertNull(ChannelDeletePolicy.nextIndex(emptyList(), 0))
+    }
 }

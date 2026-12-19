@@ -1390,7 +1390,8 @@ private fun PhoneChannelList(
     darkPanel: Boolean = false
 ) {
     // chips 只留分组：收藏/最近统一在「收藏」标签页，不重复入口（已隐藏分组保留）
-    val groups = remember(state.channels, state.hiddenChannels.toList()) {
+    val groups = remember(state.channels, state.hiddenChannels.toList(),
+        state.deletedChannels.toList()) {
         state.groups().filter { it != "收藏" && it != "最近" }
     }
     var gridView by rememberSaveable { mutableStateOf(false) }
@@ -1407,7 +1408,8 @@ private fun PhoneChannelList(
     val visible = remember(
         state.channels, group, debouncedQuery,
         state.favorites.toList(), state.recent.toList(),
-        state.hiddenChannels.toList(), state.channelSortMode
+        state.hiddenChannels.toList(), state.deletedChannels.toList(),
+        state.channelSortMode
     ) {
         state.visibleChannels(group, debouncedQuery)
     }
@@ -1558,7 +1560,10 @@ private fun PhoneChannelList(
                     "例如 https://example.com/iptv.m3u，保存后即可观看。",
                 actionLabel = "去添加订阅源",
                 onAction = onOpenSettings,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                // 全屏选台是 85% 黑半透明底：空态标题/说明必须走深底白字，
+                // 不传 dark 时手机浅色深棕字在黑底上看不见
+                dark = darkPanel
             )
             state.loadFailed && state.channels.isEmpty() -> EmptyState(
                 icon = Icons.Filled.Warning,
@@ -1566,7 +1571,8 @@ private fun PhoneChannelList(
                 message = state.status,
                 actionLabel = "重试",
                 onAction = { state.refresh() },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                dark = darkPanel
             )
             visible.isEmpty() -> EmptyState(
                 icon = Icons.Filled.Search,
@@ -1581,7 +1587,8 @@ private fun PhoneChannelList(
                     group == "收藏" -> "点频道行右侧的星标，或长按频道选「收藏」。"
                     else -> "可以在设置里添加更多订阅源。"
                 },
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier.fillMaxSize(),
+                dark = darkPanel
             )
             gridView -> LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
@@ -1592,7 +1599,15 @@ private fun PhoneChannelList(
                 modifier = Modifier.weight(1f)
             ) {
                 gridItems(visible, key = { it.second.key + "#" + it.first }) { (index, channel) ->
-                    PhoneChannelCard(state, index, channel, onToast, dark = darkPanel) { onPlay(index) }
+                    PhoneChannelCard(state, index, channel, onToast, dark = darkPanel) {
+                        // 「已删除」分组点频道是显式恢复：先恢复再播；
+                        // 其他分组点不到已删除频道（playChannelAt 会直接拒绝）
+                        if (group == "已删除") {
+                            state.restoreDeleted(channel)
+                            onToast("已恢复频道 ${channel.name}")
+                        }
+                        onPlay(index)
+                    }
                 }
             }
             else -> LazyColumn(
@@ -1606,8 +1621,16 @@ private fun PhoneChannelList(
                     PhoneChannelRow(
                         state, index, channel, onToast,
                         inHiddenGroup = group == "已隐藏" && query.isBlank(),
+                        inDeletedGroup = group == "已删除" && query.isBlank(),
                         dark = darkPanel
-                    ) { onPlay(index) }
+                    ) {
+                        // 「已删除」分组点频道是显式恢复：先恢复再播
+                        if (group == "已删除") {
+                            state.restoreDeleted(channel)
+                            onToast("已恢复频道 ${channel.name}")
+                        }
+                        onPlay(index)
+                    }
                 }
             }
         }
@@ -1745,6 +1768,7 @@ private fun PhoneChannelRow(
     channel: Channel,
     onToast: (String) -> Unit = {},
     inHiddenGroup: Boolean = false,
+    inDeletedGroup: Boolean = false,
     // 半透明深底时传 true：行改白 8% 半透明底 + 浅色字，正在播橙底 + 橙描边
     dark: Boolean = false,
     onPlay: () -> Unit
@@ -1865,6 +1889,26 @@ private fun PhoneChannelRow(
                 Icon(Icons.Filled.Check, contentDescription = null,
                     tint = Yt.Accent, modifier = Modifier.size(15.dp))
                 Text("恢复显示", color = Yt.Accent, fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold)
+            }
+        }
+        if (inDeletedGroup) {
+            // 「已删除」分组行内快捷恢复：点一下回列表，不用进长按菜单
+            Spacer(Modifier.width(8.dp))
+            Row(
+                Modifier.clip(RoundedCornerShape(10.dp))
+                    .background(Color.Transparent)
+                    .clickable {
+                        state.restoreDeleted(channel)
+                        onToast("已恢复频道 ${channel.name}")
+                    }
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(Icons.Filled.Check, contentDescription = null,
+                    tint = Yt.Accent, modifier = Modifier.size(15.dp))
+                Text("恢复频道", color = Yt.Accent, fontSize = 12.sp,
                     fontWeight = FontWeight.Bold)
             }
         }
@@ -2087,7 +2131,8 @@ private fun PhoneEpgGrid(
     modifier: Modifier = Modifier
 ) {
     val channels = remember(
-        state.channels, state.hiddenChannels.toList(), state.channelSortMode
+        state.channels, state.hiddenChannels.toList(),
+        state.deletedChannels.toList(), state.channelSortMode
     ) {
         state.visibleChannels("全部")
     }
@@ -3238,7 +3283,7 @@ private fun PhoneGestureLayer(
     }
 }
 
-/** 频道长按菜单：收藏 / 隐藏（恢复） */
+/** 频道长按菜单：收藏 / 隐藏（恢复） / 删除（恢复） */
 @Composable
 private fun PhoneChannelMenuDialog(
     state: AppState,
@@ -3290,19 +3335,36 @@ private fun PhoneChannelMenuDialog(
                 onDismiss()
             }
             val isHidden = state.isHidden(channel)
-            MenuOption(
-                if (isHidden) "恢复显示" else "隐藏频道",
-                selected = isHidden
-            ) {
-                state.toggleHidden(channel)
-                onToast(
-                    if (state.isHidden(channel)) {
-                        "已隐藏 ${channel.name}，可在「已隐藏」分组恢复"
-                    } else {
-                        "已恢复显示 ${channel.name}"
-                    }
-                )
-                onDismiss()
+            val isDeleted = state.isDeleted(channel)
+            if (isDeleted) {
+                // 已删除频道：菜单里只给恢复，不给再隐藏/再删除
+                MenuOption("恢复频道", selected = false) {
+                    state.restoreDeleted(channel)
+                    onToast("已恢复频道 ${channel.name}")
+                    onDismiss()
+                }
+            } else {
+                MenuOption(
+                    if (isHidden) "恢复显示" else "隐藏频道",
+                    selected = isHidden
+                ) {
+                    state.toggleHidden(channel)
+                    onToast(
+                        if (state.isHidden(channel)) {
+                            "已隐藏 ${channel.name}，可在「已隐藏」分组恢复"
+                        } else {
+                            "已恢复显示 ${channel.name}"
+                        }
+                    )
+                    onDismiss()
+                }
+                // 删除频道：点即删，不弹二次确认；误删在「已删除」分组恢复。
+                // 删正在播的频道自动切下一台（AppState.deleteChannel 里做）。
+                MenuOption("删除频道", selected = false) {
+                    state.deleteChannel(channel)
+                    onToast("已删除 ${channel.name}，可在「已删除」分组恢复")
+                    onDismiss()
+                }
             }
         }
     }

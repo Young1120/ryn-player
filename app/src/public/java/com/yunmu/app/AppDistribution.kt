@@ -4,4 +4,7 @@ package com.yunmu.app
 object AppDistribution {
     const val HAS_DEFAULT_SOURCE = false
     const val EDITION_LABEL = "公开版"
+
+    /** 公开版无上游订阅源 */
+    val UPSTREAM_SOURCES: List<Pair<String, String>> = emptyList()
 }

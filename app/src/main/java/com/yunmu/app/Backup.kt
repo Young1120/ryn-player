@@ -71,6 +71,7 @@ object Backup {
                 JSONArray(store.loadFavoriteOrder().ifEmpty { favorites.toList() })
             )
             .put("hiddenChannels", JSONArray(store.loadHiddenChannels().toList()))
+            .put("deletedChannels", JSONArray(store.loadDeletedChannels().toList()))
             .put("channelSortMode", store.channelSortMode)
             .put("recent", JSONArray(recent))
             .put(
@@ -194,6 +195,9 @@ object Backup {
         val favorites = jsonStringList(root.optJSONArray("favorites")).toSet()
         val favoriteOrder = jsonStringList(root.optJSONArray("favoriteOrder"))
         val hidden = jsonStringList(root.optJSONArray("hiddenChannels")).toSet()
+        // 旧备份无 deletedChannels 字段时为空集：不覆盖本机已删除（见下阶段 3）
+        val deleted = jsonStringList(root.optJSONArray("deletedChannels")).toSet()
+        val hasDeletedField = root.has("deletedChannels")
         val recent = jsonStringList(root.optJSONArray("recent"))
         val preferredLines = jsonStringMap(root.optJSONObject("preferredLines"))
         val trackPrefs = jsonStringMap(root.optJSONObject("trackPrefs"))
@@ -218,6 +222,7 @@ object Backup {
         val oldFavorites = store.loadStringSet("favorites")
         val oldFavoriteOrder = store.loadFavoriteOrder()
         val oldHidden = store.loadHiddenChannels()
+        val oldDeleted = store.loadDeletedChannels()
         val oldSortMode = store.channelSortMode
         val oldRecent = store.loadRecent()
         val oldPreferred = store.loadPreferredLines()
@@ -260,6 +265,8 @@ object Backup {
             store.saveStringSet("favorites", favorites)
             store.saveFavoriteOrder(favoriteOrder)
             store.saveHiddenChannels(hidden)
+            // 旧备份无此字段时保留本机已删除，不误恢复已删频道
+            if (hasDeletedField) store.saveDeletedChannels(deleted)
             store.channelSortMode = root.optInt("channelSortMode", 0)
             store.saveRecent(recent)
             store.savePreferredLines(preferredLines)
@@ -288,6 +295,7 @@ object Backup {
                 store.saveStringSet("favorites", oldFavorites)
                 store.saveFavoriteOrder(oldFavoriteOrder)
                 store.saveHiddenChannels(oldHidden)
+                store.saveDeletedChannels(oldDeleted)
                 store.channelSortMode = oldSortMode
                 store.saveRecent(oldRecent)
                 store.savePreferredLines(oldPreferred)

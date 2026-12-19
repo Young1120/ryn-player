@@ -135,6 +135,12 @@ class AppState(
     val recent = mutableStateListOf<String>().apply { addAll(store.loadRecent()) }
     /** 隐藏频道 key：默认不在各列表/搜索中显示，只在「已隐藏」分组可见 */
     val hiddenChannels = mutableStateListOf<String>().apply { addAll(store.loadHiddenChannels()) }
+    /**
+     * 删除频道 key：与隐藏分开记。删除是彻底移除——各列表/搜索默认不显示，
+     * 只在「已删除」分组可见、可恢复；刷新上游源后也不复活（频道 key 不变，
+     * 刷新只是重新合并同名频道，key 仍在集合里就继续过滤）。
+     */
+    val deletedChannels = mutableStateListOf<String>().apply { addAll(store.loadDeletedChannels()) }
     /** 频道排序模式：0 默认 / 1 名称 / 2 收藏优先 */
     var channelSortMode by mutableIntStateOf(store.channelSortMode)
         private set
@@ -282,8 +288,12 @@ class AppState(
 
     /** 加载错误策略接线 LoadErrorPolicy：起播（hasBeenReady=false）0 次重试
      * 立刻报错走自动切线；播放中分片刷新最多 3 次、指数退避封顶 5 秒。
-     * 注意：DefaultLoadErrorHandlingPolicy 的最小重试次数由基类决定，
-     * getRetryDelayMsFor 按 hasBeenReady 区分延迟，起播返回 0 不等待。 */
+     * 光改延迟不够：重试次数上限由 Loader.maybeThrowError 按
+     * getMinimumLoadableRetryCount 的返回值判定（各 MediaSource 在起加载
+     * 与抛错时都取它），构造参数只影响基类默认值；不 override 它，
+     * 起播也会按构造的 3 次重试（2026-12-19 A 路审核实测 1.5.1 AAR
+     * 字节码确认：getRetryDelayMsFor 返回 TIME_UNSET 才致命，
+     * 返回 0 只是“立即重试”）。 */
     private val fastFailPolicy = object : DefaultLoadErrorHandlingPolicy(
         LoadErrorPolicy.IN_PLAY_MAX_RETRIES
     ) {
@@ -291,6 +301,15 @@ class AppState(
             LoadErrorPolicy.retryDelayMsFor(
                 loadErrorInfo.errorCount, hasBeenReady
             )
+
+        /**
+         * 重试次数上限也按起播/播放中区分：起播 0 次（首个加载错误即抛错，
+         * 不在死线路上连试三次耗时间），READY 后开始的加载 3 次。
+         * 取样时机是每次起加载/抛错时当下的 hasBeenReady：起播期开始的
+         * 加载取 0，出画面后开始的分片加载取 3，不会把两种阶段算混。
+         */
+        override fun getMinimumLoadableRetryCount(type: Int): Int =
+            LoadErrorPolicy.maxRetries(hasBeenReady)
     }
     /** RTSP 当前传输方式（默认 TCP，失败后按 RtspPolicy 回落 UDP 一次） */
     private var rtspTransport = RtspPolicy.Transport.TCP
@@ -738,54 +757,7 @@ class AppState(
                 Player.STATE_BUFFERING -> {
                     // 重同步期间不按卡顿排 stallJob：位置本来就没推进，等重同步超时兜底判定
                     if (hasBeenReady && !liveResyncInProgress && canAutoAct()) {
-                        when {
-                            isCatchup -> {
-                                // 回看持续缓冲：重连一次，再不行提示（不切直播）
-                                stallJob?.cancel()
-                                val stallEvent = playEvent
-                                stallJob = scope.launch {
-                                    delay(AutoSwitchPolicy.STALL_BUFFER_MS)
-                                    if (stallEvent == playEvent && buffering && canAutoAct() &&
-                                        !reconnectCatchup("回看卡顿")
-                                    ) {
-                                        catchupStatus = "回看卡顿，可重试或返回直播"
-                                        notifySwitch("回看卡顿，可重试或返回直播")
-                                    }
-                                }
-                            }
-                            autoSwitchEnabled -> {
-                                val t = now()
-                                bufferStarts += t
-                                bufferStarts.removeAll {
-                                    t - it > AutoSwitchPolicy.REPEAT_WINDOW_MS
-                                }
-                                if (AutoSwitchPolicy.isRepeatBuffering(bufferStarts, t)) {
-                                    bufferStarts.clear()
-                                    onStall()
-                                } else {
-                                    stallJob?.cancel()
-                                    val stallEvent = playEvent
-                                    stallJob = scope.launch {
-                                        delay(AutoSwitchPolicy.STALL_BUFFER_MS)
-                                        if (stallEvent == playEvent && buffering && canAutoAct()) onStall()
-                                    }
-                                }
-                            }
-                            else -> {
-                                // 关了自动切线也要有超时提示，不让用户对着转圈干等
-                                stallJob?.cancel()
-                                val stallEvent = playEvent
-                                stallJob = scope.launch {
-                                    delay(AutoSwitchPolicy.STALL_BUFFER_MS)
-                                    if (stallEvent == playEvent && buffering && canAutoAct() && !stallNoticeShown) {
-                                        stallNoticeShown = true
-                                        notifySwitch(
-                                            "线路卡顿（已关闭自动切换线路，可手动切线路）"
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        armStallTimerForBuffering()
                     }
                 }
                 Player.STATE_ENDED -> {
@@ -835,6 +807,25 @@ class AppState(
                         ch.lines.getOrNull(line)?.let { store.savePreferredLine(ch.key, it.url) }
                     }
                 }
+            }
+        }
+
+        /**
+         * 卡在 IDLE 的恢复：BEHIND_LIVE_WINDOW 重同步退避期间用户暂停或退
+         * 后台，resyncJob 到点因 canAutoAct() 直接作废（清重同步标记与转圈），
+         * 而播放器已因致命错误回到 IDLE、playError 又是 null；此时再按播放
+         * （playWhenReady false→true）只改标志位，IDLE 下 play() 不触发
+         * prepare，播放器永远停在 IDLE、无错误无转圈，只能手动重试。
+         * 这里在用户恢复播放意图时认出这种死机状态并重播当前线路。
+         * 守卫说明：正常起播时 buffering=true（playUrl 里先置位、后调
+         * play()），失败卡/拦截分支都写了 playError，启动前 currentIndex=-1，
+         * 都不会误触；回看走重连/报错分支、到不了这种状态，这里也不碰。
+         */
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady && player.playbackState == Player.STATE_IDLE &&
+                playError == null && !buffering && !isCatchup && currentIndex >= 0
+            ) {
+                playLine(currentIndex, currentLine)
             }
         }
 
@@ -1151,25 +1142,133 @@ class AppState(
     init {
         player.addListener(listener)
         player.addAnalyticsListener(analyticsListener)
-        seedDefaultSource()
+        ensureUpstreamSources()
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
     }
 
     /**
-     * 自用版启动一次性播种默认订阅源（只走一次）：
-     * 仅个人版（AppDistribution.HAS_DEFAULT_SOURCE）、仅未播种过、仅当前无任何订阅时，
-     * 把个人版 assets 里的 default_playlist.m3u 经 importLocalSource 导入为本地源。
-     * 已有订阅（升级覆盖安装）时直接记已播种，防用户删光订阅后下次启动又被重种。
+     * 自用版启动补加上游订阅源（后台跑，不阻塞播放）：
+     * 只在打开 App 时做这一次，没有定时器、没有每天定时任务；真正的
+     * 拉取发生在 MainActivity 启动时调的 refresh()（缓存先行、再联网
+     * 拉一次），这里只负责“订阅表里有没有这 5 个上游地址”。
+     * 流程：先算用户删掉的上游源（曾入库、现在订阅里没了）记入 removed
+     * 不再补加；缺失的上游源并行走现有订阅预检
+     * （SourcePrecheck.checkRemote：拉取走 Fetcher 镜像兜底 + 30 秒
+     * 总时限、格式/条数校验、首/中/末 3 条线路抽测），通过的才入库，
+     * 失败的本启动跳过、下次打开再试；入库后 refresh() 一次。
+     * 任一源失败不影响其他源、不清空本地旧频道、不弹失败卡、不打断播放。
+     * 旧版自用版升级上来时：已播种的本地源「云幕直播精选」原样保留作
+     * 兜底（与上游源同名频道合并去重，不同 URL 的旧线路会多留一条，
+     * 播失败自动切线），不删、不丢现有频道。
+     */
+    private fun ensureUpstreamSources() {
+        if (!AppDistribution.HAS_DEFAULT_SOURCE) return
+        val upstream = AppDistribution.UPSTREAM_SOURCES
+        if (upstream.isEmpty()) return
+        scope.launch {
+            runCatching {
+                val existing = store.loadSources()
+                // loadSources 逐条容错：有条目损坏被跳过时列表不完整，此时不能把
+                // “曾入库、现在没了”当成用户亲手删掉，否则坏掉的上游源永远加不回来
+                val loadClean = store.skippedBadSources == 0 &&
+                    store.droppedLegacySources == 0
+                val existingNorm = existing
+                    .map { UpstreamSourcePlan.normalize(it.url) }.toSet()
+                val added = store.upstreamAddedUrls.toMutableSet()
+                val removed = store.upstreamRemovedUrls.toMutableSet()
+                // 已在订阅表里的上游源也记入 added：升级上来的用户可能早已
+                // 手动加过这 5 个源，它们从没经过本轮入库、added 里没有；
+                // 不补记的话，用户以后在设置里删掉其中一个，下次启动会因
+                // “added 里没有、订阅里也没了”被当成缺失重新补加，删源复活。
+                // 只补记“已在表里”的，removed 里的仍不补。
+                val alreadyPresent = UpstreamSourcePlan.alreadyPresent(upstream, existingNorm)
+                if (alreadyPresent.isNotEmpty() && !added.containsAll(alreadyPresent)) {
+                    added += alreadyPresent
+                    store.upstreamAddedUrls = added
+                }
+                // 用户在设置里删掉的上游源：曾入库、现在订阅里找不到了
+                val deletedByUser = if (loadClean) {
+                    UpstreamSourcePlan.removedByUser(added, existingNorm)
+                } else emptySet()
+                if (deletedByUser.isNotEmpty()) {
+                    removed += deletedByUser
+                    added -= deletedByUser
+                    store.upstreamRemovedUrls = removed
+                    store.upstreamAddedUrls = added
+                }
+                val missing = UpstreamSourcePlan.toAdd(upstream, existingNorm, removed)
+                var addedAny = false
+                if (missing.isNotEmpty()) {
+                    // 并行预检：5 个源各走镜像兜底与总时限，互不拖累；
+                    // 预检通过的会把全文写进订阅缓存，入库后 refresh() 先从缓存出频道
+                    val passed = coroutineScope {
+                        missing.map { (name, url) ->
+                            async {
+                                val result = runCatching {
+                                    SourcePrecheck.checkRemote(
+                                        url, store.globalUserAgent, store
+                                    )
+                                }.getOrElse {
+                                    // 取消异常不吞：AppState 释放时预检应随之停下，
+                                    // 吞掉会让取消后还继续写订阅表、调 refresh()
+                                    if (it is kotlinx.coroutines.CancellationException) throw it
+                                    null
+                                }
+                                if (result is SourceCheckResult.Ok) name to url else null
+                            }
+                        }.awaitAll().filterNotNull()
+                    }
+                    if (passed.isNotEmpty()) {
+                        // 保存前再读一次订阅表再合并：预检耗时几秒到几十秒，
+                        // 这段时间用户在设置里新增的订阅不能被“预检前那份 + 新源”
+                        // 的旧快照覆盖掉
+                        val latest = store.loadSources()
+                        val latestNorm = latest
+                            .map { UpstreamSourcePlan.normalize(it.url) }.toSet()
+                        val fresh = passed.filter { (_, url) ->
+                            UpstreamSourcePlan.normalize(url) !in latestNorm
+                        }
+                        if (fresh.isNotEmpty()) {
+                            // 只追加不覆盖：用户自己的订阅与旧本地源原样保留
+                            val merged = latest + fresh.map { (name, url) ->
+                                SourceConfig(name, url)
+                            }
+                            store.saveSources(merged)
+                            added += fresh.map { (_, url) ->
+                                UpstreamSourcePlan.normalize(url)
+                            }
+                            store.upstreamAddedUrls = added
+                            addedAny = true
+                        }
+                    }
+                }
+                // 兜底：5 个上游源一个都没加上、且当前一个订阅都没有时，
+                // 播种包内旧精简源离线看；已有订阅（用户自己的或旧本地源）
+                // 时不播种。播种过的本地源被用户删掉后不再重种（标志在
+                // seedLocalFallback 里只在真正播种成功时记）。
+                if (!addedAny && store.loadSources().isEmpty()) {
+                    seedLocalFallback()
+                }
+                if (addedAny) refresh()
+            }
+        }
+    }
+
+    /**
+     * 离线兜底播种（只在上游源全挂且无任何订阅时走一次）：
+     * 把个人版 assets 里的 default_playlist.m3u 经 importLocalSource
+     * 导入为本地源。已有订阅时不播种（也不记标志，以后删光了还能兜底）。
      * 播种失败（assets 缺失/内容无频道/写入失败）不崩溃、不记标志，
      * 回落到公开版行为（引导自加订阅），下次启动再试。
+     * 标志用 defaultFallbackSeeded：旧标志 defaultSourceSeeded 在老版本里
+     * “已有任意订阅时”就记 true，升级用户拿它判断会永远播种不到兜底源。
      */
-    private fun seedDefaultSource() {
-        if (!AppDistribution.HAS_DEFAULT_SOURCE) return
-        if (store.defaultSourceSeeded) return
-        if (store.loadSources().isNotEmpty()) {
-            store.defaultSourceSeeded = true
-            return
-        }
+    private fun seedLocalFallback() {
+        if (store.defaultFallbackSeeded) return
+        // 保存前再确认一次订阅表：检查与写入之间用户在设置里新增了订阅，
+        // 直接 saveSources(listOf(本地源)) 会把刚加的源覆盖掉
+        val current = store.loadSources()
+        if (current.isNotEmpty()) return
         val text = runCatching {
             context.assets.open("default_playlist.m3u")
                 .bufferedReader(Charsets.UTF_8).readText()
@@ -1177,8 +1276,15 @@ class AppState(
         if (!text.contains("#EXTINF")) return
         runCatching {
             val source = store.importLocalSource("云幕直播精选", text)
-            store.saveSources(listOf(source))
-            store.defaultSourceSeeded = true
+            // 再读一次：导入文件读盘的几毫秒里也可能有人加源，追加不覆盖
+            val latest = store.loadSources()
+            if (latest.isEmpty()) {
+                store.saveSources(listOf(source))
+                store.defaultFallbackSeeded = true
+            }
+            // 有人刚加了源：不播种、不记标志，下次无订阅时还能兜底；
+            // 刚导入的本地文件成孤儿文件，由备份恢复时的
+            // pruneOrphanLocalSources 清理（不常驻也无大碍，仅一份小 m3u）
         }
     }
 
@@ -1525,6 +1631,8 @@ class AppState(
         recent.addAll(store.loadRecent().distinct().take(30))
         hiddenChannels.clear()
         hiddenChannels.addAll(store.loadHiddenChannels().distinct())
+        deletedChannels.clear()
+        deletedChannels.addAll(store.loadDeletedChannels().distinct())
         channelSortMode = store.channelSortMode.coerceIn(0, 2)
         autoCheckUpdateEnabled = store.autoCheckUpdate
         autoSwitchEnabled = store.autoSwitchLine
@@ -1601,14 +1709,14 @@ class AppState(
         return indexByKey
     }
 
-    /** 按收藏顺序返回收藏频道（隐藏的收藏不在此列出） */
+    /** 按收藏顺序返回收藏频道（隐藏/删除的收藏不在此列出） */
     fun favoriteChannels(): List<Channel> {
         val snapshot = channels
         val index = channelIndexByKey()
-        val hidden = hiddenChannels.toSet()
+        val excluded = hiddenChannels.toSet() + deletedChannels.toSet()
         return favorites.toList().mapNotNull { key ->
             index[key]?.let { snapshot.getOrNull(it) }
-        }.filter { it.key !in hidden }
+        }.filter { it.key !in excluded }
     }
 
     fun isHidden(channel: Channel): Boolean = hiddenChannels.contains(channel.key)
@@ -1618,6 +1726,58 @@ class AppState(
         if (hiddenChannels.contains(channel.key)) hiddenChannels.remove(channel.key)
         else hiddenChannels.add(channel.key)
         store.saveHiddenChannels(hiddenChannels.toSet())
+    }
+
+    fun isDeleted(channel: Channel): Boolean = deletedChannels.contains(channel.key)
+
+    /**
+     * 删除频道（点即删，不弹二次确认弹窗；误删在「已删除」分组点一下恢复）：
+     * 记入已删除集合并持久化，同时清掉它的隐藏位（删了就不用再占隐藏位，
+     * 恢复后直接可见）。删正在播的频道自动切到下一台（“全部”可见顺序里
+     * 被删台之后的第一个，没有之后了就回到第一台）；一台都不剩就停播。
+     */
+    fun deleteChannel(channel: Channel) {
+        if (deletedChannels.contains(channel.key)) return
+        val idx = channels.indexOfFirst { it.key == channel.key }
+        val wasPlaying = idx >= 0 && idx == currentIndex
+        // 先按未删顺序找下一台（再记删除，否则下一台算出来是它自己）；
+        // 候选必须同时排除隐藏、已删除（含之前删过的台）与无线路频道，
+        // 否则下一台算到已删/无线路的台上，playChannelAt 会直接拒绝，
+        // 播放器不停、currentIndex 还指着刚删的台，已删频道继续播。
+        val excluded = hiddenChannels.toSet() + deletedChannels.toSet() + channel.key
+        val ordered = channels.withIndex()
+            .filter { it.value.key !in excluded && it.value.lines.isNotEmpty() }
+            .map { it.index }
+        val nextIdx = if (idx >= 0) ChannelDeletePolicy.nextIndex(ordered, idx) else null
+        deletedChannels.add(channel.key)
+        if (hiddenChannels.remove(channel.key)) {
+            store.saveHiddenChannels(hiddenChannels.toSet())
+        }
+        store.saveDeletedChannels(deletedChannels.toSet())
+        // 删台顺手清掉它的节目预约：只弹提示不播台，留着会在到点时报一个已删频道的名字
+        if (reminders.any { it.channelKey == channel.key }) {
+            reminders = reminders.filterNot { it.channelKey == channel.key }
+            store.saveReminders(reminders.map {
+                ReminderRecord(it.channelKey, it.channelName, it.title, it.startMs)
+            })
+        }
+        if (!wasPlaying) return
+        if (nextIdx != null) {
+            playChannelAt(nextIdx)
+        } else {
+            // 最后一台也删了：停播，不留一个已删的频道在画面上
+            player.stop()
+            currentIndex = -1
+            nowPlayingSnapshot = null
+            playingChannelKey = null
+        }
+    }
+
+    /** 恢复已删除频道：从集合里移除并持久化，列表里立即重新出现 */
+    fun restoreDeleted(channel: Channel) {
+        if (deletedChannels.remove(channel.key)) {
+            store.saveDeletedChannels(deletedChannels.toSet())
+        }
     }
 
     /** 设置频道排序模式：0 默认 / 1 名称 / 2 收藏优先 */
@@ -1637,12 +1797,34 @@ class AppState(
 
     /**
      * 回前台检查（MainActivity onStart 调用）：恢复前台状态，
-     * 正在播时重启画面冻结看门狗。
+     * 正在播时重启画面冻结看门狗，并把退后台期间作废的超时计时重排。
+     *
+     * 看门狗不要求 playWhenReady：MainActivity 先调这里、后恢复播放，
+     * 若还要求 playWhenReady，这里永远等不到恢复、看门狗自退后台起就
+     * 再也不启动；恢复播放又不经过 READY，监听器也不会再触发它。
+     * 看门狗循环内每 2 秒自查 canAutoAct()，暂停时空转不误判，
+     * READY 下直接重启是安全的。
+     *
+     * 计时重排（起播超时/播放中卡顿）：退后台期间到期的计时因
+     * canAutoAct() 直接作废且不重排，回前台仍在缓冲就再无兜底；
+     * 这里按“计时已空（未启动或已跑完）且仍在缓冲”重排，给满额时长，
+     * 到点仍按原条件判定，不唤醒暂停/后台播放。重同步进行中不重排，
+     * 起播/卡顿计时归重同步的超时兜底管。
      */
     fun onAppForeground() {
         inForeground = true
-        if (player.playbackState == Player.STATE_READY && player.playWhenReady) {
+        if (player.playbackState == Player.STATE_READY) {
             startFreezeWatchdog()
+        }
+        if (buffering && playError == null && currentIndex >= 0 &&
+            !liveResyncInProgress
+        ) {
+            if (!hasBeenReady && startupJob?.isActive != true) {
+                armStartupTimeout(currentIndex, currentLine, playEvent, catchupProgramme)
+            }
+            if (hasBeenReady && stallJob?.isActive != true) {
+                armStallTimerForBuffering()
+            }
         }
     }
 
@@ -1665,6 +1847,9 @@ class AppState(
      * 回看期间禁用自动切线，失败只显示错误，不会切回直播。
      */
     fun playCatchup(channel: Channel, programme: Programme): Boolean {
+        // 已删除频道不回看：节目搜索与节目单都已过滤已删除，这里是兜底，
+        // 不让删掉的台经回看入口又播出来（播出来它还留在已删除集合里，状态就拧了）
+        if (isDeleted(channel)) return false
         val channelIndex = channels.indexOfFirst { it.key == channel.key }
         if (channelIndex < 0) return false
         val nowMs = now()
@@ -1690,15 +1875,15 @@ class AppState(
     // ---- 节目搜索 / 更新检查 ----
 
     /**
-     * 在 EPG 中搜索节目（隐藏频道不参与）。
-     * 并发安全：先快照 channels/epg/隐藏集合再搜索，刷新并发替换列表
+     * 在 EPG 中搜索节目（隐藏/删除频道不参与）。
+     * 并发安全：先快照 channels/epg/隐藏/删除集合再搜索，刷新并发替换列表
      * 不会让搜索看到一半新一半旧的数据。
      */
     fun searchProgrammes(query: String): List<ProgrammeHit> {
         val data = epg ?: return emptyList()
         if (query.isBlank()) return emptyList()
-        val hidden = hiddenChannels.toSet()
-        val snapshot = channels.filter { it.key !in hidden }
+        val excluded = hiddenChannels.toSet() + deletedChannels.toSet()
+        val snapshot = channels.filter { it.key !in excluded }
         return ProgrammeSearch.search(snapshot, data, query, now(), 50)
     }
 
@@ -1713,8 +1898,8 @@ class AppState(
         val generation = searchGeneration.incrementAndGet()
         val data = epg ?: return emptyList()
         if (query.isBlank()) return emptyList()
-        val hidden = hiddenChannels.toSet()
-        val snapshot = channels.filter { it.key !in hidden }
+        val excluded = hiddenChannels.toSet() + deletedChannels.toSet()
+        val snapshot = channels.filter { it.key !in excluded }
         val hits = withContext(Dispatchers.Default) {
             ProgrammeSearch.search(snapshot, data, query, now(), limit)
         }
@@ -1817,6 +2002,113 @@ class AppState(
     }
 
     /**
+     * 播放中持续缓冲的卡顿计时（回看重连一次、开自动切线按反复缓冲/8 秒
+     * 计时走 onStall、关自动切线只超时提示一次）。
+     * STATE_BUFFERING 回调里调一次；退后台期间计时到期会因 canAutoAct()
+     * 直接作废，onAppForeground 回前台仍在缓冲且计时已空时再调一次重排
+     * （给满额 8 秒，不追剩余时间），否则那次缓冲就再无卡顿兜底。
+     * 到点仍按 playEvent/canAutoAct/buffering 校验，不唤醒暂停/后台播放。
+     */
+    private fun armStallTimerForBuffering() {
+        when {
+            isCatchup -> {
+                // 回看持续缓冲：重连一次，再不行提示（不切直播）
+                stallJob?.cancel()
+                val stallEvent = playEvent
+                stallJob = scope.launch {
+                    delay(AutoSwitchPolicy.STALL_BUFFER_MS)
+                    if (stallEvent == playEvent && buffering && canAutoAct() &&
+                        !reconnectCatchup("回看卡顿")
+                    ) {
+                        catchupStatus = "回看卡顿，可重试或返回直播"
+                        notifySwitch("回看卡顿，可重试或返回直播")
+                    }
+                }
+            }
+            autoSwitchEnabled -> {
+                val t = now()
+                bufferStarts += t
+                bufferStarts.removeAll {
+                    t - it > AutoSwitchPolicy.REPEAT_WINDOW_MS
+                }
+                if (AutoSwitchPolicy.isRepeatBuffering(bufferStarts, t)) {
+                    bufferStarts.clear()
+                    onStall()
+                } else {
+                    stallJob?.cancel()
+                    val stallEvent = playEvent
+                    stallJob = scope.launch {
+                        delay(AutoSwitchPolicy.STALL_BUFFER_MS)
+                        if (stallEvent == playEvent && buffering && canAutoAct()) onStall()
+                    }
+                }
+            }
+            else -> {
+                // 关了自动切线也要有超时提示，不让用户对着转圈干等
+                stallJob?.cancel()
+                val stallEvent = playEvent
+                stallJob = scope.launch {
+                    delay(AutoSwitchPolicy.STALL_BUFFER_MS)
+                    if (stallEvent == playEvent && buffering && canAutoAct() && !stallNoticeShown) {
+                        stallNoticeShown = true
+                        notifySwitch(
+                            "线路卡顿（已关闭自动切换线路，可手动切线路）"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 起播超时计时（直播自动切线/重连、关自动切线则提示、回看重连一次后提示）。
+     * playUrl 起播时调一次；退后台期间计时到期会因 canAutoAct() 直接作废，
+     * onAppForeground 回前台仍在缓冲且计时已空时再调一次重排（给满额 10 秒，
+     * 不追剩余时间），否则那次起播就再无超时兜底、转圈到手动操作。
+     * 到点仍按原条件判定（换台/出画面/报错/暂停后台/重同步中都不动作），
+     * 重排本身不唤醒播放。
+     */
+    private fun armStartupTimeout(idx: Int, ln: Int, event: Int, catchup: Programme?) {
+        startupJob?.cancel()
+        startupJob = scope.launch {
+            delay(AutoSwitchPolicy.STARTUP_TIMEOUT_MS)
+            if (event != playEvent || currentIndex != idx || currentLine != ln ||
+                hasBeenReady || playError != null || !canAutoAct() ||
+                liveResyncInProgress
+            ) return@launch
+            when {
+                catchup != null -> {
+                    if (!reconnectCatchup("回看加载超时")) {
+                        buffering = false
+                        catchupStatus = "回看加载超时，可重试或返回直播"
+                        playError = "回看加载超时（服务器 " +
+                            PlaybackUrls.hostOf(currentPlayUrl) +
+                            " 无响应），可重试或返回直播"
+                    }
+                }
+                !autoSwitchEnabled -> {
+                    buffering = false
+                    playError = "播放失败：加载超时（服务器 " +
+                        PlaybackUrls.hostOf(currentPlayUrl) +
+                        " 无响应；已关闭自动切换线路，可手动切线路或重试）"
+                    notifySwitch("加载超时（已关闭自动切换线路，可手动切线路）")
+                }
+                !autoSwitchToNext("加载超时") -> {
+                    if (!reconnectTried) {
+                        reconnectTried = true
+                        notifySwitch("加载超时，正在重连…")
+                        playLine(idx, ln, auto = true, keepTried = true)
+                    } else {
+                        buffering = false
+                        playError = "播放失败：加载超时（服务器 " +
+                            PlaybackUrls.hostOf(currentPlayUrl) + " 无响应）"
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * 实际起播：直播（catchup=null）与回看共用播放器设置。
      * mimeChainOverride 非空时沿用已有候选链（解析失败换格式/重连时传），
      * 否则按地址重新推断。回看不自动切线，超时/失败同 URL 重连一次后提示。
@@ -1835,6 +2127,14 @@ class AppState(
         if (ch.lines.isEmpty()) return
         val safeLine = lineIndex.coerceIn(0, ch.lines.lastIndex)
         val line = ch.lines[safeLine]
+        // 回看中手动换台：先清旧回看状态再走下面的拦截分支——rtmps 拦截
+        // 与预检失败都在 `catchupProgramme = catchup` 赋值之前提前 return，
+        // 不先清，旧回看节目会残留：UI 仍显示回看、自动切线被 isCatchup
+        // 挡住、重试也会去重播旧回看而非直播。正常起播后面还会再赋值一次。
+        if (catchup == null) {
+            catchupProgramme = null
+            catchupStatus = null
+        }
         // rtmps 线路：播放器不支持，解析层已跳过；手动地址/回看拼出的 rtmps
         // 到这里拦截并明示，不静默降级成 rtmp（加密流当明文发既连不上也泄漏意图）
         if (PlaybackUrls.isRtmps(url)) {
@@ -1877,13 +2177,33 @@ class AppState(
                 e is java.net.UnknownHostException -> "DNS 解析失败"
                 else -> e.message ?: "地址校验未通过"
             }
-            if (catchup == null && autoSwitchEnabled && canAutoAct()) {
-                val next = AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
-                if (next != null) {
-                    notifySwitch("线路 ${safeLine + 1} $reason，已自动切换到线路 ${next + 1}")
-                    playUrl(channelIndex, next, ch.lines[next].url, null,
-                        auto = true, keepTried = true)
-                    return
+            if (autoSwitchEnabled && canAutoAct()) {
+                if (catchup == null) {
+                    val next = AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
+                    if (next != null) {
+                        notifySwitch("线路 ${safeLine + 1} $reason，已自动切换到线路 ${next + 1}")
+                        playUrl(channelIndex, next, ch.lines[next].url, null,
+                            auto = true, keepTried = true)
+                        return
+                    }
+                } else {
+                    // 回看：下一条线路也要拼回看地址，不能退回直播（直播地址
+                    // 与回看节目无关，切过去等于悄悄掐掉回看）；拼不出的线路
+                    // 记入已试，继续找下一条，都拼不出才走下面的报错。
+                    var next = AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
+                    while (next != null) {
+                        val nextUrl = Catchup.buildUrl(
+                            ch.lines[next], catchup.startMs, catchup.stopMs, now()
+                        )
+                        if (nextUrl != null) {
+                            notifySwitch("线路 ${safeLine + 1} $reason，已自动切换到线路 ${next + 1}")
+                            playUrl(channelIndex, next, nextUrl, catchup,
+                                auto = true, keepTried = true)
+                            return
+                        }
+                        triedLines += next
+                        next = AutoSwitchPolicy.nextUntriedLine(next, ch.lines.size, triedLines)
+                    }
                 }
             }
             playError = "播放失败：$reason（服务器 ${PlaybackUrls.hostOf(url)}），可重试或手动切线路" +
@@ -1994,45 +2314,7 @@ class AppState(
         player.play()
         // 起播超时：直播自动切线/重连（关自动切线则提示）；回看重连一次后提示。
         // 暂停/后台到点不动作，不唤醒播放。
-        val idx = channelIndex
-        val ln = safeLine
-        val event = playEvent
-        startupJob = scope.launch {
-            delay(AutoSwitchPolicy.STARTUP_TIMEOUT_MS)
-            if (event != playEvent || currentIndex != idx || currentLine != ln ||
-                hasBeenReady || playError != null || !canAutoAct() ||
-                liveResyncInProgress
-            ) return@launch
-            when {
-                catchup != null -> {
-                    if (!reconnectCatchup("回看加载超时")) {
-                        buffering = false
-                        catchupStatus = "回看加载超时，可重试或返回直播"
-                        playError = "回看加载超时（服务器 " +
-                            PlaybackUrls.hostOf(currentPlayUrl) +
-                            " 无响应），可重试或返回直播"
-                    }
-                }
-                !autoSwitchEnabled -> {
-                    buffering = false
-                    playError = "播放失败：加载超时（服务器 " +
-                        PlaybackUrls.hostOf(currentPlayUrl) +
-                        " 无响应；已关闭自动切换线路，可手动切线路或重试）"
-                    notifySwitch("加载超时（已关闭自动切换线路，可手动切线路）")
-                }
-                !autoSwitchToNext("加载超时") -> {
-                    if (!reconnectTried) {
-                        reconnectTried = true
-                        notifySwitch("加载超时，正在重连…")
-                        playLine(idx, ln, auto = true, keepTried = true)
-                    } else {
-                        buffering = false
-                        playError = "播放失败：加载超时（服务器 " +
-                            PlaybackUrls.hostOf(currentPlayUrl) + " 无响应）"
-                    }
-                }
-            }
-        }
+        armStartupTimeout(channelIndex, safeLine, playEvent, catchup)
         // 手动换台后在后台预解析接下来几台与本台其余线路的域名：预检只缓存
         // 通过结论 60 秒，提前解析让下次换台/切线命中缓存，不在主线程等 DNS。
         // 只做 DNS 解析不发播放请求，失败静默（起播时预检还会再判一次）；
@@ -2064,6 +2346,13 @@ class AppState(
             notifySwitch("选台失败：频道不存在")
             return
         }
+        // 已删除频道不经任何播放入口复活：换台/回切/自动起播/刷新重播走到这里
+        // 都直接拒绝，不播也不恢复。恢复只在「已删除」分组点频道时由选台面板
+        // 显式调 restoreDeleted 再播（手机 PhoneChannelList、电视 TvChannelPanel）。
+        if (isDeleted(ch)) {
+            notifySwitch("「${ch.name}」已删除，可在选台「已删除」分组恢复")
+            return
+        }
         if (ch.lines.isEmpty()) {
             notifySwitch("「${ch.name}」没有可用线路，换个频道试试")
             return
@@ -2076,7 +2365,7 @@ class AppState(
         if (idx >= 0) playChannelAt(idx)
     }
 
-    /** 左右/上下键顺序换台：跳过隐藏频道 */
+    /** 左右/上下键顺序换台：跳过隐藏与已删除频道（已删除的不经换台复活） */
     fun stepChannel(delta: Int) {
         if (channels.isEmpty()) return
         val step = if (delta < 0) -1 else 1
@@ -2084,7 +2373,7 @@ class AppState(
         repeat(channels.size) {
             next = (next + step + channels.size) % channels.size
             val candidate = channels[next]
-            if (!isHidden(candidate) && candidate.lines.isNotEmpty()) {
+            if (!isHidden(candidate) && !isDeleted(candidate) && candidate.lines.isNotEmpty()) {
                 playChannelAt(next)
                 return
             }
@@ -2158,6 +2447,7 @@ class AppState(
             h = 31 * h + ch.name.hashCode()
         }
         h = 31 * h + hiddenChannels.toList().hashCode()
+        h = 31 * h + deletedChannels.toList().hashCode()
         h = 31 * h + favorites.toList().hashCode()
         h = 31 * h + recent.toList().hashCode()
         return h
@@ -2168,23 +2458,27 @@ class AppState(
         if (groupCacheKey == key) return cachedGroups
         val snapshot = channels
         val hidden = hiddenChannels.toSet()
-        val visible = snapshot.filter { it.key !in hidden }
-        // 地区分组只计可见频道：隐藏频道凑数成组会出现点开为空的分组
+        val deleted = deletedChannels.toSet()
+        val visible = snapshot.filter { it.key !in hidden && it.key !in deleted }
+        // 地区分组只计可见频道：隐藏/删除频道凑数成组会出现点开为空的分组
         val regionCounts = visible.mapNotNull { regionOf(it) }
             .groupingBy { it }.eachCount()
         val regions = regionCounts.filterValues { it >= 3 }.keys.sorted()
             .map { "地区·$it" }
-        val result = (listOf("全部", "收藏", "最近", "已隐藏") + regions +
+        val result = (listOf("全部", "收藏", "最近", "已隐藏", "已删除") + regions +
             snapshot.map { it.group }).distinct()
         // 同步计数缓存（只在变化时写状态，避免组合期反复触发重组）
         val index = channelIndexByKey()
         val counts = HashMap<String, Int>()
         counts["全部"] = visible.size
-        counts["已隐藏"] = snapshot.size - visible.size
+        counts["已隐藏"] = snapshot.count { it.key in hidden && it.key !in deleted }
+        counts["已删除"] = snapshot.count { it.key in deleted }
         counts["收藏"] = favorites.count { k -> index[k]?.let {
-            snapshot.getOrNull(it)?.key !in hidden } == true }
+            snapshot.getOrNull(it)?.key !in hidden &&
+                snapshot.getOrNull(it)?.key !in deleted } == true }
         counts["最近"] = recent.count { k -> index[k]?.let {
-            snapshot.getOrNull(it)?.key !in hidden } == true }
+            snapshot.getOrNull(it)?.key !in hidden &&
+                snapshot.getOrNull(it)?.key !in deleted } == true }
         regionCounts.forEach { (region, count) ->
             if (count >= 3) counts["地区·$region"] = count
         }
@@ -2203,13 +2497,14 @@ class AppState(
 
     /**
      * 某分组（或搜索词）下的频道，带全局下标（台号）。
-     * 隐藏频道默认不显示（搜索同样过滤），只在「已隐藏」分组列出；
-     * 「收藏」按收藏顺序；排序模式只改变顺序，下标值仍是全局台号。
+     * 隐藏/删除频道默认不显示（搜索同样过滤），只在「已隐藏」/「已删除」
+     * 分组列出；「收藏」按收藏顺序；排序模式只改变顺序，下标值仍是全局台号。
      * 全程用快照集合判断，刷新并发替换不影响本次结果一致性。
      */
     fun visibleChannels(group: String, query: String = ""): List<Pair<Int, Channel>> {
         val snapshot = channels
         val hidden = hiddenChannels.toSet()
+        val deleted = deletedChannels.toSet()
         val favoriteSnapshot = favorites.toList()
         val favoriteSet = favoriteSnapshot.toSet()
         val indexed = snapshot.withIndex().map { it.index to it.value }
@@ -2217,23 +2512,31 @@ class AppState(
         fun byKeys(keys: List<String>): List<Pair<Int, Channel>> =
             keys.mapNotNull { k -> index[k]?.let { i ->
                 snapshot.getOrNull(i)?.let { i to it } } }
-                .filter { it.second.key !in hidden }
+                .filter { it.second.key !in hidden && it.second.key !in deleted }
         val base = when {
             query.isNotBlank() -> indexed.filter {
-                it.second.key !in hidden && (
+                it.second.key !in hidden && it.second.key !in deleted && (
                     it.second.name.contains(query, ignoreCase = true) ||
                         it.second.group.contains(query, ignoreCase = true)
                     )
             }
-            group == "全部" -> indexed.filter { it.second.key !in hidden }
+            group == "全部" -> indexed.filter {
+                it.second.key !in hidden && it.second.key !in deleted
+            }
             group == "收藏" -> byKeys(favoriteSnapshot)
             group == "最近" -> byKeys(recent.toList())
-            group == "已隐藏" -> indexed.filter { it.second.key in hidden }
+            group == "已隐藏" -> indexed.filter {
+                it.second.key in hidden && it.second.key !in deleted
+            }
+            group == "已删除" -> indexed.filter { it.second.key in deleted }
             group.startsWith("地区·") -> indexed.filter {
                 regionOf(it.second) == group.removePrefix("地区·") &&
-                    it.second.key !in hidden
+                    it.second.key !in hidden && it.second.key !in deleted
             }
-            else -> indexed.filter { it.second.group == group && it.second.key !in hidden }
+            else -> indexed.filter {
+                it.second.group == group && it.second.key !in hidden &&
+                    it.second.key !in deleted
+            }
         }
         return when (channelSortMode) {
             // 名称排序；收藏组保持手动顺序
@@ -2265,18 +2568,17 @@ class AppState(
         loadJob = scope.launch { loadAll(refreshNetwork = true, generation = generation) }
     }
 
-    /** 订阅地址归一化（去重比较用）：去空白、scheme/host 小写 */
-    private fun normalizeSourceUrl(url: String): String {
-        val trimmed = url.trim()
-        val uri = runCatching { android.net.Uri.parse(trimmed) }.getOrNull()
-            ?: return trimmed.lowercase()
-        val scheme = uri.scheme?.lowercase() ?: return trimmed.lowercase()
-        val host = uri.host?.lowercase() ?: return trimmed.lowercase()
-        val port = if (uri.port > 0) ":${uri.port}" else ""
-        val path = uri.path.orEmpty().trimEnd('/')
-        val query = uri.query?.let { "?$it" } ?: ""
-        return "$scheme://$host$port$path$query"
-    }
+    /**
+     * 订阅地址归一化（去重比较用）：直接委托 UpstreamSourcePlan.normalize，
+     * 两处共用同一份 java.net.URI 实现，不再各写一份——
+     * 旧的 android.net.Uri 版与 java.net.URI 版在非法字符地址上行为不同
+     * （前者只把 scheme/host 小写、path/query 原样保留，后者解析失败时
+     * 整串小写），同一地址在“是否已入库”和“是否重复”两处会判得不一致。
+     * 注意：委托后非法地址的 path/query 也会被小写，只影响去重比较，
+     * 原地址入库时仍存用户填写的原串。
+     */
+    private fun normalizeSourceUrl(url: String): String =
+        UpstreamSourcePlan.normalize(url)
 
     /** 该订阅地址是否已存在（UI 添加前查重，防重复 key/重复拉取） */
     fun isDuplicateSource(url: String): Boolean {
@@ -2541,17 +2843,25 @@ class AppState(
                     else {
                         // 同名频道还在，但正在播的那条线路 URL 已不在新源里
                         // （删旧源换新源的典型情况）：别让旧源地址继续播，
-                        // 立即用新源的优选线路重播，否则用户以为还在用已删的源
-                        playChannelAt(remapped)
+                        // 立即用新源的优选线路重播，否则用户以为还在用已删的源。
+                        // 回看除外：回看地址与订阅列表无关，正在播的回看流
+                        // 不受线路删改影响，别把它掐掉换成直播。
+                        if (!isCatchup) playChannelAt(remapped)
                     }
                 }
             }
             if (!refreshNetwork) loading = false
             status = "已从缓存加载 ${merged.size} 个频道，正在后台更新…"
             if (currentIndex < 0 && player.currentMediaItem == null) {
-                val idx = if (store.startLastChannel)
+                // 自动起播跳过隐藏/删除频道：用户隐藏/删除的频道不因刷新/启动
+                // 重新显示。上次频道被隐藏/删除了就播第一个可见频道；
+                // 全隐藏/全删除了就不自动起播。
+                val excluded = hiddenChannels.toSet() + deletedChannels.toSet()
+                val lastIdx = if (store.startLastChannel)
                     merged.indexOfFirst { it.key == store.lastChannelKey } else -1
-                playChannelAt(if (idx >= 0) idx else 0)
+                val startIdx = if (lastIdx >= 0 && merged[lastIdx].key !in excluded) lastIdx
+                else merged.indexOfFirst { it.key !in excluded }
+                if (startIdx >= 0) playChannelAt(startIdx)
             }
         }
         // EPG 先用缓存出节目单（自动采用的地址在解析订阅时已收集）
@@ -2639,10 +2949,19 @@ class AppState(
             // 不让已删源的地址继续播（只靠频道名 key 匹配会漏掉这层）
             val lineGone = decision.index >= 0 && player.currentMediaItem != null &&
                 fresh[decision.index].lines.none { it.url == playingLineUrl }
-            if (lineGone) {
+            if (lineGone && !isCatchup) {
+                // 正在播的频道线路没了：重播同频道新线路（用户隐藏正在播的
+                // 频道时不断播，只是不在列表里显示，不在这里动它）。
+                // 回看除外：回看地址与订阅列表无关，正在播的回看流不受
+                // 线路删改影响，别把它掐掉换成直播。
                 playChannelAt(decision.index)
             } else if (decision.autoplay && decision.index >= 0) {
-                playChannelAt(decision.index)
+                // 无播放时的自动起播跳过隐藏/删除频道：RefreshPolicy 固定挑第 0 个，
+                // 第 0 个被隐藏/删除了就顺延到第一个可见频道，全隐藏/全删除了就不起播
+                val excluded = hiddenChannels.toSet() + deletedChannels.toSet()
+                val startIdx = if (fresh[decision.index].key !in excluded) decision.index
+                else fresh.indexOfFirst { it.key !in excluded }
+                if (startIdx >= 0) playChannelAt(startIdx)
             }
             if (decision.playingRemoved) {
                 // 正在播频道被移除：清顺序相关状态（已试线路），播放不中断

@@ -620,24 +620,34 @@ fun EmptyState(
     message: String,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    // 深底版（手机全屏选台 85% 黑半透明面板）：默认的手机浅色字
+    // （深棕 #3A2A20 / 次要 #7A6252）在黑底上几乎看不见，标题与
+    // 说明必须改奶油白/白 75%；图标底同步改白 8% 半透明，不铺白块。
+    // TV 端不用传，TV 的 Yt.TextMain 本来就是奶油白。
+    dark: Boolean = false
 ) {
+    // 深底上的文字色：标题奶油白、说明白 75%，与全屏选台面板
+    // 其余文字（FsPanelText / FsPanelTextSub）同口径
+    val titleColor = if (dark) Yt.Cream else Yt.TextMain
+    val messageColor = if (dark) Color(0xBFFFFFFF) else Yt.TextSub
+    val iconBg = if (dark) Color(0x14FFFFFF) else Yt.Card
     Column(
         modifier.padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Box(
-            Modifier.size(84.dp).clip(RoundedCornerShape(26.dp)).background(Yt.Card),
+            Modifier.size(84.dp).clip(RoundedCornerShape(26.dp)).background(iconBg),
             contentAlignment = Alignment.Center
         ) {
             Icon(icon, contentDescription = null, tint = Yt.Accent, modifier = Modifier.size(42.dp))
         }
         Spacer(Modifier.height(18.dp))
-        Text(title, color = Yt.TextMain, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        Text(title, color = titleColor, fontSize = 21.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text(
-            message, color = Yt.TextSub, fontSize = 15.sp,
+            message, color = messageColor, fontSize = 15.sp,
             textAlign = TextAlign.Center, lineHeight = 22.sp
         )
         if (actionLabel != null && onAction != null) {
