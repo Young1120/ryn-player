@@ -1107,6 +1107,23 @@ data class ReminderRecord(
     val startMs: Long
 )
 
+/**
+ * 订阅缓存写入守卫（纯逻辑，可单测）：新内容解析出频道就写；
+ * 新内容 0 频道时，只有旧缓存不存在或同样 0 频道才写，
+ * 不用空内容覆盖已有好缓存——服务端截断/空响应（只有 #EXTM3U 头）
+ * 会通过形态校验，直接写盘会把好缓存换成空源，下次启动先读缓存
+ * 就只剩 0 个频道；网络再拉失败时频道列表直接被清空。
+ * EPG 不走这里（窗口内无节目也合法），调用方只对订阅地址用。
+ */
+object CacheWriteGuard {
+    fun shouldOverwrite(existingText: String?, newText: String): Boolean {
+        if (newText.isBlank()) return false
+        if (PlaylistParser.parse(newText).channels.isNotEmpty()) return true
+        if (existingText == null) return true
+        return PlaylistParser.parse(existingText).channels.isEmpty()
+    }
+}
+
 class Store(context: Context) {
     private val prefs = context.getSharedPreferences("yunmu", Context.MODE_PRIVATE)
     private val cacheDir = File(context.filesDir, "cache").apply { mkdirs() }
@@ -1603,6 +1620,13 @@ class Store(context: Context) {
     fun writeCache(url: String, text: String): Boolean {
         if (text.isBlank()) return false
         if (!looksLikeValidContent(url, text)) return false
+        // 0 频道守卫（缓存投毒防护）：新内容解析出 0 个频道时，不覆盖
+        // 已有好缓存。截断下载/空响应只有 #EXTM3U 头时仍会通过上面的
+        // 形态校验，不拦就会把好缓存换成空源。EPG 不走此守卫：
+        // 合法 EPG 在窗口内暂无节目时解析计数为 0 也正常。
+        if (!url.startsWith("epg:") &&
+            !CacheWriteGuard.shouldOverwrite(readCache(url), text)
+        ) return false
         return runCatching {
             val target = cacheFile(url)
             // 原子写：先写临时文件再 rename，进程被杀/断电不留半截缓存
@@ -2100,6 +2124,34 @@ object Fetcher {
         java.util.concurrent.ConcurrentHashMap<String, Long>()
     private const val TARGET_CHECK_FAILURE_TTL_MS = 10_000L
 
+    /** DNS 解析单次上限（毫秒）：主线程预检挂死的上界，见 checkTargetPublic */
+    private const val DNS_LOOKUP_TIMEOUT_MS = 2_000L
+    /** DNS 解析线程池：daemon 线程，解析本身不可中断、超时后线程可能
+     * 滞留至系统返回，不阻塞进程退出；cached 池按需建线程，超时滞留量小 */
+    private val dnsExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
+        Thread(r, "yunmu-dns").apply { isDaemon = true }
+    }
+
+    /**
+     * 带超时的域名解析：2 秒内返回解析结果；超时返回 null（未知，调用方放行）；
+     * 解析立即失败（UnknownHostException 等）原样抛出，调用方按失败处理；
+     * 调用线程被中断时恢复中断标志并按未知返回 null。
+     */
+    private fun resolveHostWithTimeout(host: String): Array<InetAddress>? {
+        val future = dnsExecutor.submit<Array<InetAddress>> { InetAddress.getAllByName(host) }
+        return try {
+            future.get(DNS_LOOKUP_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: java.util.concurrent.TimeoutException) {
+            future.cancel(true)
+            null
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw e.cause ?: e
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        }
+    }
+
     private fun checkTargetPublic(url: String, allowPrivate: Boolean) {
         if (allowPrivate) return
         val trimmed = url.trim()
@@ -2123,11 +2175,17 @@ object Fetcher {
         if (failedAt != null &&
             System.currentTimeMillis() - failedAt < TARGET_CHECK_FAILURE_TTL_MS
         ) throw UnknownHostException("DNS 解析失败：$host")
-        val addresses = runCatching { InetAddress.getAllByName(host) }.getOrNull()
-            ?: run {
-                targetCheckFailureCache[host] = System.currentTimeMillis()
-                throw UnknownHostException("DNS 解析失败：$host")
-            }
+        // 解析带 2 秒上限：起播预检在主线程调这里，DNS 服务器无响应时
+        // getAllByName 会挂数秒、界面冻结且起播超时计时还没开始；
+        // 超时按“未知”放行（不记失败缓存、不拒绝），播放器在后台线程
+        // 还会再解析，失败走正常 onPlayerError/起播超时/自动切线。
+        // 立即返回的 DNS 失败仍记 10 秒否定缓存并抛错，保留现有归因。
+        val addresses = try {
+            resolveHostWithTimeout(host)
+        } catch (e: UnknownHostException) {
+            targetCheckFailureCache[host] = System.currentTimeMillis()
+            throw UnknownHostException("DNS 解析失败：$host")
+        } ?: return
         if (addresses.any { UrlSafety.isPrivateAddress(it) }) {
             throw IllegalStateException("域名解析到私有地址，已拒绝（DNS 重绑定防护）：$host")
         }

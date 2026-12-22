@@ -2179,7 +2179,19 @@ class AppState(
             }
             if (autoSwitchEnabled && canAutoAct()) {
                 if (catchup == null) {
-                    val next = AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
+                    // DNS 失败只切不同 host 的线路：同 host 线路在 10 秒
+                    // 否定缓存有效期内必定报同一个错，逐条试只会把整频道
+                    // 线路一次性烧进 triedLines，报“全部线路均不可用”。
+                    // 其余失败（私有地址拒绝等）仍按顺序切下一条。
+                    val next = if (e is java.net.UnknownHostException) {
+                        AutoSwitchPolicy.nextUntriedLineDifferentHost(
+                            safeLine,
+                            ch.lines.map { PlaybackUrls.hostOf(it.url) },
+                            triedLines
+                        )
+                    } else {
+                        AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
+                    }
                     if (next != null) {
                         notifySwitch("线路 ${safeLine + 1} $reason，已自动切换到线路 ${next + 1}")
                         playUrl(channelIndex, next, ch.lines[next].url, null,
@@ -2233,8 +2245,13 @@ class AppState(
             droppedInWindow = 0
             droppedFramesActionDone = false
         }
-        // 新起播（换台/手动切线）重置 RTSP 回落状态，从 TCP 重新开始
-        if (!auto) {
+        // RTSP 回落状态按地址重置：换到不同地址的线路时从 TCP 重新开始；
+        // 同地址重连/格式重试保留回落状态（UDP 是对该地址已验证的回落）。
+        // 旧逻辑只按 !auto 重置：自动切线换到同一频道另一条 RTSP 线路时
+        // 会沿用上一条线回落的 UDP，新线路本可用 TCP 却先走 UDP
+        // （多数家庭 NAT 下 UDP 丢包甚至连不上），表现为“有的线路”
+        // 莫名失败、手动换台才恢复。
+        if (!auto || url != currentPlayUrl) {
             rtspTransport = RtspPolicy.Transport.TCP
             rtspFallbackTried = false
         }

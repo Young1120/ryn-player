@@ -122,6 +122,55 @@ class AutoSwitchPolicyTest {
     }
 
     @Test
+    fun nextUntriedLineDifferentHostSkipsSameHost() {
+        // 当前 a.com 失败：下一条同 host 不试，直接跳到 b.com
+        assertEquals(
+            2,
+            AutoSwitchPolicy.nextUntriedLineDifferentHost(
+                0, listOf("a.com", "a.com", "b.com", "a.com"), setOf(0)
+            )
+        )
+        // 环形：当前在 b.com，后面只有 a.com，绕回前面也没有其他 host
+        // （下标 0 的 a.com 与下标 3 的 a.com 都不是 b.com，应选最近的 3）
+        assertEquals(
+            3,
+            AutoSwitchPolicy.nextUntriedLineDifferentHost(
+                2, listOf("a.com", "a.com", "b.com", "a.com"), setOf(2)
+            )
+        )
+    }
+
+    @Test
+    fun nextUntriedLineDifferentHostReturnsNullWhenAllSameHost() {
+        // 全是同一 host：DNS 失败时没有可切的不同 host，不烧线
+        assertNull(
+            AutoSwitchPolicy.nextUntriedLineDifferentHost(
+                0, listOf("a.com", "a.com", "a.com"), setOf(0)
+            )
+        )
+        assertNull(
+            AutoSwitchPolicy.nextUntriedLineDifferentHost(0, listOf("a.com"), setOf(0))
+        )
+    }
+
+    @Test
+    fun nextUntriedLineDifferentHostSkipsTriedDifferentHost() {
+        // 不同 host 但已试过也跳过，取下一个不同 host
+        assertEquals(
+            2,
+            AutoSwitchPolicy.nextUntriedLineDifferentHost(
+                0, listOf("a.com", "b.com", "c.com"), setOf(0, 1)
+            )
+        )
+        // 不同 host 全部试过返回 null
+        assertNull(
+            AutoSwitchPolicy.nextUntriedLineDifferentHost(
+                0, listOf("a.com", "b.com", "c.com"), setOf(0, 1, 2)
+            )
+        )
+    }
+
+    @Test
     fun severeDroppedFramesNeedsThreshold() {
         assertFalse(AutoSwitchPolicy.isSevereDroppedFrames(59))
         assertTrue(AutoSwitchPolicy.isSevereDroppedFrames(60))

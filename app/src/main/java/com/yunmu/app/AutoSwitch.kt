@@ -73,6 +73,26 @@ object AutoSwitchPolicy {
         return null
     }
 
+    /**
+     * DNS 失败时选下一条未试线路：只选 host 不同的线路。hosts 与线路
+     * 下标一一对应（调用方用 PlaybackUrls.hostOf 取域名）。
+     * 同 host 的线路在否定缓存有效期内必定报同一个 DNS 失败，逐条试
+     * 只会把整频道的线路一次性全部烧进 triedLines，报“全部线路均不可用”；
+     * DNS 恢复后这些线路本可播，但本轮已无未试线路可切，重启才恢复。
+     * 没有不同 host 的候选返回 null（调用方走报错分支，不烧线）。
+     */
+    fun nextUntriedLineDifferentHost(current: Int, hosts: List<String>, tried: Set<Int>): Int? {
+        if (hosts.size <= 1) return null
+        val currentHost = hosts.getOrNull(current) ?: return null
+        for (step in 1 until hosts.size) {
+            val candidate = (current + step) % hosts.size
+            if (candidate !in tried && hosts.getOrNull(candidate) != currentHost) {
+                return candidate
+            }
+        }
+        return null
+    }
+
     /** 最近窗口内的缓冲次数是否达到反复缓冲阈值 */
     fun isRepeatBuffering(bufferStarts: List<Long>, now: Long): Boolean =
         bufferStarts.count { now - it in 0..REPEAT_WINDOW_MS } >= REPEAT_COUNT
