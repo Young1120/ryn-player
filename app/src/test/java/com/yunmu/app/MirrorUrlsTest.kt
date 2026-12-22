@@ -64,6 +64,20 @@ class MirrorUrlsTest {
     }
 
     @Test
+    fun sensitiveQueryParamsSkipMirrorsByNameNotSubstring() {
+        // 真敏感参数名不走镜像
+        val withToken = "https://raw.githubusercontent.com/o/r/main/l.m3u?token=abc"
+        assertEquals(listOf(withToken), MirrorUrls.candidates(withToken))
+        val withKey = "https://raw.githubusercontent.com/o/r/main/l.m3u?apikey=abc"
+        assertEquals(listOf(withKey), MirrorUrls.candidates(withKey))
+        // 参数名/值里含敏感子串但参数名本身无辜时，镜像照常保留
+        val design = "https://raw.githubusercontent.com/o/r/main/l.m3u?design=1"
+        assertEquals(3, MirrorUrls.candidates(design).size)
+        val monkey = "https://raw.githubusercontent.com/o/r/main/l.m3u?monkey=1"
+        assertEquals(3, MirrorUrls.candidates(monkey).size)
+    }
+
+    @Test
     fun fetchErrorDescriptionsAreSpecific() {
         assertTrue(FetchErrors.describe(SocketTimeoutException()).contains("超时"))
         assertTrue(FetchErrors.describe(UnknownHostException()).contains("DNS"))

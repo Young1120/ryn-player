@@ -274,8 +274,8 @@ class AppState(
 
     companion object {
         private const val SUBTITLE_OFF = "__off__"
-        /** 当前版本号，更新检查与设置页展示共用 */
-        const val CURRENT_VERSION = "1.0.4"
+        /** 当前版本号，更新检查与设置页展示共用（升版时与 versionName 同步改） */
+        const val CURRENT_VERSION = "1.0.5"
         /** 启用订阅源上限：超过只加载前 50 个（防误导入海量源拖垮刷新） */
         const val MAX_SOURCES = 50
         /** 节目预约上限 */
@@ -820,10 +820,16 @@ class AppState(
          * 守卫说明：正常起播时 buffering=true（playUrl 里先置位、后调
          * play()），失败卡/拦截分支都写了 playError，启动前 currentIndex=-1，
          * 都不会误触；回看走重连/报错分支、到不了这种状态，这里也不碰。
+         * 同理：直播流在暂停/后台期间走到 STATE_ENDED（断流发生在用户
+         * 没看着的时候），恢复播放意图时 play() 在 ENDED 下同样不触发
+         * prepare，会一直停在末帧无提示；这里同样重播当前线路（回看播完
+         * 是正常结束、提示里已写“可返回直播”，不碰）。
          */
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (playWhenReady && player.playbackState == Player.STATE_IDLE &&
-                playError == null && !buffering && !isCatchup && currentIndex >= 0
+            if (playWhenReady && playError == null && !isCatchup && currentIndex >= 0 &&
+                !buffering &&
+                (player.playbackState == Player.STATE_IDLE ||
+                    player.playbackState == Player.STATE_ENDED)
             ) {
                 playLine(currentIndex, currentLine)
             }
@@ -1143,6 +1149,7 @@ class AppState(
         player.addListener(listener)
         player.addAnalyticsListener(analyticsListener)
         ensureUpstreamSources()
+        if (AppDistribution.HAS_DEFAULT_SOURCE) seedHuashijieSource()
         if (store.autoCheckUpdate) checkForUpdate(silent = true)
     }
 
@@ -1285,6 +1292,46 @@ class AppState(
             // 有人刚加了源：不播种、不记标志，下次无订阅时还能兜底；
             // 刚导入的本地文件成孤儿文件，由备份恢复时的
             // pruneOrphanLocalSources 清理（不常驻也无大碍，仅一份小 m3u）
+        }
+    }
+
+    /**
+     * 华视界本地源播种（自用版 v1.0.5 起，启动时跑一次）：
+     * 把个人版 assets 里的 huashijie_playlist.m3u（51 台，地址是
+     * huashijie.tv 的 live_resolve.php 解析链接，播放时现取直播流）
+     * 经 importLocalSource 导入为名为「华视界」的本地订阅源，追加到
+     * 现有订阅表末尾，不覆盖用户自己的订阅与上游源。
+     * 与离线兜底播种不同：已有订阅时也播种（升级用户已有 5 个上游源，
+     * 也要能看到华视界）；只播种一次，用户删掉后不再重种。
+     * 播种失败（assets 缺失/内容无频道/写入失败）不崩溃、不记标志，
+     * 下次启动再试。公开版包内无此 assets 文件，读不到直接返回。
+     * 风险提示：解析链接每次播放都要现取一次流（实测约 6 秒），且
+     * 该站曾对非浏览器 UA 返回 403；播放与预检用的都是全局浏览器 UA
+     *（store.globalUserAgent），真机能不能播以实测为准。
+     */
+    private fun seedHuashijieSource() {
+        if (store.huashijieSeeded) return
+        val text = runCatching {
+            context.assets.open("huashijie_playlist.m3u")
+                .bufferedReader(Charsets.UTF_8).readText()
+        }.getOrNull() ?: return
+        if (!text.contains("#EXTINF")) return
+        runCatching {
+            // 已有同名源（用户自己导入过、或上次播种后标志没记上）不重复播种
+            if (store.loadSources().any { it.name == "华视界" }) {
+                store.huashijieSeeded = true
+                return
+            }
+            val source = store.importLocalSource("华视界", text)
+            // 保存前再读一次：导入的几毫秒里用户在设置里新增了订阅，
+            // 直接用旧快照追加会把刚加的源覆盖掉
+            val latest = store.loadSources()
+            if (latest.any { it.name == "华视界" }) {
+                store.huashijieSeeded = true
+                return
+            }
+            store.saveSources(latest + source)
+            store.huashijieSeeded = true
         }
     }
 
@@ -1615,6 +1662,14 @@ class AppState(
         val restoredSources = store.loadSources()
         if (restoredSources.size > MAX_SOURCES) {
             store.saveSources(restoredSources.take(MAX_SOURCES))
+            // 被截掉的本地源文件也要删：saveSources 只清缓存不删本地文件，
+            // Backup 阶段 4 的 prune 按恢复前的全量 newUrls 保留过这些文件，
+            // 此后无人再调 prune，不删就永久成孤儿（每个可达 MB 级）
+            restoredSources.drop(MAX_SOURCES).forEach { dropped ->
+                if (store.isLocalSource(dropped.url)) {
+                    store.deleteLocalSourceFile(dropped.url)
+                }
+            }
             notifySwitch(
                 "备份含 ${restoredSources.size} 个订阅源，超过上限 $MAX_SOURCES 个，" +
                     "仅恢复前 $MAX_SOURCES 个"
@@ -1765,8 +1820,11 @@ class AppState(
         if (nextIdx != null) {
             playChannelAt(nextIdx)
         } else {
-            // 最后一台也删了：停播，不留一个已删的频道在画面上
+            // 最后一台也删了：停播，不留一个已删的频道在画面上；
+            // 同时清掉转圈与旧失败卡，否则删台时正缓冲/正报错会一直残留
             player.stop()
+            buffering = false
+            playError = null
             currentIndex = -1
             nowPlayingSnapshot = null
             playingChannelKey = null
@@ -2202,7 +2260,18 @@ class AppState(
                     // 回看：下一条线路也要拼回看地址，不能退回直播（直播地址
                     // 与回看节目无关，切过去等于悄悄掐掉回看）；拼不出的线路
                     // 记入已试，继续找下一条，都拼不出才走下面的报错。
-                    var next = AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
+                    // DNS 失败时首选也只切不同 host 的线路（与直播同理：
+                    // 同 host 线路在否定缓存有效期内必定报同一个错，逐条试
+                    // 只会把整频道线路一次性烧进 triedLines）。
+                    var next = if (e is java.net.UnknownHostException) {
+                        AutoSwitchPolicy.nextUntriedLineDifferentHost(
+                            safeLine,
+                            ch.lines.map { PlaybackUrls.hostOf(it.url) },
+                            triedLines
+                        )
+                    } else {
+                        AutoSwitchPolicy.nextUntriedLine(safeLine, ch.lines.size, triedLines)
+                    }
                     while (next != null) {
                         val nextUrl = Catchup.buildUrl(
                             ch.lines[next], catchup.startMs, catchup.stopMs, now()

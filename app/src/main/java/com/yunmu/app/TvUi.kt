@@ -119,13 +119,13 @@ import kotlinx.coroutines.withContext
 @Composable
 fun TvApp(state: AppState, activity: MainActivity) {
     // 关键覆盖层状态用 rememberSaveable：配置变化/进程恢复后不丢位置
-    var showSettings by remember { mutableStateOf(false) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var showPanel by rememberSaveable { mutableStateOf(false) }
     var showToolbar by rememberSaveable { mutableStateOf(false) }
-    var showMoreTools by remember { mutableStateOf(false) }
+    var showMoreTools by rememberSaveable { mutableStateOf(false) }
     var showInfo by remember { mutableStateOf(false) }
-    var showDetail by remember { mutableStateOf(false) }
-    var showTracks by remember { mutableStateOf(false) }
+    var showDetail by rememberSaveable { mutableStateOf(false) }
+    var showTracks by rememberSaveable { mutableStateOf(false) }
     var showExit by remember { mutableStateOf(false) }
     var showGuide by rememberSaveable { mutableStateOf(false) }
     var toast by remember { mutableStateOf<String?>(null) }
@@ -400,11 +400,9 @@ fun TvApp(state: AppState, activity: MainActivity) {
         activity.keyHandler = handler@{ event ->
             touch()
             // 注意：媒体键到不了这里——MainActivity.dispatchKeyEvent 先调
-            // handleMediaKey（MEDIA_NEXT/PREVIOUS 直接换台）才调 keyHandler，
-            // 音量键也提前放行给系统；下面只是兜底，覆盖层打开时
-            // 媒体键仍会换台。想在覆盖层时禁媒体键换台，得改 MainActivity：
-            // 在 handleMediaKey 之前先问 keyHandler，或加覆盖层抑制判断，
-            // TvUi/PhoneUi 这侧改不动（不在本次可改文件内）。
+            // handleMediaKey 才调 keyHandler；覆盖层打开时换台/快进快退键
+            // 已在 MainActivity.handleMediaKey 里放行给焦点系统（见该函数
+            // 开头的 overlayOpenProvider 判断），下面只是兜底。
             when (event.keyCode) {
                 KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
                 KeyEvent.KEYCODE_VOLUME_MUTE, KeyEvent.KEYCODE_MEDIA_PLAY,
@@ -834,15 +832,16 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 prevName = state.channels.firstOrNull { it.key == previousChannelKey }?.name,
                 showMore = showMoreTools,
                 onMoreChange = { showMoreTools = it },
+                onMoreActionClosed = { moreRestoreTick++ },
                 onInteraction = { touch() },
                 onGuide = { openGuide() },
                 onRecall = {
                     recallPrevious()
-                    showToolbar = false
+                    closeToolbar()
                 },
                 onRefreshChannel = { refreshChannel() },
                 onRefreshSources = {
-                    showMoreTools = false; showToolbar = false
+                    closeToolbar()
                     state.refresh(); showToast("正在刷新订阅源…")
                 },
                 onCycleAspect = { cycleAspect() },
@@ -1170,7 +1169,8 @@ private fun TvInfoCard(
                 color = if (muted) Yt.Warning else Yt.TextSub, fontSize = 14.sp
             )
             Text(
-                "↓ 工具 · 确认选台 · ←→ 换台",
+                if (state.isCatchup) "↓ 工具 · 确认选台 · ←→ 快退/快进"
+                else "↓ 工具 · 确认选台 · ←→ 换台",
                 color = Yt.TextSub, fontSize = 13.sp
             )
         }
@@ -1487,6 +1487,10 @@ private fun TvPlaybackToolbar(
     prevName: String?,
     showMore: Boolean,
     onMoreChange: (Boolean) -> Unit,
+    // 「更多」里有关闭弹窗但留在工具条的操作（删除当前频道/返回直播）：
+    // 只关弹窗不恢复焦点，焦点会停在已销毁的弹窗条目上；调用方用它
+    // 把焦点还给工具条「更多」按钮（与返回键关弹窗走同一条恢复路径）
+    onMoreActionClosed: () -> Unit = {},
     onInteraction: () -> Unit,
     onGuide: () -> Unit,
     onRecall: () -> Unit,
@@ -1778,6 +1782,7 @@ private fun TvPlaybackToolbar(
                                 channel.let { ch ->
                                     state.deleteChannel(ch)
                                     onMoreChange(false)
+                                    onMoreActionClosed()
                                     onToast("已删除 ${ch.name}，可在选台「已删除」分组恢复")
                                 }
                             })
@@ -1796,6 +1801,7 @@ private fun TvPlaybackToolbar(
                             add(Triple(Icons.Filled.PlayArrow, "返回直播") {
                                 state.backToLive()
                                 onMoreChange(false)
+                                onMoreActionClosed()
                                 onToast("已返回直播")
                             })
                         }

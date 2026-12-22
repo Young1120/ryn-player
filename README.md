@@ -78,7 +78,7 @@ release 签名自备：把 `signing.properties`（含 `storeFile` / `storePasswo
 
 云幕直播的源代码版权归其作者所有，按所附开源许可证授权使用（见仓库中的 LICENSE 文件）。
 
-本应用中使用的第三方开源组件（包括但不限于 AndroidX、Jetpack Compose、Media3 ExoPlayer）版权归其各自权利人所有，遵循其各自的开源许可证（主要为 Apache License 2.0）。
+本应用中使用的第三方开源组件（包括但不限于 AndroidX、Jetpack Compose、Media3 ExoPlayer、FFmpeg）版权归其各自权利人所有，遵循其各自的开源许可证（主要为 Apache License 2.0；FFmpeg 音频解码库遵循 GNU Lesser General Public License v2.1，许可证文本见 FFmpeg 官网）。
 
 「云幕直播」名称与图标为本项目标识，未经许可不得用于冒充本项目的分发版本。频道名称、台标及节目内容涉及的商标与版权归其各自权利人所有，本项目与任何电视台、内容提供商无隶属或合作关系。
 

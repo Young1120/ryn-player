@@ -115,9 +115,13 @@ object Backup {
             if (type.isNotBlank() && type != "m3u") continue
             val url = o.optString("url")
             val content = o.optString("content")
+            // 计数口径须与 import 阶段 1 的判定一致，否则确认弹窗显示的
+            // 源数与实际恢复数对不上：非 http(s)、非本地地址即使带 content，
+            // import 也会直接丢弃（不可信地址不导入），这里就不能计入。
             when {
-                url.startsWith("http://") || url.startsWith("https://") ||
-                    content.isNotBlank() -> recoverable++
+                content.isNotBlank() &&
+                    (url.startsWith(Store.LOCAL_PREFIX) || url.isBlank()) -> recoverable++
+                url.startsWith("http://") || url.startsWith("https://") -> recoverable++
                 // 本地源但备份里没带内容：恢复不了，记名提示
                 url.startsWith(Store.LOCAL_PREFIX) || o.optBoolean("contentMissing") ->
                     missingLocal += o.optString("name", "本地文件")
@@ -141,7 +145,9 @@ object Backup {
     fun import(store: Store, text: String): Int = importWithReport(store, text).sourceCount
 
     /**
-     * 原子恢复：
+     * 分阶段恢复（非严格原子：SharedPreferences 无事务，阶段 3 写一半时
+     * 进程被杀无法回滚，只保证“校验不过不动数据、写本地源失败不动数据、
+     * 阶段 3 抛异常时回滚旧订阅/设置并删新建文件”）：
      * 1) 先全部校验并构造恢复计划，校验不过不碰现有数据；
      * 2) 本地源文件先写好（新建文件单独跟踪），写失败删掉新建文件、现有数据不动；
      * 3) 再统一落 prefs，落盘中途异常则回滚旧订阅/设置并删新建文件；
@@ -255,28 +261,34 @@ object Backup {
         }
 
         // ---- 阶段 3：统一落 prefs，异常回滚 ----
+        // 缺字段保留本机值：只有备份里带了该字段才覆盖，与 deletedChannels /
+        // preferSoftwareDecoder / reminders 的已有口径一致；否则一份只有
+        // sources 的最小合法备份会把收藏、最近、隐藏、EPG 地址、好线路、
+        // 排序等全部清零（确认弹窗只说“恢复会覆盖”，没提示这层）。
         try {
             store.saveSources(sources, deleteRemovedCaches = false)
-            store.epgUrl = root.optString("epgUrl")
-            store.epgAutoEnabled = root.optBoolean("epgAutoEnabled", true)
-            store.globalUserAgent = root.optString("globalUserAgent")
-                .ifBlank { Store.DEFAULT_UA }
-            store.globalReferer = root.optString("globalReferer")
-            store.saveStringSet("favorites", favorites)
-            store.saveFavoriteOrder(favoriteOrder)
-            store.saveHiddenChannels(hidden)
+            if (root.has("epgUrl")) store.epgUrl = root.optString("epgUrl")
+            if (root.has("epgAutoEnabled")) store.epgAutoEnabled = root.optBoolean("epgAutoEnabled", true)
+            if (root.has("globalUserAgent")) {
+                store.globalUserAgent = root.optString("globalUserAgent")
+                    .ifBlank { Store.DEFAULT_UA }
+            }
+            if (root.has("globalReferer")) store.globalReferer = root.optString("globalReferer")
+            if (root.has("favorites")) store.saveStringSet("favorites", favorites)
+            if (root.has("favoriteOrder")) store.saveFavoriteOrder(favoriteOrder)
+            if (root.has("hiddenChannels")) store.saveHiddenChannels(hidden)
             // 旧备份无此字段时保留本机已删除，不误恢复已删频道
             if (hasDeletedField) store.saveDeletedChannels(deleted)
-            store.channelSortMode = root.optInt("channelSortMode", 0)
-            store.saveRecent(recent)
-            store.savePreferredLines(preferredLines)
-            store.saveTrackPrefs(trackPrefs)
+            if (root.has("channelSortMode")) store.channelSortMode = root.optInt("channelSortMode", 0)
+            if (root.has("recent")) store.saveRecent(recent)
+            if (root.has("preferredLines")) store.savePreferredLines(preferredLines)
+            if (root.has("trackPrefs")) store.saveTrackPrefs(trackPrefs)
             root.optJSONObject("settings")?.let { s ->
-                store.autoSwitchLine = s.optBoolean("autoSwitchLine", true)
-                store.startLastChannel = s.optBoolean("startLastChannel", true)
-                store.tvPanelTimeoutSec = s.optInt("tvPanelTimeoutSec", 15)
-                store.tvAspectMode = s.optInt("tvAspectMode", 0)
-                store.autoCheckUpdate = s.optBoolean("autoCheckUpdate", false)
+                if (s.has("autoSwitchLine")) store.autoSwitchLine = s.optBoolean("autoSwitchLine", true)
+                if (s.has("startLastChannel")) store.startLastChannel = s.optBoolean("startLastChannel", true)
+                if (s.has("tvPanelTimeoutSec")) store.tvPanelTimeoutSec = s.optInt("tvPanelTimeoutSec", 15)
+                if (s.has("tvAspectMode")) store.tvAspectMode = s.optInt("tvAspectMode", 0)
+                if (s.has("autoCheckUpdate")) store.autoCheckUpdate = s.optBoolean("autoCheckUpdate", false)
                 // 旧备份无此字段时保留本机现值，不误改解码方式
                 if (s.has("preferSoftwareDecoder")) {
                     store.preferSoftwareDecoder = s.optBoolean("preferSoftwareDecoder", false)

@@ -231,6 +231,24 @@ class FeaturesTest {
         )
     }
 
+    @Test
+    fun failureMessageDistinguishesParseFailureFrom404() {
+        // 解析失败（200 但内容损坏）不再标成 HTTP 404：单端点解析失败、
+        // 与 404 混在一起时都应提示版本信息损坏，而不是“暂无发布”
+        assertTrue(
+            UpdateCheck.failureMessage(listOf("版本信息解析失败"))
+                .contains("版本信息损坏")
+        )
+        assertTrue(
+            UpdateCheck.failureMessage(listOf("HTTP 404", "版本信息解析失败"))
+                .contains("版本信息损坏")
+        )
+        assertTrue(
+            UpdateCheck.failureMessage(listOf("HTTP 404（服务器返回错误状态）"))
+                .contains("暂无发布")
+        )
+    }
+
     private fun eps0() = UpdateCheck.endpoints()[0]
 
     // ---------- 订阅刷新 RefreshPolicy ----------

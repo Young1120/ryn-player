@@ -432,7 +432,11 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     var locked by remember { mutableStateOf(false) }
     var showUnlock by remember { mutableStateOf(false) }
     var menu by remember { mutableStateOf<PhoneMenu?>(null) }
-    var resizeMode by rememberSaveable { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
+    // 画面比例与 TV 端共用 store.tvAspectMode：初始读已存设置，切换时写回，
+    // 否则手机改完比例退出重进就回到 FIT，TV 端改了手机也不跟
+    var resizeMode by rememberSaveable {
+        mutableIntStateOf(state.store.tvAspectMode)
+    }
 
     fun requestTab(item: PhoneTab) {
         tab = item
@@ -511,6 +515,11 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
     val scope = rememberCoroutineScope()
     var muted by rememberSaveable { mutableStateOf(false) }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
+    // 静音状态恢复（rememberSaveable）后同步到播放器音量，与 TV 端同款：
+    // 进程重建后界面记得已静音、播放器却是新实例默认有声，不同步就声画不一
+    LaunchedEffect(Unit) {
+        if (muted) state.player.volume = 0f
+    }
     fun toggleMute() {
         muted = !muted
         state.player.volume = if (muted) 0f else 1f
@@ -919,7 +928,12 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                 sleepRemainMin = sleepRemainMin,
                 onDismiss = { menu = null },
                 onToast = { showToast(it) },
-                onResizeMode = { resizeMode = it; menu = null; controlsTick++ },
+                onResizeMode = {
+                    resizeMode = it
+                    state.store.tvAspectMode = it
+                    menu = null
+                    controlsTick++
+                },
                 onSleep = { minutes ->
                     sleepDeadline = if (minutes <= 0) 0L
                     else System.currentTimeMillis() + minutes * 60_000L
@@ -2559,7 +2573,9 @@ private fun PhoneFullscreen(
         ) {
             state.currentChannel?.let { ch ->
                 Row(
-                    Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                    Modifier.clip(RoundedCornerShape(10.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     ChannelLogo(ch, 36.dp)
@@ -2586,9 +2602,19 @@ private fun PhoneFullscreen(
         ) {
             Box(Modifier.fillMaxSize()) {
                 // 顶部：返回 + 台名/节目 + 睡眠/比例/锁屏/画中画
+                // 顶部渐变纱：白字白图标直接压亮画面看不清，顶部加深色渐变衬底
                 Row(
                     Modifier.align(Alignment.TopCenter).fillMaxWidth()
-.padding(horizontal = 14.dp, vertical = 12.dp),
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Yt.Bg.copy(alpha = 0.85f),
+                                    Yt.Bg.copy(alpha = 0.45f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     YtIconButton(onClick = onExit, modifier = Modifier.size(52.dp)) {
@@ -2645,9 +2671,11 @@ private fun PhoneFullscreen(
 
                 // 底部：上一台/暂停/下一台/回切/线路/收藏/列表/退出全屏。
                 // 按钮全部 weight 自适应（不再固定 70dp×9），窄屏横向不裁切。
+                // 底部渐变纱：与顶部同理，白图标压亮画面时加深色衬底
                 Row(
                     Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-.padding(horizontal = 12.dp, vertical = 16.dp),
+                        .background(Yt.ScrimGradient)
+                        .padding(horizontal = 12.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {

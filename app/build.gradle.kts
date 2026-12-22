@@ -26,24 +26,24 @@ android {
         create("tv") {
             dimension = "device"
             applicationId = "com.yunmu.tv"
-            // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 0.5.4 / 20）
-            versionCode = 40
-            versionName = "1.0.4"
+            // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 1.0.5 / 41）
+            versionCode = 41
+            versionName = "1.0.5"
         }
         create("phone") {
             dimension = "device"
             applicationId = "com.yunmu.app"
             // 约定：TV / 手机双端版本号同步升版，两 flavor 的 versionCode/versionName 保持一致
-            versionCode = 40
-            versionName = "1.0.4"
+            versionCode = 41
+            versionName = "1.0.5"
         }
     }
 
     defaultConfig {
         minSdk = 23
         targetSdk = 35
-        versionCode = 40
-        versionName = "1.0.4"
+        versionCode = 41
+        versionName = "1.0.5"
         // 通用包：同时包含 32 位与 64 位 ARM native 库（Media3 等）
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -59,6 +59,16 @@ android {
     signingConfigs {
         if (signingPropsFile.exists()) {
             create("release") {
+                // 配置文件存在但缺 key 时直接报清缺哪项：否则
+                // rootProject.file(getProperty(null)) 在配置阶段抛不直观的异常
+                val missingKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+                    .filter { signingProps.getProperty(it).isNullOrBlank() }
+                if (missingKeys.isNotEmpty()) {
+                    throw IllegalStateException(
+                        "hidden_files/signing.properties 缺少配置项：" +
+                            missingKeys.joinToString("、") + "，release 签名无法配置"
+                    )
+                }
                 storeFile = rootProject.file(signingProps.getProperty("storeFile"))
                 storePassword = signingProps.getProperty("storePassword")
                 keyAlias = signingProps.getProperty("keyAlias")

@@ -883,7 +883,7 @@ private val DeclarationSections = listOf(
     ),
     "版权声明" to listOf(
         "云幕直播的源代码版权归其作者所有，按所附开源许可证授权使用（见仓库中的 LICENSE 文件）。",
-        "本应用中使用的第三方开源组件（包括但不限于 AndroidX、Jetpack Compose、Media3 ExoPlayer）版权归其各自权利人所有，遵循其各自的开源许可证（主要为 Apache License 2.0）。",
+        "本应用中使用的第三方开源组件（包括但不限于 AndroidX、Jetpack Compose、Media3 ExoPlayer、FFmpeg）版权归其各自权利人所有，遵循其各自的开源许可证（主要为 Apache License 2.0；FFmpeg 音频解码库遵循 GNU Lesser General Public License v2.1，许可证文本见 FFmpeg 官网）。",
         "「云幕直播」名称与图标为本项目标识，未经许可不得用于冒充本项目的分发版本。频道名称、台标及节目内容涉及的商标与版权归其各自权利人所有，本项目与任何电视台、内容提供商无隶属或合作关系。"
     ),
     "免责声明" to listOf(
@@ -1097,7 +1097,10 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
                         YtPrimaryButton(
                             onClick = {
                                 // 确认添加先预检（第4项）：失败只提示、不关闭弹窗，
-                                // 方便用户放弃或重推；成功才记名并关弹窗
+                                // 方便用户放弃或重推；成功才记名并关弹窗。
+                                // 注意：这里不用 enabled=false 禁用按钮——TV 上焦点
+                                // 元素被禁用会直接丢焦点（检查更新按钮同款教训）；
+                                // 重复点击由 addPushedSource 内的 checkingSource 守卫拦截。
                                 scope.launch {
                                     if (form.addPushedSource(name, url)) {
                                         savedName = name.ifBlank { "订阅源" }
@@ -1107,7 +1110,6 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
                                     }
                                 }
                             },
-                            enabled = !form.checkingSource,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.focusRequester(confirmFocus)
                         ) {
@@ -2054,10 +2056,11 @@ private fun SourceAddForm(form: SettingsForm, big: Boolean) {
             Modifier.fillMaxWidth(), fontSize = fs,
             placeholder = "https://example.com/iptv.m3u")
     }
-    // 添加先预检（第4项）：挂起函数放协程里调；检查中禁用按钮防重复提交
+    // 添加先预检（第4项）：挂起函数放协程里调；重复提交由 addSource 内的
+    // checkingSource 守卫拦截，不用 enabled=false 禁用按钮——TV 上焦点元素
+    // 被禁用会直接丢焦点（检查更新按钮同款教训）。
     YtPrimaryButton(
         onClick = { scope.launch { form.addSource() } },
-        enabled = !form.checkingSource,
         shape = RoundedCornerShape(14.dp),
         modifier = if (big) Modifier else Modifier.fillMaxWidth()
     ) {

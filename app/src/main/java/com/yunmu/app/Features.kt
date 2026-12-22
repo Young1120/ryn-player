@@ -231,11 +231,15 @@ object UpdateCheck {
 
     /**
      * 全部端点失败时的归类：都返回 HTTP 404 说明仓库暂无发布/version.json，
-     * 其余（超时/DNS/连接失败等）为网络连不上。返回给用户看的文案。
+     * 有解析失败说明服务器返回了内容但版本信息损坏（与 404 是两回事，
+     * 别再把解析失败也标成 404），其余（超时/DNS/连接失败等）为网络连不上。
+     * 返回给用户看的文案。
      */
     fun failureMessage(errors: List<String>): String =
         if (errors.isNotEmpty() && errors.all { it.contains("HTTP 404") }) {
             "仓库暂无发布版本，暂时查不到更新"
+        } else if (errors.any { it.contains("版本信息解析失败") }) {
+            "更新服务器返回的版本信息损坏，请稍后再试"
         } else {
             "网络连不上更新服务器（已试国内镜像与 GitHub），请检查网络后重试"
         }
@@ -327,7 +331,7 @@ object UpdateCheck {
                         mapOf("Accept" to "application/vnd.github+json")
                     )
                     parseEndpoint(url, json, currentVersion)
-                        ?: throw IllegalStateException("HTTP 404（无版本信息）")
+                        ?: throw IllegalStateException("版本信息解析失败")
                 }
             }
             val releases = mutableListOf<Release>()

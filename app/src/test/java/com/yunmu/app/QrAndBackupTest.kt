@@ -49,4 +49,23 @@ class QrAndBackupTest {
         assertNull(Backup.inspect("not json"))
         assertNull(Backup.inspect("""{"app":"yunmu-live-backup","version":1}"""))
     }
+
+    @Test
+    fun backupInspectCountsOnlyImportableSources() {
+        // 计数口径须与 import 阶段 1 一致：非 http(s)、非本地地址即使带
+        // content，import 也会直接丢弃（不可信地址不导入），inspect 不能
+        // 把它计入可恢复数，否则确认弹窗的源数与实际恢复数对不上。
+        // http(s) 带 content 仍按地址恢复、空地址带 content 恢复为本地源，
+        // 这两类都计入。
+        val mixed = """{"app":"yunmu-live-backup","version":1,
+            "sources":[
+              {"name":"ok-http","url":"https://example.com/x.m3u","enabled":true},
+              {"name":"http-with-content","url":"https://example.com/y.m3u","content":"#EXTM3U","enabled":true},
+              {"name":"weird-with-content","url":"ftp://example.com/z.m3u","content":"#EXTM3U","enabled":true},
+              {"name":"local-with-content","url":"","content":"#EXTM3U","enabled":true}
+            ]}"""
+        val summary = Backup.inspect(mixed)
+        assertNotNull(summary)
+        assertEquals(3, summary!!.sourceCount)
+    }
 }

@@ -1264,6 +1264,17 @@ class Store(context: Context) {
         set(v) = prefs.edit().putBoolean("default_fallback_seeded", v).apply()
 
     /**
+     * 华视界本地源是否已播种过（SharedPreferences 标志）：
+     * 自用版 v1.0.5 起把包内 huashijie_playlist.m3u（51 台）一次性导入为
+     * 名为「华视界」的本地订阅源；只播种一次，用户删掉后不再重种，
+     * 升级覆盖安装也不重复播种。公开版包内无此 assets 文件，播种函数
+     * 读不到文件直接返回，不受影响。
+     */
+    var huashijieSeeded: Boolean
+        get() = prefs.getBoolean("huashijie_seeded", false)
+        set(v) = prefs.edit().putBoolean("huashijie_seeded", v).apply()
+
+    /**
      * 自用版上游源入库记录（归一化地址集合）：
      * upstreamAddedUrls=已通过预检入库的上游源；upstreamRemovedUrls=用户在
      * 设置里亲手删掉的上游源。启动补加时只补“既没入库、也没被用户删掉”的，
@@ -1707,11 +1718,15 @@ object MirrorUrls {
         val trimmed = url.trim()
         val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return listOf(trimmed)
         // 地址 query 含 token/签名等敏感参数时不走 jsDelivr 镜像，
-        // 避免把凭证泄露给第三方 CDN，只直连原地址；普通参数保留并带到镜像
-        val sensitiveQuery = parsed.query?.lowercase(Locale.ROOT)?.let { q ->
-            listOf("token", "sign", "auth", "key=", "password", "secret", "session")
-                .any { it in q }
-        } == true
+        // 避免把凭证泄露给第三方 CDN，只直连原地址；普通参数保留并带到镜像。
+        // 按参数名精确匹配：子串匹配会误伤无辜参数（如 ?design=1 含 "sign"、
+        // ?monkey=1 含 "key="），白白丢掉镜像兜底。
+        val sensitiveQuery = parsed.query?.split('&')
+            ?.any { param ->
+                param.substringBefore('=').trim().lowercase(Locale.ROOT) in
+                    setOf("token", "sign", "auth", "key", "apikey", "api_key",
+                        "api-key", "access_token", "password", "secret", "session")
+            } == true
         if (sensitiveQuery) return listOf(trimmed)
         val host = parsed.host.lowercase(Locale.ROOT)
         val segments = parsed.path.split('/').filter { it.isNotEmpty() }
