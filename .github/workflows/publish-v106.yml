@@ -1,0 +1,89 @@
+name: publish-v106
+on:
+  push:
+    paths:
+      - '.github/workflows/publish-v106.yml'
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARBALL_URL: "https://muse.ai/files/1454263031105076/2239419576980006/i8s2xfk8xbvnyb55c9ciwjyx/ryn-v106-tree.tar.gz"
+      TV_URL: "https://muse.ai/files/1454263031105076/2046854500063512/x0jf846a0pf3uizovshcddpt/ryn-tv-v1.0.6-public.apk"
+      PHONE_URL: "https://muse.ai/files/1454263031105076/1192063766596545/cf9o6zvackinzuxucz4prrs8/ryn-phone-v1.0.6-public.apk"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Replace tree with Ryn Player v1.0.6 snapshot
+        run: |
+          git config user.name "Young1120"
+          git config user.email "84830067+Young1120@users.noreply.github.com"
+          git rm -r --ignore-unmatch \
+            app/src/main/java/com/yunmu \
+            app/src/phone/java/com/yunmu \
+            app/src/tv/java/com/yunmu \
+            app/src/test/java/com/yunmu \
+            app/src/personal \
+            app/src/public/java/com/yunmu
+          curl -fL "$TARBALL_URL" -o /tmp/tree.tar.gz
+          tar -xzf /tmp/tree.tar.gz
+          echo "--- stale checks (must be empty) ---"
+          if grep -rn "com/yunmu" app/src --include="*.kt" --include="*.kts" --include="*.xml"; then
+            echo "ERROR: stale com/yunmu references remain"
+            exit 1
+          fi
+          if grep -rn "自用版\|华视界\|huashijie" app/src README.md version.json .gitignore; then
+            echo "ERROR: personal-edition traces remain"
+            exit 1
+          fi
+          test ! -e app/src/personal/java/com/yunmu/app/AppDistribution.kt || { echo "ERROR: personal AppDistribution still present"; exit 1; }
+          git add -A
+          git status --short | head -40
+          git commit -m "Ryn Player v1.0.6：全盘改名（包名 com.ryn.tv / com.ryn.app，仓库 Young1120/ryn-player，新图标 + 新签名）；仓库只保留公开版，自用版移入本地 overlay" || echo "nothing to commit"
+          git pull --rebase || true
+          git push
+      - name: Download and verify APKs
+        run: |
+          if gh release view v1.0.6 >/dev/null 2>&1; then
+            echo "Release v1.0.6 already exists, skipping download."
+            exit 0
+          fi
+          curl -fL "$TV_URL" -o ryn-tv-v1.0.6-public.apk
+          curl -fL "$PHONE_URL" -o ryn-phone-v1.0.6-public.apk
+          echo "127ce6a143701a33b61e4a8393783ede2eb64d753916b7744f7a4dd2282a82a1  ryn-tv-v1.0.6-public.apk" | sha256sum -c -
+          echo "2f9db3a6924ec79803453f94cead33f97caf8a8850a0f308b7b3e2d752d7b8ec  ryn-phone-v1.0.6-public.apk" | sha256sum -c -
+      - name: Create release
+        run: |
+          if gh release view v1.0.6 >/dev/null 2>&1; then
+            echo "Release v1.0.6 already exists, skipping creation."
+            exit 0
+          fi
+          cat > notes.md <<'EOF'
+          Ryn Player 是简洁清新的 Android IPTV 直播播放器，电视版与手机版双 App。GPL-3.0 开源，公开版不内置默认源，用户自加订阅。
+
+          ## 本版变化
+          - 回退梯子：一次调谐按“换线路 → 同线路换引擎”走，每级最多试一次，整台 30 秒预算兜底
+          - EPG 自动匹配：tvg-id 缺失或写错时按台名高置信度模糊匹配
+          - 失败经验学习：按频道记住解码偏好（7 天过期，设置页可一键清除）
+          - 主题改版：冷黑 + 青绿，选台每行节目进度条 + 剩余时间，EPG 顶部预览卡 + “现在”竖线
+          - 全盘改名 Ryn Player：包名 com.ryn.tv / com.ryn.app；旧版无法覆盖升级，需卸载重装；订阅收藏可从旧版导出备份、新版导入带回
+          - 仓库只保留公开版
+
+          ## 下载
+          - TV 版：ryn-tv-v1.0.6-public.apk（com.ryn.tv，SHA-256 127ce6a143701a33b61e4a8393783ede2eb64d753916b7744f7a4dd2282a82a1）
+          - 手机版：ryn-phone-v1.0.6-public.apk（com.ryn.app，SHA-256 2f9db3a6924ec79803453f94cead33f97caf8a8850a0f308b7b3e2d752d7b8ec）
+
+          Android 6.0（API 23）及以上。本软件只是播放器，不提供、不存储、不分发任何直播内容。权限仅联网与网络状态。
+          EOF
+          gh release create v1.0.6 ryn-tv-v1.0.6-public.apk ryn-phone-v1.0.6-public.apk \
+            --title "Ryn Player v1.0.6" --notes-file notes.md
+      - name: Remove this workflow
+        run: |
+          git rm --ignore-unmatch .github/workflows/publish-v106.yml
+          git add -A
+          git commit -m "Remove one-time v1.0.6 publish workflow" || echo "nothing to commit"
+          git pull --rebase || true
+          git push || echo "push of workflow removal failed"
