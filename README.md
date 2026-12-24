@@ -1,15 +1,15 @@
-# 云幕直播（YunMu Live）
+# Ryn Player
 
-**一屏万象，云端直连。**
+**Ryn Player，让播放更简单。**
 
-YunMu Live — a clean IPTV player. 简洁清新的 Android IPTV 直播播放器，电视版与手机版两个独立应用，版本号同步。
+Ryn Player — a clean IPTV player. 简洁清新的 Android IPTV 直播播放器，电视版与手机版两个独立应用，版本号同步。
 
-> 云幕直播只是一个播放器：它不提供、不存储、不分发任何直播频道或影视内容。频道列表来自用户添加的 M3U/TXT 订阅地址，播放内容来自订阅源指向的第三方服务器。
+> Ryn Player 只是一个播放器：它不提供、不存储、不分发任何直播频道或影视内容。频道列表来自用户添加的 M3U/TXT 订阅地址，播放内容来自订阅源指向的第三方服务器。
 
 ## 功能特性
 
-- **电视版**（`com.yunmu.tv`）：确认键纯选台面板（分组 | 频道 | 节目预览，分组栏不跳栏、→ 进频道栏）；播放中按 ↓ 呼出底部快捷工具条（节目指南/收藏/回切/刷新/比例/静音/切线路/设置/更多，即时生效不离开画面）；←→ 换台
-- **手机版**（`com.yunmu.app`）：单屏结构（播放区 + 频道/节目单/收藏/设置），全屏播放、手势调亮度音量、画中画
+- **电视版**（`com.ryn.tv`）：确认键纯选台面板（分组 | 频道 | 节目预览，分组栏不跳栏、→ 进频道栏）；播放中按 ↓ 呼出底部快捷工具条（节目指南/收藏/回切/刷新/比例/静音/切线路/设置/更多，即时生效不离开画面）；←→ 换台
+- **手机版**（`com.ryn.app`）：单屏结构（播放区 + 频道/节目单/收藏/设置），全屏播放、手势调亮度音量、画中画
 - 多订阅源聚合、同名频道多线路合并；添加方式：手动输入、扫码推送（手机扫码粘贴地址，临时页面 5 分钟自动关闭）、本地文件导入（m3u/txt）
 - 自动切换线路：起播超时（10 秒）、持续卡顿（缓冲 8 秒或 30 秒内反复缓冲 3 次）自动换下一线路，先同线路重连一次；稳定播放 30 秒记住好线路，下次优先使用；可在设置「播放」关闭
 - EPG 节目单（自动采用订阅 m3u 的 x-tvg-url，手动填写优先；本地缓存，断网也能看）、台标、频道搜索、收藏、最近观看
@@ -18,7 +18,7 @@ YunMu Live — a clean IPTV player. 简洁清新的 Android IPTV 直播播放器
 - 节目搜索（搜节目名定位频道，正在播直接播放、已播可回看）
 - 回看 catch-up（m3u catchup 属性，节目单已播节目可回看，返回直播一键切换）
 - 频道隐藏/恢复、收藏排序、频道排序（默认/名称/收藏优先）
-- 更新检查（设置「关于」手动检查，可选启动自动检查，默认关；先读仓库 version.json 的 jsDelivr 国内镜像、再兜底 GitHub Releases，国内网络可用；只跳转下载页不自动安装。仓库 https://github.com/Young1120/yunmu-live）
+- 更新检查（设置「关于」手动检查，可选启动自动检查，默认关；先读仓库 version.json 的 jsDelivr 国内镜像、再兜底 GitHub Releases，国内网络可用；只跳转下载页不自动安装。仓库 https://github.com/Young1120/ryn-player）
 - 本地备份/恢复：订阅、收藏、设置导出为 JSON 文件，换机可恢复
 - 自定义 User-Agent / Referer（全局与频道级）
 - 权限极简：仅联网与网络状态；不收集用户数据，无广告与统计 SDK
@@ -62,12 +62,12 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties
 
 双 flavor 共享源码，靠 `AppFlavor.IS_TV` 分发界面；minSdk 23，targetSdk 35，通用包同时包含 armeabi-v7a 与 arm64-v8a。
 
-release 签名自备：把 `signing.properties`（含 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`）放到工程目录之外的 `../hidden_files/`；没有该文件时 release 包不签名。签名文件与密钥切勿提交到仓库（`.gitignore` 已覆盖 `local.properties`、`*.keystore`、`signing.properties`）。
+release 签名自备：把 `ryn-signing.properties`（含 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`）放到工程目录之外的 `../hidden_files/`；没有该文件时 release 包不签名。签名文件与密钥切勿提交到仓库（`.gitignore` 已覆盖 `local.properties`、`*.keystore`、`signing.properties`、`ryn-signing.properties`）。
 
 ## 发版流程（维护者）
 
 1. 双端同步升版（versionCode/versionName、`AppState.CURRENT_VERSION`、设置关于页版本号一致），构建 TV/手机两个 release APK 并核对签名与 SHA-256。
-2. 同步更新仓库根目录 `version.json`（`version`、`name`、`notes`、`url`）——更新检查先读它的 jsDelivr 镜像（`cdn.jsdelivr.net/gh/Young1120/yunmu-live@main/version.json`），漏改会导致用户查不到新版。
+2. 同步更新仓库根目录 `version.json`（`version`、`name`、`notes`、`url`）——更新检查先读它的 jsDelivr 镜像（`cdn.jsdelivr.net/gh/Young1120/ryn-player@main/version.json`），漏改会导致用户查不到新版。
 3. 提交推送后，在 GitHub 建 Release（tag 如 `v0.5.8`），上传双端 APK，发布说明与 `version.json` 的 notes 保持一致。
 
 ## 隐私说明
@@ -76,11 +76,11 @@ release 签名自备：把 `signing.properties`（含 `storeFile` / `storePasswo
 
 ## 版权声明
 
-云幕直播的源代码版权归其作者所有，按所附开源许可证授权使用（见仓库中的 LICENSE 文件）。
+Ryn Player 的源代码版权归其作者所有，按所附开源许可证授权使用（见仓库中的 LICENSE 文件）。
 
 本应用中使用的第三方开源组件（包括但不限于 AndroidX、Jetpack Compose、Media3 ExoPlayer、FFmpeg）版权归其各自权利人所有，遵循其各自的开源许可证（主要为 Apache License 2.0；FFmpeg 音频解码库遵循 GNU Lesser General Public License v2.1，许可证文本见 FFmpeg 官网）。
 
-「云幕直播」名称与图标为本项目标识，未经许可不得用于冒充本项目的分发版本。频道名称、台标及节目内容涉及的商标与版权归其各自权利人所有，本项目与任何电视台、内容提供商无隶属或合作关系。
+「Ryn Player」名称与图标为本项目标识，未经许可不得用于冒充本项目的分发版本。频道名称、台标及节目内容涉及的商标与版权归其各自权利人所有，本项目与任何电视台、内容提供商无隶属或合作关系。
 
 ## 免责声明
 

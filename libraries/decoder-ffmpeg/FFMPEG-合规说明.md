@@ -27,7 +27,7 @@ mp3 解码器（MPEG 音频 Layer I/II/III）是 FFmpeg 自有实现，
 
 ## 与本工程 GPL-3.0 的关系
 
-云幕直播本工程是 GPL-3.0 开源（见工程根目录 `LICENSE`）。
+Ryn Player 本工程是 GPL-3.0 开源（见工程根目录 `LICENSE`）。
 LGPL 代码可以合进 GPL 工程（LGPL 明确允许按 GPL 再许可），
 两者不冲突。FFmpeg 部分仍按 LGPL-2.1 保留其许可证声明，
 不改写成 GPL。

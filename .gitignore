@@ -6,8 +6,10 @@ local.properties
 *.keystore
 *.jks
 signing.properties
-# 自用版默认订阅源只放构建机本地，不进公开仓库（公开版不内置默认源的约定）
-app/src/personal/assets/
+# 本地分发 overlay 只放构建机本地，不进仓库（公开版不内置默认源的约定；
+# 见 ../hidden_files/personal-overlay/README.md）
+app/src/personal/
+app/src/testPersonal/
 # FFmpeg 源码与编译产物（按 libraries/decoder-ffmpeg/BUILD-MP3.md 本地构建，不进仓库）
 libraries/decoder-ffmpeg/src/main/jni/ffmpeg/
 *.apk
@@ -15,3 +17,5 @@ libraries/decoder-ffmpeg/src/main/jni/ffmpeg/
 captures/
 .externalNativeBuild/
 .cxx/
+
+ryn-signing.properties

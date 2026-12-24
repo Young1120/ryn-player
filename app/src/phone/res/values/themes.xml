@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- 手机版奶油浅色主题：状态栏/导航栏奶油底 + 深色图标 -->
-    <style name="Theme.Yunmu" parent="android:Theme.Material.Light.NoActionBar">
+    <style name="Theme.Ryn" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">#FFF6EC</item>
         <item name="android:colorAccent">#F97316</item>
         <item name="android:statusBarColor">#FFF6EC</item>

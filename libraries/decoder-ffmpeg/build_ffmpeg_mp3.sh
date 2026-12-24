@@ -1,5 +1,5 @@
 #!/bin/bash
-# 云幕直播专用：只编 FFmpeg 的 mp3 解码器（覆盖 MP1/MP2/MP3），供
+# Ryn Player 专用：只编 FFmpeg 的 mp3 解码器（覆盖 MP1/MP2/MP3），供
 # Media3 decoder_ffmpeg 扩展软解 MP2 音频用。
 # 由上游 build_ffmpeg.sh（同目录，Media3 1.5.1 原样）精简而来：
 # 只保留 armeabi-v7a / arm64-v8a 两个架构（本工程 abiFilters 只要这两个，

@@ -7,11 +7,11 @@ plugins {
 }
 
 android {
-    namespace = "com.yunmu.app"
+    namespace = "com.ryn.app"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
 
-    // 分发维度：public 公开版（无默认源）/ personal 自用版（内置默认源）。
+    // 分发维度：仓库只保留 public 公开版（无默认源）。
     // 注意：不用 buildConfigField（BuildConfig 分发曾触发 Worker Daemon 连接失败），
     // 分发标记改放 flavor 源码集的 AppDistribution.kt（与 AppFlavor.kt 同模式）。
     flavorDimensions += "device"
@@ -20,38 +20,35 @@ android {
         create("public") {
             dimension = "distribution"
         }
-        create("personal") {
-            dimension = "distribution"
-        }
         create("tv") {
             dimension = "device"
-            applicationId = "com.yunmu.tv"
-            // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 1.0.5 / 41）
-            versionCode = 41
-            versionName = "1.0.5"
+            applicationId = "com.ryn.tv"
+            // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 1.0.6 / 42）
+            versionCode = 42
+            versionName = "1.0.6"
         }
         create("phone") {
             dimension = "device"
-            applicationId = "com.yunmu.app"
+            applicationId = "com.ryn.app"
             // 约定：TV / 手机双端版本号同步升版，两 flavor 的 versionCode/versionName 保持一致
-            versionCode = 41
-            versionName = "1.0.5"
+            versionCode = 42
+            versionName = "1.0.6"
         }
     }
 
     defaultConfig {
         minSdk = 23
         targetSdk = 35
-        versionCode = 41
-        versionName = "1.0.5"
+        versionCode = 42
+        versionName = "1.0.6"
         // 通用包：同时包含 32 位与 64 位 ARM native 库（Media3 等）
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
     }
 
-    // release 签名信息放在工程外的 hidden_files/signing.properties，不进源码
-    val signingPropsFile = rootProject.file("../hidden_files/signing.properties")
+    // release 签名信息放在工程外的 hidden_files/ryn-signing.properties，不进源码
+    val signingPropsFile = rootProject.file("../hidden_files/ryn-signing.properties")
     val signingProps = Properties()
     if (signingPropsFile.exists()) {
         signingPropsFile.inputStream().use { signingProps.load(it) }
@@ -65,7 +62,7 @@ android {
                     .filter { signingProps.getProperty(it).isNullOrBlank() }
                 if (missingKeys.isNotEmpty()) {
                     throw IllegalStateException(
-                        "hidden_files/signing.properties 缺少配置项：" +
+                        "hidden_files/ryn-signing.properties 缺少配置项：" +
                             missingKeys.joinToString("、") + "，release 签名无法配置"
                     )
                 }
@@ -175,3 +172,9 @@ configurations.all {
         )
     }
 }
+
+// 本地分发扩展点：构建机本地的扩展脚本（不在仓库中）存在时应用，
+// 由它注册额外的分发 flavor 与源码集；不存在时只编公开版。
+// 扩展脚本与本地分发文件都在 ../hidden_files/personal-overlay/，见其 README。
+val distributionExt = rootProject.file("../hidden_files/personal-overlay/overlay.gradle")
+if (distributionExt.exists()) apply(from = distributionExt)

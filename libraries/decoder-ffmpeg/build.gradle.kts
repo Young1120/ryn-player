@@ -1,4 +1,4 @@
-// 云幕直播引入的 Media3 FFmpeg 音频解码扩展（只用于 MP1/MP2/MP3 软解兜底）。
+// Ryn Player 引入的 Media3 FFmpeg 音频解码扩展（只用于 MP1/MP2/MP3 软解兜底）。
 // 来源：androidx/media 仓库 1.5.1 标签下的 libraries/decoder_ffmpeg，
 // Java/JNI 源码原样复制（Apache 2.0），只把构建文件由上游的 Groovy
 // build.gradle 改写为本工程统一的 Kotlin DSL；上游构建文件依赖 media3
