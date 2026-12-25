@@ -511,9 +511,10 @@ private fun YtTextField(
                 .clip(shape)
                 .background(Yt.Card)
                 .border(if (focused) 3.dp else 1.dp, if (focused) Yt.Accent else Yt.Outline, shape)
+                // clickable 自带可聚焦节点，再叠 .focusable() 会造出两个焦点目标，
+                // onFocusChanged 只盯其中一个，失焦事件可能送不到，高亮会残留（同左菜单）。
                 .onFocusChanged { focused = it.isFocused }
                 .clickable { editing = true }
-                .focusable()
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
             Column {
@@ -1524,6 +1525,10 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
     }
     var section by rememberSaveable { mutableIntStateOf(0) }
     val sections = listOf("订阅源", "节目单", "请求头", "播放", "备份恢复", "关于", "版权与免责")
+    // 焦点高亮单一事实源：同一时刻最多一行获得焦点高亮。逐行 remember 的
+    // focused 布尔各自为政，丢一个失焦事件就会两行同时亮（v1.0.6 真机反馈）；
+    // 丢了的失焦事件下次获得焦点时会被新行的获得事件覆盖，旧行自动恢复。
+    var focusedSection by remember { mutableIntStateOf(-1) }
     // 打开设置初始焦点落当前分类（旋转/重建后恢复到原分类），遥控器立刻可操作
     val sectionFocusers = remember { sections.map { FocusRequester() } }
     LaunchedEffect(Unit) {
@@ -1548,7 +1553,11 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
             sections.forEachIndexed { i, name ->
-                var focused by remember { mutableStateOf(false) }
+                // 焦点只高亮，确认键才切页，避免路过分类就跳页丢位置。
+                // clickable 自带可聚焦节点，再叠 .focusable() 会造出两个焦点目标，
+                // onFocusChanged 只盯其中一个，失焦事件可能送不到，旧行高亮就残留——
+                // 所以去掉多余的 .focusable()，焦点状态收到父级单一事实源里。
+                val focused = focusedSection == i
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                         .background(
@@ -1559,9 +1568,11 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                             if (focused || section == i) Yt.Cream else Yt.BtnBorder,
                             RoundedCornerShape(16.dp)
                         )
-                        .onFocusChanged { focused = it.isFocused } // 焦点只高亮，确认键才切页，避免路过分类就跳页丢位置
+                        .onFocusChanged {
+                            if (it.isFocused) focusedSection = i
+                            else if (focusedSection == i) focusedSection = -1
+                        }
                         .focusRequester(sectionFocusers[i])
-                        .focusable()
                         .clickable { section = i }
                         .padding(horizontal = 18.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically

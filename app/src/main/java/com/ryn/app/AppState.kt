@@ -275,7 +275,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用（升版时与 versionName 同步改） */
-        const val CURRENT_VERSION = "1.0.6"
+        const val CURRENT_VERSION = "1.0.7"
         /** 启用订阅源上限：超过只加载前 50 个（防误导入海量源拖垮刷新） */
         const val MAX_SOURCES = 50
         /** 节目预约上限 */

@@ -18,7 +18,6 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -2954,7 +2953,6 @@ private fun PhoneMenuSheet(
                 .clip(RoundedCornerShape(16.dp)).background(Yt.OverlayCard)
                 .border(1.dp, Yt.OverlayBorder, RoundedCornerShape(16.dp))
                 .focusRequester(sheetFocus)
-                .focusable()
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null
@@ -3377,7 +3375,7 @@ private fun PhoneChannelMenuDialog(
             MenuOption(
                 if (isFavorite) "取消收藏" else "收藏",
                 selected = isFavorite,
-                modifier = Modifier.focusRequester(firstOptionFocus).focusable()
+                modifier = Modifier.focusRequester(firstOptionFocus)
             ) {
                 state.toggleFavorite(channel)
                 onToast(

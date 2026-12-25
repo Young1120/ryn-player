@@ -23,24 +23,24 @@ android {
         create("tv") {
             dimension = "device"
             applicationId = "com.ryn.tv"
-            // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 1.0.6 / 42）
-            versionCode = 42
-            versionName = "1.0.6"
+            // 约定：TV / 手机双端版本号同步升版，两 flavor 保持一致（当前 1.0.7 / 43）
+            versionCode = 43
+            versionName = "1.0.7"
         }
         create("phone") {
             dimension = "device"
             applicationId = "com.ryn.app"
             // 约定：TV / 手机双端版本号同步升版，两 flavor 的 versionCode/versionName 保持一致
-            versionCode = 42
-            versionName = "1.0.6"
+            versionCode = 43
+            versionName = "1.0.7"
         }
     }
 
     defaultConfig {
         minSdk = 23
         targetSdk = 35
-        versionCode = 42
-        versionName = "1.0.6"
+        versionCode = 43
+        versionName = "1.0.7"
         // 通用包：同时包含 32 位与 64 位 ARM native 库（Media3 等）
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")

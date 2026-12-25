@@ -1427,7 +1427,6 @@ private fun TvTrackOption(
                 RoundedCornerShape(12.dp)
             )
             .onFocusChanged { focused = it.isFocused }
-            .focusable()
             .clickable { onClick() }
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -2400,7 +2399,6 @@ private fun TvToolButton(
                 RoundedCornerShape(12.dp)
             )
             .onFocusChanged { focused = it.isFocused; if (it.isFocused) onFocus() }
-            .focusable()
             .clickable { onClick() }
             .padding(horizontal = 4.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -2450,7 +2448,6 @@ private fun TvGroupItem(
                 event.type == KeyEventType.KeyDown &&
                     (onPreviewKey?.invoke(event.nativeKeyEvent) ?: false)
             }
-            .focusable()
             .clickable { onClick() }
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -2637,7 +2634,6 @@ private fun TvProgrammeResults(
                                 RoundedCornerShape(16.dp)
                             )
                             .onFocusChanged { focused = it.isFocused }
-                            .focusable()
                             .clickable {
                                 if (handleProgrammeAction(
                                         state, hit.channel, hit.programme, onToast
@@ -3024,7 +3020,6 @@ private fun TvEpgGuide(
                                                         Modifier
                                                     }
                                                 )
-                                                .focusable()
                                                 .clickable {
                                                     state.playChannelAt(index)
                                                     onPlayed()
@@ -3155,7 +3150,6 @@ private fun TvEpgGuide(
                                                                     Modifier
                                                                 }
                                                             )
-                                                            .focusable()
                                                             .clickable {
                                                                 if (handleProgrammeAction(
                                                                         state, channel,
