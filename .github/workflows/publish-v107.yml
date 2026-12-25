@@ -1,0 +1,86 @@
+name: publish-v107
+on:
+  push:
+    paths:
+      - '.github/workflows/publish-v107.yml'
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARBALL_URL: "https://muse.ai/files/1454263031105076/1187074073682603/7rslau9z1zbnihiq24gz40cl/ryn-v107-tree.tar.gz"
+      TV_URL: "https://muse.ai/files/1454263031105076/1486554286966705/8a3o9e8zmkyy7v4qeo6ifsiv/ryn-tv-v1.0.7-public.apk"
+      PHONE_URL: "https://muse.ai/files/1454263031105076/1158798277060477/2z0oqb0wlep3n6a3hnqviy6n/ryn-phone-v1.0.7-public.apk"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Replace tree with Ryn Player v1.0.7 snapshot
+        run: |
+          git config user.name "Young1120"
+          git config user.email "84830067+Young1120@users.noreply.github.com"
+          git rm -r --ignore-unmatch \
+            app/src/main/java/com/yunmu \
+            app/src/phone/java/com/yunmu \
+            app/src/tv/java/com/yunmu \
+            app/src/test/java/com/yunmu \
+            app/src/personal \
+            app/src/public/java/com/yunmu
+          curl -fL "$TARBALL_URL" -o /tmp/tree.tar.gz
+          tar -xzf /tmp/tree.tar.gz
+          echo "--- stale checks (must be empty) ---"
+          if grep -rn "com/yunmu" app/src --include="*.kt" --include="*.kts" --include="*.xml"; then
+            echo "ERROR: stale com/yunmu references remain"
+            exit 1
+          fi
+          if grep -rn "自用版\|华视界\|huashijie" app/src README.md version.json .gitignore; then
+            echo "ERROR: personal-edition traces remain"
+            exit 1
+          fi
+          test ! -e app/src/personal/java/com/yunmu/app/AppDistribution.kt || { echo "ERROR: personal AppDistribution still present"; exit 1; }
+          git add -A
+          git status --short | head -40
+          git commit -m "Ryn Player v1.0.7：修复焦点高亮残留（设置页切分类后旧分类不再一直亮着；工具条、EPG、选台页、手机菜单同类问题一并修复）" || echo "nothing to commit"
+          git pull --rebase || true
+          git push
+      - name: Download and verify APKs
+        run: |
+          if gh release view v1.0.7 >/dev/null 2>&1; then
+            echo "Release v1.0.7 already exists, skipping download."
+            exit 0
+          fi
+          curl -fL "$TV_URL" -o ryn-tv-v1.0.7-public.apk
+          curl -fL "$PHONE_URL" -o ryn-phone-v1.0.7-public.apk
+          echo "5cf3c86408e5bcba65258f67f8a22b7ea6ebe582cc6db6da605135a9d112515d  ryn-tv-v1.0.7-public.apk" | sha256sum -c -
+          echo "07a611bd284cef8085052f33b44a58cb58c80b5e86efd89440205153a11ccdcf  ryn-phone-v1.0.7-public.apk" | sha256sum -c -
+      - name: Create release
+        run: |
+          if gh release view v1.0.7 >/dev/null 2>&1; then
+            echo "Release v1.0.7 already exists, skipping creation."
+            exit 0
+          fi
+          cat > notes.md <<'EOF'
+          Ryn Player 是简洁清新的 Android IPTV 直播播放器，电视版与手机版双 App。GPL-3.0 开源，公开版不内置默认源，用户自加订阅。
+
+          ## 本版变化
+          - 修复焦点高亮残留：TV 设置页切分类后，上一个分类不再一直亮着
+          - 同类问题一并修复：播放页工具条、EPG 指南、选台页、手机菜单的焦点高亮残留
+          - 其余功能与 v1.0.6 一致：回退梯子（整台 30 秒预算）、EPG 自动匹配、失败经验学习（解码偏好 7 天过期）、冷黑 + 青绿主题
+
+          ## 下载
+          - TV 版：ryn-tv-v1.0.7-public.apk（com.ryn.tv，SHA-256 5cf3c86408e5bcba65258f67f8a22b7ea6ebe582cc6db6da605135a9d112515d）
+          - 手机版：ryn-phone-v1.0.7-public.apk（com.ryn.app，SHA-256 07a611bd284cef8085052f33b44a58cb58c80b5e86efd89440205153a11ccdcf）
+
+          Android 6.0（API 23）及以上。本软件只是播放器，不提供、不存储、不分发任何直播内容。权限仅联网与网络状态。
+          EOF
+          gh release create v1.0.7 ryn-tv-v1.0.7-public.apk ryn-phone-v1.0.7-public.apk \
+            --title "Ryn Player v1.0.7" --notes-file notes.md
+      - name: Remove this workflow
+        run: |
+          git rm --ignore-unmatch .github/workflows/publish-v107.yml
+          git add -A
+          git commit -m "Remove one-time v1.0.7 publish workflow" || echo "nothing to commit"
+          git pull --rebase || true
+          git push || echo "push of workflow removal failed"
