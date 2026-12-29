@@ -210,8 +210,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // dispatchKeyEvent 已先处理媒体键，这里兜底（理论上不会重复触发）
-        if (event != null && handleMediaKey(event)) return true
+        // dispatchKeyEvent 已先处理过媒体键（未消费的键才会走到这里），
+        // 这里不再调 handleMediaKey：同一个键调两次是埋点，keyHandler
+        // 将来若对媒体键产生副作用，第二次调用会读到已变的状态
         return super.onKeyDown(keyCode, event)
     }
 

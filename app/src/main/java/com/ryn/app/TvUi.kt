@@ -102,6 +102,7 @@ import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
 import androidx.media3.ui.AspectRatioFrameLayout
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -220,7 +221,12 @@ fun TvApp(state: AppState, activity: MainActivity) {
             }
         }
     }
-    fun closePanel() { showPanel = false; restoreCardFocus() }
+    fun closePanel() {
+        // 同步复位 panelDialogOpen：只关面板不复位时，媒体键换台会一直被拦
+        panelDialogOpen = false
+        showPanel = false
+        restoreCardFocus()
+    }
     fun closeToolbar() { showMoreTools = false; showToolbar = false; restoreCardFocus() }
     // 指南/设置/详情/音轨都从工具条进入：关闭后回到工具条并聚焦入口按钮
     fun closeGuide() {
@@ -261,6 +267,8 @@ fun TvApp(state: AppState, activity: MainActivity) {
         }
     }
     fun seekCatchupBy(deltaMs: Long) {
+        // 快进/快退也是操作：刷新工具条 8 秒计时，不在中途自动关闭
+        touch()
         seekCatchupTo(state.player.currentPosition.coerceAtLeast(0L) + deltaMs)
         showToast(
             if (deltaMs < 0) "快退 ${-deltaMs / 1000} 秒" else "快进 ${deltaMs / 1000} 秒"
@@ -827,6 +835,7 @@ fun TvApp(state: AppState, activity: MainActivity) {
                 state = state,
                 onInteraction = { touch() },
                 onPlay = { idx ->
+                    panelDialogOpen = false
                     showPanel = false
                     state.playChannelAt(idx)
                 },
@@ -973,7 +982,9 @@ private fun TvCatchupProgressBar(
     modifier: Modifier = Modifier,
     onSeekFraction: (Float) -> Unit,
     onSeekBy: (Long) -> Unit,
-    onTogglePlay: () -> Unit
+    onTogglePlay: () -> Unit,
+    // 进度条上的任何操作都刷新工具条 8 秒计时（否则连续快进中途被关）
+    onInteraction: () -> Unit = {}
 ) {
     var focused by remember { mutableStateOf(false) }
     val fraction = if (durationMs > 0) {
@@ -1001,14 +1012,17 @@ private fun TvCatchupProgressBar(
                             } else {
                                 when (event.nativeKeyEvent.keyCode) {
                                     KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                        onInteraction()
                                         onSeekBy(-30_000L); true
                                     }
                                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                        onInteraction()
                                         onSeekBy(30_000L); true
                                     }
                                     KeyEvent.KEYCODE_DPAD_CENTER,
                                     KeyEvent.KEYCODE_ENTER,
                                     KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                                        onInteraction()
                                         onTogglePlay(); true
                                     }
                                     else -> false
@@ -1019,6 +1033,7 @@ private fun TvCatchupProgressBar(
                         .pointerInput(durationMs) {
                             detectTapGestures { offset ->
                                 if (size.width > 0) {
+                                    onInteraction()
                                     onSeekFraction(
                                         (offset.x / size.width).coerceIn(0f, 1f)
                                     )
@@ -1028,6 +1043,7 @@ private fun TvCatchupProgressBar(
                         .pointerInput(durationMs) {
                             detectHorizontalDragGestures { change, _ ->
                                 if (size.width > 0) {
+                                    onInteraction()
                                     onSeekFraction(
                                         (change.position.x / size.width)
                                             .coerceIn(0f, 1f)
@@ -1273,6 +1289,16 @@ private fun TvChannelDetail(
                 onClick = onClose,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.focusRequester(closeFocus)
+                    .focusProperties {
+                        // 详情是 Box 覆盖层不是 Dialog：外层遮罩与内层卡片
+                        // 都是可聚焦的空点击节点，不拦会逃到上面（落卡片上
+                        // 按确认无反应，落遮罩上按确认直接关闭）；与退出
+                        // 弹窗同款做法，四向拦住
+                        left = FocusRequester.Cancel
+                        right = FocusRequester.Cancel
+                        up = FocusRequester.Cancel
+                        down = FocusRequester.Cancel
+                    }
             ) { Text("关闭（返回键）", fontSize = 16.sp, fontWeight = FontWeight.Bold) }
         }
     }
@@ -1628,6 +1654,11 @@ private fun TvPlaybackToolbar(
                 ) {
                     YtSecondaryButton(
                         onClick = { state.togglePlayPause() },
+                        // 获得焦点也刷新工具条计时：焦点在回看行内移动不重置计时
+                        // 时，工具条会在用户还在操作时自动关闭
+                        modifier = Modifier.onFocusChanged {
+                            if (it.isFocused) onInteraction()
+                        },
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Icon(
@@ -1648,7 +1679,8 @@ private fun TvPlaybackToolbar(
                         modifier = Modifier.weight(1f),
                         onSeekFraction = onSeekCatchupFraction,
                         onSeekBy = onSeekCatchupBy,
-                        onTogglePlay = { state.togglePlayPause() }
+                        onTogglePlay = { state.togglePlayPause() },
+                        onInteraction = onInteraction
                     )
                     Text(
                         "${fmtDurationMs(catchupPosMs)} / " +
@@ -1659,6 +1691,9 @@ private fun TvPlaybackToolbar(
                         onClick = {
                             state.backToLive()
                             onToast("已返回直播")
+                        },
+                        modifier = Modifier.onFocusChanged {
+                            if (it.isFocused) onInteraction()
                         },
                         shape = RoundedCornerShape(12.dp)
                     ) {
@@ -1743,8 +1778,10 @@ private fun TvPlaybackToolbar(
                 )
             }
             // 底部按键提示行（v1.0.6 方案 B，照抄 OwnTV 底部提示行位置与字号）
+            // 注意：工具条打开时 ↑↓ 并不换台——非回看态按 ↑↓ 直接关闭工具条，
+            // 回看态按 ↑↓ 只在按钮行与进度行之间移焦点；别写成「换台」
             Text(
-                "↑↓ 换台 · ←→ 选按钮 · 确认 执行 · 返回 关闭",
+                "↑↓ 关闭/移行 · ←→ 选按钮 · 确认 执行 · 返回 关闭",
                 color = Yt.TextMuted, fontSize = Yt.TypeLabel.sp
             )
             if (!prevName.isNullOrBlank()) {
@@ -1840,7 +1877,10 @@ private fun TvPlaybackToolbar(
                             })
                         }
                     }
-                    moreItems.chunked(3).forEachIndexed { rowIdx, rowItems ->
+                    // 末行网格项向下也要拦：否则焦点可能越过「关闭」按钮，
+                    // 落到被遮罩盖住的工具条按钮上
+                    val moreRows = moreItems.chunked(3)
+                    moreRows.forEachIndexed { rowIdx, rowItems ->
                         Row(
                             Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1852,6 +1892,7 @@ private fun TvPlaybackToolbar(
                                     // 末行不满 3 个时行尾右键同样不逃逸
                                     cancelRight = colIdx == rowItems.lastIndex,
                                     cancelUp = rowIdx == 0,
+                                    cancelDown = rowIdx == moreRows.lastIndex,
                                     modifier = Modifier.weight(1f)
                                         .then(
                                             if (rowIdx == 0 && colIdx == 0) {
@@ -1919,6 +1960,9 @@ private fun TvChannelPanel(
     LaunchedEffect(showSearch, query) {
         onDialogOpenChange(showSearch || query.isNotBlank())
     }
+    // 面板离开组合时复位上报：onPlay/closePanel 之外还有超时自动关闭等
+    // 路径，任何一条漏复位都会让 panelDialogOpen 残留、媒体键一直被拦
+    DisposableEffect(Unit) { onDispose { onDialogOpenChange(false) } }
     // 恢复的分组已不存在时回「全部」
     LaunchedEffect(groups) {
         if (selectedGroup !in groups) {
@@ -1983,7 +2027,14 @@ private fun TvChannelPanel(
                 // 返回关搜索弹窗后焦点恢复到搜索项，不丢焦点
                 delay(80)
                 focusGroup(-1)
-            } else query = ""
+            } else {
+                query = ""
+                // 只清搜索词时焦点同样可能悬空（正落在随 query 清空
+                // 而消失的节目结果行上）：与关弹窗分支对称，恢复到
+                // 分组栏「搜索」项，不丢焦点
+                delay(80)
+                focusGroup(-1)
+            }
         }
     }
     fun focusChannelList() {
@@ -2371,6 +2422,7 @@ private fun TvToolButton(
     cancelLeft: Boolean = false,
     cancelRight: Boolean = false,
     cancelUp: Boolean = false,
+    cancelDown: Boolean = false,
     onFocus: () -> Unit,
     onClick: () -> Unit
 ) {
@@ -2385,6 +2437,7 @@ private fun TvToolButton(
                 if (cancelLeft) left = FocusRequester.Cancel
                 if (cancelRight) right = FocusRequester.Cancel
                 if (cancelUp) up = FocusRequester.Cancel
+                if (cancelDown) down = FocusRequester.Cancel
             }
             .height(52.dp)
             .graphicsLayer {
@@ -2748,6 +2801,9 @@ private fun TvEpgGuide(
     val hScroll = rememberScrollState()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    // 横向跟随滚动任务：快速连按方向键时先取消未完成的动画，
+    // 否则多个 animateScrollTo 同时作用于同一 ScrollState 会抖动/抢跑
+    var epgScrollJob by remember { mutableStateOf<Job?>(null) }
     val pxPerMinute = 3f
     val gridWidthDp = 1440f * pxPerMinute
     val channelColDp = 248f
@@ -2762,7 +2818,15 @@ private fun TvEpgGuide(
         cal.add(java.util.Calendar.DAY_OF_YEAR, selectedOffset)
         cal.timeInMillis
     }
-    val nowMs = System.currentTimeMillis()
+    // “现在”时间按分钟 tick：组合期一次性取值会让时间线与节目状态
+    // 冻结，指南常开跨过节目边界也不刷新
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(60_000)
+            nowMs = System.currentTimeMillis()
+        }
+    }
     val nowMinute = ((nowMs - dayStartMs) / 60_000L).toInt().coerceIn(0, 1439)
 
     // 打开/切日期时定位：今天定位当前时间附近，其它天定位早上 7 点
@@ -3122,7 +3186,8 @@ private fun TvEpgGuide(
                                                                         startPx > hScroll.value +
                                                                         viewPx - minuteToPx(120)
                                                                     ) {
-                                                                        scope.launch {
+                                                                        epgScrollJob?.cancel()
+                                                                        epgScrollJob = scope.launch {
                                                                             hScroll.animateScrollTo(
                                                                                 (startPx -
                                                                                     minuteToPx(40))

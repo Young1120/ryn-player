@@ -22,8 +22,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -55,8 +60,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -128,6 +131,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 
 /**
@@ -486,6 +490,16 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
         }
         if (menu != null) lastMenu = menu
     }
+    // 焦点恢复：从设置页返回其他标签时，焦点回到设置标签（键盘/无障碍
+    // 用户不丢操作位置）；进全屏时标签栏不在组合里，不请求
+    var lastTab by remember { mutableStateOf(tab) }
+    LaunchedEffect(tab) {
+        if (lastTab == PhoneTab.Settings && tab != PhoneTab.Settings && !fullscreen) {
+            delay(60)
+            runCatching { settingsTabFocus.requestFocus() }
+        }
+        lastTab = tab
+    }
     // 覆盖层状态登记给 MainActivity：媒体键换台前查它（设置/搜索/
     // 全屏列表/菜单/锁屏提示打开时不换台）
     DisposableEffect(menu, searchOpen, fsListOpen, showUnlock) {
@@ -799,6 +813,8 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
                 onSwapBack = { swapBack() },
                 onOpenList = { fsListOpen = true },
                 onCloseList = { fsListOpen = false; showFsControls = true; controlsTick++ },
+                // 全屏选台空态“去添加订阅源”：先退全屏再切设置页，不留在全屏里
+                onOpenSettings = { exitFullscreen(); tab = PhoneTab.Settings },
                 onToast = { showToast(it) },
                 onLock = { locked = true; showUnlock = false; showFsControls = false },
                 onUnlock = { locked = false; showUnlock = false; showFsControls = true; controlsTick++ },
@@ -961,8 +977,9 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
             )
         }
 
-        // 回看播完：重播或返回直播，不自动切台打扰
-        if (catchupEnded && state.isCatchup) {
+        // 回看播完：重播或返回直播，不自动切台打扰；画中画小窗里不渲染，
+        // 小窗只放播放画面，弹窗按钮在小窗里点不到也挡画面
+        if (catchupEnded && state.isCatchup && !inPip) {
             Box(
                 Modifier.fillMaxSize().background(Yt.ScrimLight)
                     .clickable { catchupEnded = false },
@@ -1020,9 +1037,9 @@ fun PhoneApp(state: AppState, activity: MainActivity, inPip: Boolean = false) {
             }
         }
 
-        // 轻提示
+        // 轻提示；画中画小窗里不渲染，小窗只放播放画面
         AnimatedVisibility(
-            visible = toast != null,
+            visible = toast != null && !inPip,
             enter = fadeIn(), exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter)
                 .navigationBarsPadding()
@@ -1382,6 +1399,7 @@ private fun PhoneTabContent(
                 query = query,
                 onGroupChange = onGroupChange,
                 onPlay = { state.playChannelAt(it) },
+                onQueryChange = onQueryChange,
                 onOpenSettings = { onTabChange(PhoneTab.Settings) },
                 onToast = onToast,
                 modifier = Modifier.weight(1f)
@@ -1406,6 +1424,7 @@ private fun PhoneChannelList(
     onGroupChange: (String) -> Unit,
     onPlay: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    onQueryChange: (String) -> Unit = {},
     onOpenSettings: (() -> Unit)? = null,
     onToast: (String) -> Unit = {},
     scrollToCurrentKey: Int = 0,
@@ -1440,8 +1459,10 @@ private fun PhoneChannelList(
     ) {
         state.visibleChannels(group, debouncedQuery)
     }
-    val listState = rememberLazyListState()
-    val gridState = rememberLazyGridState()
+    // 列表滚动位置用 rememberSaveable：旋转/进程重建后不停在顶部，
+    // 切分组/搜索词变化时仍由下面的 LaunchedEffect 回顶部
+    val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val gridState = rememberSaveable(saver = LazyGridState.Saver) { LazyGridState() }
     val scope = rememberCoroutineScope()
     // 切分组/搜索词变化回顶部，不停在旧列表的滚动位置看错位内容
     var lastGroup by remember { mutableStateOf(group) }
@@ -1464,12 +1485,15 @@ private fun PhoneChannelList(
             if (pos > 2) {
                 if (gridView) gridState.scrollToItem(pos - 2)
                 else listState.scrollToItem(pos - 2)
-            } else if (pos < 0 && state.currentIndex >= 0) {
-                onToast("当前频道不在「$group」分组中")
             }
+            // 当前台不在本分组时不弹提示：打开列表只是自动定位，找不到就
+            // 静默停在顶部；主动点「定位」按钮时才提示（ToolChip 那支）
         }
     }
     fun requestGroup(g: String) {
+        // 搜索中点分组 chip：先清搜索词关搜索，否则列表仍是搜索结果、
+        // chip 也不显示选中态，看起来像点按失灵
+        if (query.isNotBlank()) onQueryChange("")
         onGroupChange(g)
     }
 
@@ -1605,13 +1629,10 @@ private fun PhoneChannelList(
                 icon = Icons.Filled.Search,
                 title = when {
                     query.isNotBlank() -> "没有匹配的频道"
-                    group == "收藏" -> "还没有收藏"
-                    group == "最近" -> "还没有观看记录"
                     else -> "这个分组没有频道"
                 },
                 message = when {
                     query.isNotBlank() -> "换个关键词，或关闭搜索看全部频道。"
-                    group == "收藏" -> "点频道行右侧的星标，或长按频道选「收藏」。"
                     else -> "可以在设置里添加更多订阅源。"
                 },
                 modifier = Modifier.fillMaxSize(),
@@ -1625,7 +1646,7 @@ private fun PhoneChannelList(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                gridItems(visible, key = { it.second.key + "#" + it.first }) { (index, channel) ->
+                gridItems(visible, key = { it.second.key }) { (index, channel) ->
                     PhoneChannelCard(state, index, channel, onToast, dark = darkPanel) {
                         // 「已删除」分组点频道是显式恢复：先恢复再播；
                         // 其他分组点不到已删除频道（playChannelAt 会直接拒绝）
@@ -1644,7 +1665,7 @@ private fun PhoneChannelList(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                items(visible, key = { it.second.key + "#" + it.first }) { (index, channel) ->
+                items(visible, key = { it.second.key }) { (index, channel) ->
                     PhoneChannelRow(
                         state, index, channel, onToast,
                         inHiddenGroup = group == "已隐藏" && query.isBlank(),
@@ -2060,9 +2081,13 @@ private fun PhoneScheduleList(
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            val nowMs = System.currentTimeMillis()
+            // “现在”分钟级刷新：长开节目单不重启，正在播标记/进度不冻在打开那刻
+            var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+            LaunchedEffect(Unit) {
+                while (true) { delay(60_000); nowMs = System.currentTimeMillis() }
+            }
             val currentPos = schedule.indexOfFirst { nowMs in it.startMs until it.stopMs }
-            val listState = rememberLazyListState()
+            val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
             LaunchedEffect(ch.key, schedule) {
                 // 有正在播定位到它附近，否则（切日期/频道）回顶部不留旧位置
                 if (currentPos > 2) listState.scrollToItem(currentPos - 2)
@@ -2074,7 +2099,7 @@ private fun PhoneScheduleList(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.weight(1f)
             ) {
-                itemsIndexed(schedule, key = { i, p -> "${p.startMs}#$i" }) { _, programme ->
+                itemsIndexed(schedule, key = { _, p -> "${p.startMs}#${p.stopMs}#${p.title}" }) { _, programme ->
                     val isNow = nowMs in programme.startMs until programme.stopMs
                     val isPast = programme.stopMs <= nowMs
                     val canCatchup = isPast && state.canCatchup(ch)
@@ -2193,10 +2218,15 @@ private fun PhoneEpgGrid(
         cal.add(java.util.Calendar.DAY_OF_YEAR, dayOffset)
         cal.timeInMillis
     }
-    val nowMs = System.currentTimeMillis()
+    // “现在”分钟级刷新：EPG 网格长开不重启，现在线/正在播标记不冻在打开那刻；
+    // 只重算 nowMinute，不重跑下面的横向定位（LaunchedEffect 键仍是 dayOffset）
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) { delay(60_000); nowMs = System.currentTimeMillis() }
+    }
     val nowMinute = ((nowMs - dayStartMs) / 60_000L).toInt().coerceIn(0, 1439)
     val density = androidx.compose.ui.platform.LocalDensity.current
-    val hScroll = rememberScrollState()
+    val hScroll = rememberSaveable(saver = ScrollState.Saver) { ScrollState(0) }
     LaunchedEffect(dayOffset) {
         val targetMinute = if (dayOffset == 0) (nowMinute - 30).coerceAtLeast(0) else 7 * 60
         hScroll.scrollTo((targetMinute * pxPerMinute * density.density).toInt())
@@ -2235,7 +2265,7 @@ private fun PhoneEpgGrid(
             verticalArrangement = Arrangement.spacedBy(5.dp),
             modifier = Modifier.weight(1f)
         ) {
-            items(channels, key = { it.second.key + "#" + it.first }) { (index, channel) ->
+            items(channels, key = { it.second.key }) { (index, channel) ->
                 val schedule = remember(channel.key, dayOffset, state.epg) {
                     state.epg?.schedule(channel, dayOffset) ?: emptyList()
                 }
@@ -2420,7 +2450,12 @@ private fun PhoneFavoritesTab(state: AppState, onToast: (String) -> Unit) {
             }
             items(recent, key = { "recent" + it.second.key }) { (index, channel) ->
                 PhoneChannelRow(state, index, channel, onToast) {
-                    state.playChannelAt(index)
+                    // 按 key 现查下标：行里存的是 remember 快照时的下标，刷新重建
+                    // channels 后旧下标可能错位/越界；查不到（已删源）直接提示，
+                    // 不走 playChannelAt 的“选台失败：频道不存在”
+                    val idx = state.channels.indexOfFirst { it.key == channel.key }
+                    if (idx >= 0) state.playChannelAt(idx)
+                    else onToast("该频道已不在列表中")
                 }
             }
         }
@@ -2538,6 +2573,7 @@ private fun PhoneFullscreen(
     onSwapBack: () -> Unit,
     onOpenList: () -> Unit,
     onCloseList: () -> Unit,
+    onOpenSettings: () -> Unit = {},
     onToast: (String) -> Unit,
     onLock: () -> Unit,
     onUnlock: () -> Unit,
@@ -2856,6 +2892,7 @@ private fun PhoneFullscreen(
                                 onInteract()
                             },
                             modifier = Modifier.weight(1f),
+                            onOpenSettings = onOpenSettings,
                             onToast = onToast,
                             scrollToCurrentKey = locateKey
                         )
@@ -3175,17 +3212,28 @@ private fun PhoneGestureLayer(
     // 子级列表与按钮的点击、滚动完全不受手势层影响
     val gestureModifier = if (!enabled) Modifier else Modifier
             .pointerInput(locked) {
-                detectTapGestures(
-                    onTap = { onTap() },
-                    onDoubleTap = {
-                        if (!locked) {
-                            // 按播放意图判断：缓冲中双击是暂停，不是再点一次播放
-                            val wasIntent = state.player.playWhenReady
-                            onTogglePlayPause()
-                            showIndicator(if (wasIntent) "已暂停" else "播放")
-                        }
+                // 单击/双击仲裁：detectTapGestures 的 onTap 在第一次抬起就回调，
+                // 双击会先触发一次单击副作用（进全屏/显隐控制层）再切暂停。
+                // 这里自己仲裁：第一次抬起后等一个系统双击超时窗口，期间无
+                // 第二次按下才算单击；第二次按下并抬起才算双击。代价是单击
+                // 反馈慢约一个双击超时（通常 300ms），换双击不再误触单击。
+                // 抬起前指针移动（拖动）时 waitForUpOrCancellation 返回 null，
+                // 直接让位给下面的拖动手势，不触发点按。
+                awaitEachGesture {
+                    awaitFirstDown()
+                    if (waitForUpOrCancellation() == null) return@awaitEachGesture
+                    val secondDown = withTimeoutOrNull(
+                        viewConfiguration.doubleTapTimeoutMillis
+                    ) { awaitFirstDown() }
+                    if (secondDown == null) {
+                        onTap()
+                    } else if (waitForUpOrCancellation() != null && !locked) {
+                        // 按播放意图判断：缓冲中双击是暂停，不是再点一次播放
+                        val wasIntent = state.player.playWhenReady
+                        onTogglePlayPause()
+                        showIndicator(if (wasIntent) "已暂停" else "播放")
                     }
-                )
+                }
             }
             .pointerInput(fullscreen, locked) {
                 if (locked) return@pointerInput
@@ -3478,7 +3526,8 @@ private fun PhoneProgrammeResults(
     ) {
         itemsIndexed(
             hits,
-            key = { i, hit -> hit.channel.key + "#" + hit.programme.startMs + "#" + i }
+            key = { _, hit -> hit.channel.key + "#" + hit.programme.startMs + "#" +
+                hit.programme.stopMs + "#" + hit.programme.title }
         ) { _, hit ->
             val badge = programmeBadge(state, hit.channel, hit.programme)
             val badgeColor = when (badge) {

@@ -67,4 +67,34 @@ class CacheWriteGuardTest {
         assertFalse(CacheWriteGuard.shouldOverwrite(goodCache, ""))
         assertFalse(CacheWriteGuard.shouldOverwrite(null, "   \n"))
     }
+
+    /** 截断下载只剩零头：旧缓存 12 条、新内容 3 条时不覆盖好缓存 */
+    @Test
+    fun truncatedFewChannelsDoesNotOverwriteGoodCache() {
+        val oldCache = (1..12).joinToString("\n") {
+            "#EXTINF:-1 group-title=\"央视\",CCTV-$it\nhttps://example.com/cctv$it.m3u8"
+        }.let { "#EXTM3U\n$it\n" }
+        val truncated = (1..3).joinToString("\n") {
+            "#EXTINF:-1 group-title=\"央视\",CCTV-$it\nhttps://example.com/cctv$it.m3u8"
+        }.let { "#EXTM3U\n$it\n" }
+        assertFalse(CacheWriteGuard.shouldOverwrite(oldCache, truncated))
+    }
+
+    /** 数量接近的正常更新照常写：旧 12 条、新 10 条不拦 */
+    @Test
+    fun closeCountUpdateOverwrites() {
+        val oldCache = (1..12).joinToString("\n") {
+            "#EXTINF:-1 group-title=\"央视\",CCTV-$it\nhttps://example.com/cctv$it.m3u8"
+        }.let { "#EXTM3U\n$it\n" }
+        val update = (1..10).joinToString("\n") {
+            "#EXTINF:-1 group-title=\"央视\",CCTV-$it\nhttps://example.com/cctv$it.m3u8"
+        }.let { "#EXTM3U\n$it\n" }
+        assertTrue(CacheWriteGuard.shouldOverwrite(oldCache, update))
+    }
+
+    /** 小订阅不触发骤减守卫：旧 2 条、新 1 条照常写 */
+    @Test
+    fun smallSubscriptionNotBlockedByDropGuard() {
+        assertTrue(CacheWriteGuard.shouldOverwrite(goodCache, goodUpdate))
+    }
 }

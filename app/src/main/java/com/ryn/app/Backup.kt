@@ -80,6 +80,7 @@ object Backup {
             .put("deletedChannels", JSONArray(store.loadDeletedChannels().toList()))
             .put("channelSortMode", store.channelSortMode)
             .put("recent", JSONArray(recent))
+            .put("lastChannelKey", store.lastChannelKey ?: "")
             .put(
                 "reminders", JSONArray().also { arr ->
                     store.loadReminders().forEach { r ->
@@ -243,6 +244,7 @@ object Backup {
         val oldDeleted = store.loadDeletedChannels()
         val oldSortMode = store.channelSortMode
         val oldRecent = store.loadRecent()
+        val oldLastChannelKey = store.lastChannelKey
         val oldPreferred = store.loadPreferredLines()
         val oldTrackPrefs = store.loadTrackPrefs()
         val oldDecodePrefsJson = store.loadDecodePrefsJson()
@@ -294,6 +296,12 @@ object Backup {
             if (hasDeletedField) store.saveDeletedChannels(deleted)
             if (root.has("channelSortMode")) store.channelSortMode = root.optInt("channelSortMode", 0)
             if (root.has("recent")) store.saveRecent(recent)
+            // 旧备份无此字段时保留本机上次频道；带字段时恢复，下次启动/刷新
+            // 直接回到备份时的频道（startLastChannel 开时生效）
+            if (root.has("lastChannelKey")) {
+                store.lastChannelKey =
+                    root.optString("lastChannelKey").takeIf { it.isNotBlank() }
+            }
             if (root.has("preferredLines")) store.savePreferredLines(preferredLines)
             if (root.has("trackPrefs")) store.saveTrackPrefs(trackPrefs)
             // 旧备份无此字段时保留本机解码偏好；恢复时保留原时间戳，不刷新有效期
@@ -325,6 +333,7 @@ object Backup {
                 store.saveDeletedChannels(oldDeleted)
                 store.channelSortMode = oldSortMode
                 store.saveRecent(oldRecent)
+                store.lastChannelKey = oldLastChannelKey
                 store.savePreferredLines(oldPreferred)
                 store.saveTrackPrefs(oldTrackPrefs)
                 // 旧值为空表示本来就没有解码偏好：直接清掉本次写进来的，
@@ -338,6 +347,14 @@ object Backup {
                 store.preferSoftwareDecoder = oldSettings[3]
                 store.tvPanelTimeoutSec = oldPanelTimeout
                 store.tvAspectMode = oldAspectMode
+                // 回滚后按回滚后的订阅表清孤儿缓存：阶段 3 已把新订阅表写进
+                // prefs，若新源之前在本机拉过缓存（或本次新建本地源已产生
+                // 缓存），不清理会一直占着 cache 目录、还可能被下次
+                // “先读缓存”误当成当前源的数据
+                val keepCaches = oldSources.map { it.url }.toMutableSet()
+                if (oldEpgUrl.isNotBlank()) keepCaches += "epg:$oldEpgUrl"
+                if (store.epgAutoUrl.isNotBlank()) keepCaches += "epg:" + store.epgAutoUrl
+                store.pruneOrphanCaches(keepCaches)
             }
             createdLocalUrls.forEach { store.deleteLocalSourceFile(it) }
             throw IllegalArgumentException("恢复失败，已回滚原有数据：${e.message}", e)

@@ -1242,14 +1242,25 @@ data class ReminderRecord(
  * 不用空内容覆盖已有好缓存——服务端截断/空响应（只有 #EXTM3U 头）
  * 会通过形态校验，直接写盘会把好缓存换成空源，下次启动先读缓存
  * 就只剩 0 个频道；网络再拉失败时频道列表直接被清空。
+ * 截断也可能只丢后半段、仍解析出少量频道：新频道数不足旧缓存一半
+ * （且旧缓存 ≥10 条）时同样不覆盖——截断通常只剩零头，合法小订阅
+ * 不会触发（旧缓存小或新旧数量接近时照常写）。注意守卫只拦缓存落盘，
+ * 本次内存列表仍用新拉到的全文解析，用户主动删掉大半频道时下次
+ * 启动先短暂显示旧缓存、后台刷新后即纠正，不会丢频道。
  * EPG 不走这里（窗口内无节目也合法），调用方只对订阅地址用。
  */
 object CacheWriteGuard {
     fun shouldOverwrite(existingText: String?, newText: String): Boolean {
         if (newText.isBlank()) return false
-        if (PlaylistParser.parse(newText).channels.isNotEmpty()) return true
-        if (existingText == null) return true
-        return PlaylistParser.parse(existingText).channels.isEmpty()
+        val newCount = PlaylistParser.parse(newText).channels.size
+        if (newCount == 0) {
+            if (existingText == null) return true
+            return PlaylistParser.parse(existingText).channels.isEmpty()
+        }
+        val oldCount = existingText?.let { PlaylistParser.parse(it).channels.size } ?: 0
+        // 截断下载只剩零头：新数不足旧数一半且旧数 ≥10 时不覆盖好缓存
+        if (oldCount >= 10 && newCount * 2 < oldCount) return false
+        return true
     }
 }
 
@@ -1409,7 +1420,8 @@ class Store(context: Context) {
     /**
      * 自动采用的 EPG 地址列表（JSON 数组存 epg_auto_urls，不拼逗号）：
      * 逗号拼串再 split 会误切地址本身含逗号的查询串，且与订阅声明的多地址
-     * 语义不一致；调用方直接取列表传 Fetcher.fetchEpgFromCandidates。
+     * 语义不一致；轮试逻辑在 AppState.loadEpg（带代次校验、私有地址
+     * 拦截、胜出地址优选落盘），不要另起一份复刻。
      * epgAutoUrl（单地址旧键）保留作兼容，写入时两者互不覆盖，读用方优先读列表。
      */
     var epgAutoUrls: List<String>
@@ -1426,6 +1438,18 @@ class Store(context: Context) {
                 .distinct().forEach { arr.put(it) }
             prefs.edit().putString("epg_auto_urls", arr.toString()).apply()
         }
+
+    /**
+     * 多地址轮试胜出的 EPG 地址（上次实际拉通的那条）：下次刷新把该地址
+     * 排到自动列表首位（见 AppState.loadAllInner），首选长期失败、次选
+     * 可用时不再每次先等首选超时；胜出地址变化时由 loadEpg 更新。
+     * 地址不在当前候选列表里时忽略，不强制写回。
+     */
+    var epgPreferredUrl: String
+        get() = prefs.getString("epg_preferred_url", "") ?: ""
+        set(v) = prefs.edit()
+            .putString("epg_preferred_url", v.trim().takeIf { it.isEmpty() || UrlSafety.isPublicHttpUrl(it) } ?: "")
+            .apply()
 
     /** EPG 原文缓存（按地址分文件）：打开先用缓存，后台更新，断网也能看节目单 */
     fun readEpgCache(url: String): String? = readCache("epg:$url")
@@ -1570,7 +1594,15 @@ class Store(context: Context) {
         val obj = runCatching { JSONObject(raw).optJSONObject(channelKey) }.getOrNull()
             ?: return null
         val at = obj.optLong("at", 0L)
-        if (!DecodePrefPolicy.isValid(at, nowMs)) return null
+        if (!DecodePrefPolicy.isValid(at, nowMs)) {
+            // 过期条目读到就删键落盘，不让它继续占 500 条上限与设置页计数
+            runCatching {
+                val all = JSONObject(raw)
+                all.remove(channelKey)
+                prefs.edit().putString("decode_prefs", all.toString()).apply()
+            }
+            return null
+        }
         return obj.optBoolean("soft", false)
     }
 
@@ -1608,10 +1640,16 @@ class Store(context: Context) {
         prefs.edit().remove("decode_prefs").apply()
     }
 
-    /** 已记的解码偏好条数（设置页按钮文案用） */
-    fun decodePrefCount(): Int {
+    /** 已记的解码偏好条数（设置页按钮文案用）：只数未过期的，过期条目不占数 */
+    fun decodePrefCount(nowMs: Long = System.currentTimeMillis()): Int {
         val raw = prefs.getString("decode_prefs", null) ?: return 0
-        return runCatching { JSONObject(raw).length() }.getOrDefault(0)
+        return runCatching {
+            val obj = JSONObject(raw)
+            obj.keys().asSequence().count { key ->
+                val at = obj.optJSONObject(key)?.optLong("at", 0L) ?: 0L
+                DecodePrefPolicy.isValid(at, nowMs)
+            }
+        }.getOrDefault(0)
     }
 
     /** 每频道记住的音轨/字幕选择：频道 key -> "音轨标识\t字幕标识"（标识为语言+标签） */
@@ -2374,27 +2412,6 @@ object Fetcher {
      * 自动 EPG 多地址轮试：按声明顺序逐个拉取，首个解析出节目（>0）的胜出，
      * 私有地址直接跳过。返回 (胜出地址, EPG 数据)；全部失败抛最后一个错误。
      */
-    fun fetchEpgFromCandidates(
-        urls: List<String>,
-        userAgent: String
-    ): Pair<String, EpgData> {
-        var lastError: Exception? = null
-        for (url in urls) {
-            if (!UrlSafety.isPublicHttpUrl(url)) continue
-            try {
-                val data = fetchEpgData(url, userAgent, allowPrivate = false)
-                if (data.programmeCount > 0) return url to data
-                lastError = IllegalStateException("EPG 无节目数据：$url")
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        throw IllegalStateException(
-            "自动 EPG 全部地址失败：${lastError?.let { FetchErrors.describe(it) } ?: "无可用地址"}",
-            lastError
-        )
-    }
-
     /** 解析已缓存的 EPG 文本：文本已是解码后的 Unicode，声明里的旧 encoding 改为 UTF-8 防误读 */
     fun parseEpgText(text: String): EpgData {
         val normalized = Regex(
@@ -2488,7 +2505,7 @@ object Fetcher {
         while (true) {
             checkDeadline()
             val code = conn.responseCode
-            if (code in 301..308 && code != 304) {
+            if (code in setOf(301, 302, 303, 307, 308)) {
                 val location = conn.getHeaderField("Location")
                 conn.disconnect()
                 if (location.isNullOrBlank() || ++redirects > 5) {

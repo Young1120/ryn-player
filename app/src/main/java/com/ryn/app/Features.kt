@@ -75,8 +75,11 @@ object Catchup {
         durationMin: Long
     ): String {
         var result = Regex("""\{start:([^}]+)\}""").replace(template) { match ->
-            // PATTERN 为 SimpleDateFormat 模式，按本地时区格式化节目开始时间；
-            // 模式非法时原样保留占位符，避免崩溃
+            // PATTERN 为 SimpleDateFormat 模式，按设备本地时区格式化节目开始时间；
+            // 模式非法时原样保留占位符，避免崩溃。
+            // 注意：这里用的是设备本地时区，不是对端服务器时区——回看地址
+            // 拼出的时间是否与服务端期望一致，需真机对照服务端返回验证
+            // 才能定论，勿直接改成 UTC；下面 {Y}{m}{d}{H}{M}{S} 同理。
             runCatching {
                 SimpleDateFormat(match.groupValues[1], Locale.ROOT).format(Date(startMs))
             }.getOrElse { match.value }
@@ -305,8 +308,17 @@ object UpdateCheck {
                 }
             }
 
-    /** 并行检查结果：可接受的新版（无则 null）+ 各端点错误文案 */
-    data class CheckResult(val release: Release?, val errors: List<String>)
+    /** 并行检查结果：可接受的新版（无则 null）+ 各端点错误文案 +
+     * 是否有端点成功返回过可解析的版本（哪怕是旧版）。镜像返回过期
+     * 旧版 version.json 且其余端点全失败时，release 为 null 但
+     * anyVersionSeen 为 true——此时“已是最新版本”是可信结论；
+     * 没有任何端点成功返回版本时，只能报“检查不完整”，不能报已是最新
+     * （否则镜像过期 + 网络故障会被误报成已是最新，错过真新版）。 */
+    data class CheckResult(
+        val release: Release?,
+        val errors: List<String>,
+        val anyVersionSeen: Boolean = false
+    )
 
     /**
      * 并行查全部端点（镜像 + GitHub API 同时发），取可接受的最高版本。
@@ -336,20 +348,21 @@ object UpdateCheck {
             }
             val releases = mutableListOf<Release>()
             val errors = mutableListOf<String>()
+            var anyVersionSeen = false
             val deadline = System.currentTimeMillis() + timeoutMs
             for (future in futures) {
                 val remaining = deadline - System.currentTimeMillis()
                 try {
                     if (remaining <= 0) throw java.util.concurrent.TimeoutException()
                     future.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS)
-                        ?.let { releases += it }
+                        ?.let { releases += it; anyVersionSeen = true }
                 } catch (e: Exception) {
                     future.cancel(true)
                     val cause = (e as? java.util.concurrent.ExecutionException)?.cause ?: e
                     errors += FetchErrors.describe(cause)
                 }
             }
-            return CheckResult(pickAcceptable(releases, currentVersion), errors)
+            return CheckResult(pickAcceptable(releases, currentVersion), errors, anyVersionSeen)
         } finally {
             executor.shutdownNow()
         }

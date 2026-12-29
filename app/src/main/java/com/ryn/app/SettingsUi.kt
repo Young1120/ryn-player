@@ -672,6 +672,17 @@ private fun SourceRow(
         )
         // 按订阅地址+名称记确认状态：删一条后列表移位不会串到下一条误删
         var confirmDelete by rememberSaveable(source.url, source.name) { mutableStateOf(false) }
+        // 取消确认后焦点回到删除图标按钮：确认态的两个按钮随 confirmDelete
+        // 消失，焦点节点被销毁，不送回来就悬空（与删除成功后 SourceList
+        // 送焦点到相邻行对称）；删除成功时本行直接离组，不走这条
+        var wasConfirming by remember { mutableStateOf(false) }
+        LaunchedEffect(confirmDelete) {
+            if (!confirmDelete && wasConfirming) {
+                delay(60)
+                runCatching { deleteFocus?.requestFocus() }
+            }
+            wasConfirming = confirmDelete
+        }
         // 确认删除态时返回键先取消确认（不直接退出设置页），防误触返回丢了整页位置
         BackHandler(enabled = confirmDelete) { confirmDelete = false }
         if (confirmDelete) {
@@ -932,12 +943,25 @@ private fun DeclarationBlock(big: Boolean) {
     }
 }
 
-/** 二维码绘制（自写编码器，含静区） */
+/** 二维码绘制（自写编码器，含静区）；内容超长编不出时显示占位文案，不静默空白 */
 @Composable
 private fun QrCodeView(text: String, modifier: Modifier = Modifier) {
     val matrix = remember(text) { QrEncoder.encode(text) }
+    if (matrix == null) {
+        Box(
+            modifier.background(Yt.QrBg).padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "内容过长，无法生成二维码",
+                color = Yt.TextSub, fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+        return
+    }
     Canvas(modifier.background(Yt.QrBg)) {
-        val m = matrix ?: return@Canvas
+        val m = matrix
         val quiet = 4
         val cell = size.minDimension / (m.size + quiet * 2)
         for (y in m.indices) for (x in m.indices) {
@@ -1047,6 +1071,9 @@ private fun PushAddDialog(form: SettingsForm, big: Boolean, onClose: () -> Unit)
                     },
                     indication = null
                 ) { }
+                // 空实现 clickable 只为拦截点击穿透，但 clickable 默认可聚焦，
+                // 卡片本身会成一个无视觉反馈的焦点落点：关掉它的可聚焦性
+                .focusable(false)
                 .padding(if (big) 28.dp else 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1167,6 +1194,8 @@ private fun SourceList(form: SettingsForm, big: Boolean) {
         }
     }
     LaunchedEffect(keys) {
+        // 订阅增删后清掉已不存在的 key 的 FocusRequester，不永久残留
+        deleteFocusers.keys.retainAll(keys.toSet())
         val targetIndex = pendingFocusIndex ?: return@LaunchedEffect
         pendingFocusIndex = null
         if (big) {
@@ -1533,8 +1562,17 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
     val sectionFocusers = remember { sections.map { FocusRequester() } }
     LaunchedEffect(Unit) {
         delay(80)
-        runCatching {
+        // 80ms 内按键无焦点可落：第一次请求失败再补一次，避免刚进设置
+        // 第一按方向键被吞（本版 Compose requestFocus() 返回 Unit，
+        // 只判异常，不判返回值）
+        val gotFocus = runCatching {
             sectionFocusers[section.coerceIn(sections.indices)].requestFocus()
+        }.isSuccess
+        if (!gotFocus) {
+            delay(120)
+            runCatching {
+                sectionFocusers[section.coerceIn(sections.indices)].requestFocus()
+            }
         }
     }
     // 右侧内容滚动：切分类回顶，不停留在上一分类的滚动位置
@@ -1558,10 +1596,14 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                 // onFocusChanged 只盯其中一个，失焦事件可能送不到，旧行高亮就残留——
                 // 所以去掉多余的 .focusable()，焦点状态收到父级单一事实源里。
                 val focused = focusedSection == i
+                // 选中 vs 聚焦必须肉眼可分（P3）：选中铺主色底+深色字，
+                // 只聚焦不铺底（按钮底+主文字色+3dp 描边），两者不再共用
+                // 同一套视觉；刚进设置焦点落在当前分类行上时，3dp 描边
+                // 说明焦点在此、主色底说明这页已打开
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
                         .background(
-                            if (focused || section == i) Yt.Selected else Yt.BtnBg
+                            if (section == i) Yt.Selected else Yt.BtnBg
                         )
                         .border(
                             if (focused) 3.dp else if (section == i) 2.dp else 1.dp,
@@ -1579,10 +1621,15 @@ fun TvSettings(state: AppState, onSaveRefresh: () -> Unit, onBack: () -> Unit) {
                 ) {
                     Box(
                         Modifier.size(10.dp).clip(RoundedCornerShape(5.dp))
-                            .background(if (focused || section == i) Yt.OnSelected else Yt.Outline)
+                            .background(
+                                if (section == i) Yt.OnSelected
+                                else if (focused) Yt.Accent else Yt.Outline
+                            )
                     )
                     Spacer(Modifier.width(14.dp))
-                    Text(name, color = if (focused || section == i) Yt.OnSelected else Yt.BtnText,
+                    Text(name,
+                        color = if (section == i) Yt.OnSelected
+                        else if (focused) Yt.TextMain else Yt.BtnText,
                         fontSize = 22.sp,
                         fontWeight = if (section == i) FontWeight.Bold else FontWeight.Normal)
                 }
@@ -1750,14 +1797,17 @@ private fun TvPlaybackSettings(state: AppState) {
         )
     }
     // 一键清除解码偏好（v1.0.6 失败经验学习防钉死）：清掉按频道记住的
-    // “优先软解/硬解”结论，下次播放按全局设置重验
+    // “优先软解/硬解”结论，下次播放按全局设置重验。
+    // 不用 enabled=false：TV 上焦点元素被禁用会丢焦点，焦点搜索跳到
+    // 第一个可聚焦元素（订阅源分类）；0 条时 onClick 内直接返回，
+    // 文案本来就是「暂无记录」（「检查更新」同款做法）
     YtSecondaryButton(
         onClick = {
+            if (decodePrefCount <= 0) return@YtSecondaryButton
             val n = state.clearDecodePrefs()
             decodePrefCount = 0
             state.notify("已清除 $n 条解码偏好，下次播放按全局设置重验")
         },
-        enabled = decodePrefCount > 0,
         modifier = Modifier.fillMaxWidth()
     ) {
         Text(

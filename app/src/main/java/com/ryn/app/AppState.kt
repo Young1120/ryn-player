@@ -275,7 +275,7 @@ class AppState(
     companion object {
         private const val SUBTITLE_OFF = "__off__"
         /** 当前版本号，更新检查与设置页展示共用（升版时与 versionName 同步改） */
-        const val CURRENT_VERSION = "1.0.7"
+        const val CURRENT_VERSION = "1.0.8"
         /** 启用订阅源上限：超过只加载前 50 个（防误导入海量源拖垮刷新） */
         const val MAX_SOURCES = 50
         /** 节目预约上限 */
@@ -638,7 +638,6 @@ class AppState(
         if (isCatchup || !autoSwitchEnabled || playError != null) return
         if (!canAutoAct()) return
         val ch = currentChannel ?: return
-        if (ch.lines.size <= 1) return
         val remain = AutoSwitchPolicy.cooldownRemainingMs(lastStallSwitchAt, now())
         if (remain > 0) {
             // 冷却期内不重复触发；冷却结束若仍在缓冲再判定
@@ -661,6 +660,15 @@ class AppState(
             return
         }
         lastStallSwitchAt = now()
+        if (ch.lines.size <= 1) {
+            // 单线路无路可切：同线已重连过一次仍卡顿，直接给失败卡，
+            // 不无限转圈（多线路这里走 autoSwitchToNext 换线；起播失败的
+            // 单线路重连在 handlePlayerError 那支，这里只管播中卡顿）
+            buffering = false
+            playError = "播放失败：当前线路持续卡顿，仅 1 条线路无可切换，可重试或手动刷新"
+            notifySwitch("当前线路持续卡顿，已停止自动切换")
+            return
+        }
         autoSwitchToNext("不稳定")
     }
 
@@ -1240,6 +1248,21 @@ class AppState(
             }
         }
     }
+
+    /**
+     * 进行中的订阅加载任务；新刷新取消旧任务 + generation 双保险防旧结果覆盖。
+     * 与 loadGeneration、lastEpgUrl 必须声明在第一个 init 块之前：
+     * init 里调 seedOnFirstLaunch，播种完成会调 refresh() → loadAll →
+     * loadGeneration；字段声明在 init 之后时，构造期同步走到这里会读到
+     * 未初始化的字段（与 v0.5.12 字段声明前调加载器闪退同类）。
+     * 目前播种的 refresh() 在协程里异步跑、构造期碰不到，但顺序不能
+     * 依赖这层偶然。
+     */
+    private var loadJob: Job? = null
+    private val loadGeneration = AtomicInteger(0)
+
+    /** 上次 EPG 地址（缓存先读哪个文件、地址变了先清旧节目单）；同上，须在 init 前 */
+    private var lastEpgUrl: String = ""
 
     init {
         player.addListener(listener)
@@ -1923,13 +1946,16 @@ class AppState(
                 if (release != null) {
                     updateInfo = release
                     updateMessage = "发现新版本，可前往发布页下载更新"
-                } else if (result.errors.size < UpdateCheck.endpoints().size) {
-                    // 至少一个端点成功返回且无更高版本
+                } else if (result.anyVersionSeen) {
+                    // 至少一个端点成功返回过可解析的版本且无更高版本：
+                    // “已是最新版本”是可信结论。旧逻辑只看 errors.size，
+                    // 镜像返回过期旧版 + 其余端点失败时也会走到这里误报。
                     updateInfo = null
                     if (!silent) updateMessage = "已是最新版本（$CURRENT_VERSION）"
                 } else if (!silent) {
+                    // 没有任何端点成功返回版本：检查不完整，不报“已是最新”
                     updateMessage =
-                        "检查更新失败：${UpdateCheck.failureMessage(result.errors)}"
+                        "更新检查不完整，请稍后重试：${UpdateCheck.failureMessage(result.errors)}"
                 }
             } finally {
                 updateChecking = false
@@ -2598,10 +2624,6 @@ class AppState(
         }
     }
 
-    /** 进行中的订阅加载任务；新刷新取消旧任务 + generation 双保险防旧结果覆盖 */
-    private var loadJob: Job? = null
-    private val loadGeneration = AtomicInteger(0)
-
     /** 该 generation 是否仍是最新一次刷新（旧刷新结果一律丢弃） */
     private fun isCurrentGeneration(generation: Int): Boolean =
         generation == loadGeneration.get()
@@ -2701,8 +2723,6 @@ class AppState(
     }
 
     /** EPG 缓存先行：先解析本地缓存出节目单，再后台拉新版写回缓存；断网保留缓存。 */
-    private var lastEpgUrl: String = ""
-
     private suspend fun loadEpg(
         autoCandidate: Pair<List<String>, String>?,
         refreshNetwork: Boolean,
@@ -2714,6 +2734,9 @@ class AppState(
         if (urls.isEmpty()) {
             epg = null
             lastEpgUrl = ""
+            // 无 EPG 地址时“私有地址被拒”的提示状态也要清零，否则上次
+            // 的拒因会一直挂在设置页，直到某次成功拉取才覆盖
+            epgPrivateBlocked = false
             return
         }
         // EPG 地址变了先清旧节目单，新地址拉取失败也不把旧数据当新源展示
@@ -2758,6 +2781,14 @@ class AppState(
                         if (candidateUrl != url) {
                             epgUrlInUse = candidateUrl
                             lastEpgUrl = candidateUrl
+                            // 胜出的非首选地址记为优选并排到自动列表首位落盘：
+                            // 首选长期失败、次选可用时，下次刷新（缓存读取与
+                            // 轮试都按列表顺序）不再先等首选超时。订阅刷新
+                            // 重写列表时 loadAllInner 也按优选重排，不丢。
+                            store.epgPreferredUrl = candidateUrl
+                            store.epgAutoUrls =
+                                listOf(candidateUrl) + urls.filter { it != candidateUrl }
+                            store.epgAutoUrl = candidateUrl
                         }
                         parsed = data
                         break
@@ -3045,12 +3076,17 @@ class AppState(
         skippedScriptTotal = skipped
         loading = false
 
-        // 记住自动采用的 EPG 地址，下次打开（哪怕订阅缓存未解析出）也能先用
+        // 记住自动采用的 EPG 地址，下次打开（哪怕订阅缓存未解析出）也能先用；
+        // 上次轮试胜出的地址（epgPreferredUrl）排到首位，不再每次先等死掉的首选
         val candidate = freshAutoEpg ?: autoEpg
         if (candidate != null) {
             // 列表与单地址旧键都写：列表是现行读用方，旧键留作兼容
-            store.epgAutoUrls = candidate.first
-            store.epgAutoUrl = candidate.first.firstOrNull() ?: ""
+            val preferred = store.epgPreferredUrl
+            val orderedUrls = if (preferred.isNotBlank() && preferred in candidate.first) {
+                listOf(preferred) + candidate.first.filter { it != preferred }
+            } else candidate.first
+            store.epgAutoUrls = orderedUrls
+            store.epgAutoUrl = orderedUrls.firstOrNull() ?: ""
             store.epgAutoSource = candidate.second
         } else if (fresh.isNotEmpty()) {
             // 新订阅不带 EPG 地址：清掉旧源记住的自动 EPG，避免节目单还是旧源的

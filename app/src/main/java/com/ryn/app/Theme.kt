@@ -431,7 +431,9 @@ fun YtSecondaryButton(
         enabled = enabled,
         shape = shape,
         border = BorderStroke(
-            2.dp,
+            // 注释口径：主/次只差描边粗细（2dp/1dp）与字重；
+            // 聚焦时统一 2dp 主色描边
+            if (focused) 2.dp else 1.dp,
             if (focused) Yt.Cream else Yt.BorderSoft
         ),
         colors = ButtonDefaults.buttonColors(
@@ -545,7 +547,9 @@ fun YtIconButton(
 /**
  * 统一选择片（分组/日期/工具/标签）：选中=主色底+深色粗字+主色描边，
  * 未选中与所有按钮同底同字同描边；
- * 聚焦（TV）与选中同为主色底并加 2dp 描边+放大，状态不混淆。
+ * 聚焦与选中必须分开：选中铺主色底，聚焦不铺底（按钮底+3dp 描边+放大），
+ * 否则聚焦未选中时调用方按 selected 传的浅色字压在主色底上只有约 1.5:1，
+ * 且两者视觉完全相同、分不清焦点在哪。
  *
  * [transparent]=true 是选台页专用透明版（第2项）：无底无描边，
  * 选中/聚焦只用主色文字+轻微主色描边区分，不铺主色底；其余页面仍走实色版。
@@ -566,12 +570,14 @@ fun YtChip(
         modifier
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .clip(shape)
-            .background(if (transparent) Color.Transparent else if (active) Yt.Selected else Yt.BtnBg)
+            // 选中铺主色底，聚焦不铺底：聚焦未选中时文字仍是调用方按 selected
+            // 传的浅色，配按钮底才可读（配主色底对比度只有约 1.5:1）
+            .background(if (transparent) Color.Transparent else if (selected) Yt.Selected else Yt.BtnBg)
             .border(
                 when {
                     transparent && focused -> 2.dp
                     transparent && selected -> 1.dp
-                    focused -> 2.dp
+                    focused -> 3.dp
                     selected -> 2.dp
                     transparent -> 0.dp
                     else -> 1.dp
@@ -653,8 +659,8 @@ fun EmptyState(
     // 深底上的文字色：标题浅色、说明白 75%，与全屏选台面板
     // 其余文字（FsPanelText / FsPanelTextSub）同口径
     val titleColor = if (dark) Yt.Cream else Yt.TextMain
-    val messageColor = if (dark) Color(0xBFFFFFFF) else Yt.TextSub
-    val iconBg = if (dark) Color(0x14FFFFFF) else Yt.Card
+    val messageColor = if (dark) Yt.Cream.copy(alpha = 0.75f) else Yt.TextSub
+    val iconBg = if (dark) Yt.Cream.copy(alpha = 0.08f) else Yt.Card
     Column(
         modifier.padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
